@@ -8,7 +8,7 @@ import {
   type HTMLAttributes,
   type ReactNode,
 } from 'react'
-import { CircleAlert, Copy, Play, RefreshCw, Trash2, Undo2, Volume2 } from 'lucide-react'
+import { CircleAlert, Copy, Play, Puzzle, RefreshCw, Trash2, Undo2, Volume2 } from 'lucide-react'
 import { Message, MessageBubble, MessageBubbleContent, MessageContent } from '@/components/agents/message'
 import { StreamingResponse } from '@/components/agents/streaming-response'
 import { AgentActivity, type AgentActivityItem } from '@/components/agents/agent-activity'
@@ -20,7 +20,9 @@ import type { TimelineRef } from '@/stores/chat-store'
 import { Markdown } from '@/components/chat/markdown'
 import { MessagePdfCard } from '@/components/chat/pdf-upload-card'
 import { RoseFigure } from '@/components/chat/rose-figure'
-import { StreamingPlainText, useStreamIdle } from '@/components/chat/stream-text'
+import { parseUserMessageSegments } from '@/components/chat/skill-slash'
+import { useStreamIdle } from '@/components/chat/stream-text'
+import { ThinkingBlock } from '@/components/chat/thinking-block'
 import { ToolGroup } from '@/components/chat/tool-group'
 import { isMenuOpen, openBubbleMenu } from '@/components/chat/chat-menu'
 import { toast, updateToast } from '@/components/motion/toast'
@@ -340,6 +342,7 @@ function MessageRow({ id, isLastAssistant }: { id: string; isLastAssistant: bool
     : undefined
 
   if (isUser) {
+    const segments = parseUserMessageSegments(message.content, message.skills)
     return (
       <div className="chat-message-row flex w-full flex-col items-end gap-1.5" data-test="message-user">
         {message.attachments && message.attachments.length > 0 && (
@@ -353,7 +356,24 @@ function MessageRow({ id, isLastAssistant }: { id: string; isLastAssistant: bool
           <div ref={bubbleRef} className="flex w-full justify-end" {...pressHandlers}>
             <MessageBubble variant="solid" align="end">
               <MessageBubbleContent className="max-w-[min(560px,82%)] text-pretty [overflow-wrap:anywhere] whitespace-pre-wrap">
-                {keepPairs(message.content)}
+                {segments.map((segment, index) =>
+                  segment.kind === 'skill' ? (
+                    <span
+                      key={`skill-${index}-${segment.name}`}
+                      data-skill-chip="true"
+                      data-skill-id={`name:${segment.name}`}
+                      data-skill-name={segment.name}
+                      data-test={`message-skill-chip-${segment.name}`}
+                      tabIndex={0}
+                      className="skill-chip skill-chip-on-primary"
+                    >
+                      <Puzzle className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span className="skill-chip-label">{segment.name}</span>
+                    </span>
+                  ) : (
+                    <span key={`text-${index}`}>{keepPairs(segment.text)}</span>
+                  )
+                )}
               </MessageBubbleContent>
             </MessageBubble>
           </div>
@@ -364,7 +384,7 @@ function MessageRow({ id, isLastAssistant }: { id: string; isLastAssistant: bool
 
   return (
     <div className="chat-message-row flex w-full flex-col items-start" data-test="message-assistant">
-      <Message from="assistant" className="w-full max-w-[680px]" labels={{ user: '用户消息', assistant: '助手消息' }}>
+      <Message from="assistant" className="w-full" labels={{ user: '用户消息', assistant: '助手消息' }}>
         <MessageContent>
           <div ref={bubbleRef} className="w-full" {...pressHandlers}>
             <StreamingResponse
@@ -399,48 +419,6 @@ function MessageRow({ id, isLastAssistant }: { id: string; isLastAssistant: bool
           )}
         </MessageContent>
       </Message>
-    </div>
-  )
-}
-
-// 思考过程：流式中展开跟随，终态折叠为一行摘要；正文按字 Decode 揭示，ThinkingShimmer 负责进行中的状态。
-function ThinkingRow({ thinkingKey }: { thinkingKey: string }) {
-  const line = useChatStore((s) => s.thinkingByKey[thinkingKey])
-  const streamId = `thinking:${thinkingKey}`
-  const idle = useStreamIdle(streamId)
-  if (!line) return null
-  const streaming = line.phase === 'start'
-  const text = keepPairs(line.text)
-  const visualStreaming = streaming || (text.length > 0 && !idle)
-  const items: AgentActivityItem[] = [
-    {
-      id: thinkingKey,
-      type: 'text',
-      content: (
-        <div className="text-pretty [overflow-wrap:anywhere] whitespace-pre-wrap">
-          {text ? (
-            <StreamingPlainText text={text} streamId={streamId} streaming={streaming} />
-          ) : streaming ? (
-            '正在整理思路…'
-          ) : (
-            ''
-          )}
-        </div>
-      ),
-    },
-  ]
-  return (
-    <div className="chat-thinking-row" data-test="thinking-row">
-      <AgentActivity
-        items={items}
-        contentType="text"
-        status={visualStreaming ? 'working' : 'complete'}
-        activeLabel="正在思考"
-        summary="已完成思考"
-        collapseOnComplete
-        maxHeight={200}
-        onOpenChange={() => skipNextThreadFlip()}
-      />
     </div>
   )
 }
@@ -612,7 +590,7 @@ export const TimelineEntry = memo(function TimelineEntry({
   const key = timelineKey(entry)
   let inner: ReactNode
   if (entry.kind === 'message') inner = <MessageRow id={entry.id} isLastAssistant={isLastAssistant} />
-  else if (entry.kind === 'thinking') inner = <ThinkingRow thinkingKey={entry.key} />
+  else if (entry.kind === 'thinking') inner = <ThinkingBlock thinkingKey={entry.key} />
   else inner = <CompactionRow seq={entry.seq} />
   return (
     <ThreadRow rowKey={key} data-gpos={groupPos ?? undefined}>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { Menu, PanelLeftClose, PanelLeftOpen, X } from 'lucide-react'
+import { Copy, Menu, Minus, PanelLeftClose, PanelLeftOpen, Square, X } from 'lucide-react'
 import { IconSwap } from '@/components/agents/icon-swap'
 import { SynovaLogo } from '@/components/layout/logo'
 import { Sidebar } from '@/components/layout/sidebar'
@@ -18,6 +18,62 @@ function readFolded(): boolean {
   } catch {
     return false
   }
+}
+
+function WindowControls() {
+  const isWindows = Boolean(window.api?.isWindows)
+  const [maximized, setMaximized] = useState(false)
+
+  useEffect(() => {
+    if (!isWindows) return undefined
+    void window.api
+      ?.controlWindow?.('state')
+      .then((res) => setMaximized(res.maximized))
+      .catch(() => {})
+    return window.api?.onWindowState?.((state) => setMaximized(state.maximized))
+  }, [isWindows])
+
+  if (!isWindows) return null
+
+  const btnBase =
+    'inline-flex size-8 items-center justify-center rounded-xl text-muted-foreground transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring'
+
+  return (
+    <div className="flex shrink-0 items-center gap-0.5" data-no-drag data-test="window-controls">
+      <button
+        type="button"
+        aria-label="最小化"
+        data-test="win-minimize"
+        onClick={() => void window.api?.controlWindow?.('minimize')}
+        className={`${btnBase} hover:bg-foreground/[0.06] hover:text-foreground`}
+      >
+        <Minus className="size-3.5" aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        aria-label={maximized ? '还原窗口' : '最大化'}
+        data-test="win-maximize"
+        onClick={() =>
+          void window.api
+            ?.controlWindow?.('toggle-maximize')
+            .then((res) => setMaximized(res.maximized))
+            .catch(() => {})
+        }
+        className={`${btnBase} hover:bg-foreground/[0.06] hover:text-foreground`}
+      >
+        {maximized ? <Copy className="size-3" aria-hidden="true" /> : <Square className="size-3" aria-hidden="true" />}
+      </button>
+      <button
+        type="button"
+        aria-label="关闭窗口"
+        data-test="win-close"
+        onClick={() => void window.api?.controlWindow?.('close')}
+        className={`${btnBase} hover:bg-destructive hover:text-white`}
+      >
+        <X className="size-3.5" aria-hidden="true" />
+      </button>
+    </div>
+  )
 }
 
 // 共享外壳：Inset 布局（侧边栏地面 + 页面卡片）、折叠、手机全屏菜单与设置窗口。
@@ -174,27 +230,35 @@ export function AppShell({ children }: { children: ReactNode }) {
               Synova
             </span>
           </div>
-          <Button
-            ref={menuButtonRef}
-            size="icon"
-            variant="ghost"
-            className="size-11 shrink-0 rounded-xl text-shell-row hover:bg-shell-page/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-foreground/50 focus-visible:ring-inset"
-            aria-label={menuOpen ? '关闭菜单' : '打开菜单'}
-            aria-expanded={menuOpen}
-            aria-controls="app-sidebar"
-            data-test="mobile-menu"
-            onClick={menuOpen ? closeMenu : openMenu}
-          >
-            <IconSwap id={menuOpen ? 'close' : 'menu'}>
-              {menuOpen ? <X className="size-[18px]" /> : <Menu className="size-[18px]" />}
-            </IconSwap>
-          </Button>
+          <div className="flex shrink-0 items-center gap-1" data-no-drag>
+            <Button
+              ref={menuButtonRef}
+              size="icon"
+              variant="ghost"
+              className="size-9 shrink-0 rounded-xl text-shell-row hover:bg-shell-ground hover:text-foreground focus-visible:ring-2 focus-visible:ring-foreground/50 focus-visible:ring-inset"
+              aria-label={menuOpen ? '关闭菜单' : '打开菜单'}
+              aria-expanded={menuOpen}
+              aria-controls="app-sidebar"
+              data-test="mobile-menu"
+              onClick={menuOpen ? closeMenu : openMenu}
+            >
+              <IconSwap id={menuOpen ? 'close' : 'menu'}>
+                {menuOpen ? <X className="size-[18px]" /> : <Menu className="size-[18px]" />}
+              </IconSwap>
+            </Button>
+            {layout.mobile ? <WindowControls /> : null}
+          </div>
         </div>
       </div>
 
       <div className="shell-page" inert={layout.mobile && menuOpen} data-test="page-frame">
         <main ref={pageCardRef} className="shell-card shell-page-card flex h-full min-h-0 w-full min-w-0 flex-col">
-          <header className="titlebar shell-page-header h-12 shrink-0" data-test="header" />
+          <header
+            className="titlebar shell-page-header flex h-12 shrink-0 items-center justify-end px-2 max-md:px-0"
+            data-test="header"
+          >
+            {!layout.mobile ? <WindowControls /> : null}
+          </header>
           {children}
         </main>
       </div>
@@ -206,7 +270,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <Button
             size="icon"
             variant="ghost"
-            className="shell-fold size-9 rounded-xl text-shell-row hover:bg-shell-page/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-foreground/50 focus-visible:ring-inset"
+            className="shell-fold size-8 rounded-xl text-shell-row hover:bg-shell-page/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-foreground/50 focus-visible:ring-inset"
             aria-label={layout.folded ? '展开侧边栏' : '折叠侧边栏'}
             aria-expanded={!layout.folded}
             aria-controls="app-sidebar"

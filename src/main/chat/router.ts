@@ -30,10 +30,12 @@ import type {
   ThinkingLevel,
 } from '../../shared/protocol.ts'
 import {
+  buildStructuredSystemPrompt,
   driveFakeAssistantStream,
   errorMessageOf,
   extractUserMetaBlocks,
   fakeChatModelConfig,
+  formatResponsePersonalization,
   formatToolDisplay,
   hasModelConfig,
   loadAppExtensions,
@@ -50,6 +52,7 @@ import {
   toHistoryMessages,
   USER_ENVELOPE_MARKER,
   type AgentMode,
+  type PromptToolContribution,
   type ScriptedTurn,
 } from './pi-shared.ts'
 import {
@@ -112,6 +115,8 @@ export interface RouterOptions {
   thinkingLevel?: ThinkingLevel
   /** 受控 UI 块开关（app.db settings）；缺省 true，false 时系统提示不含 UI 说明 */
   uiBlocksEnabled?: boolean
+  /** 个性化回复偏好（app.db settings）；通过 Pi 的 addendum 分节注入，不修改默认 system prompt */
+  customSystemPrompt?: string
   onDispatchTask?: OnDispatchTask
   onInterruptTask?: OnInterruptTask
   onResumeTask?: OnResumeTask
@@ -491,37 +496,29 @@ function isUnconfiguredError(message: string): boolean {
   return /api key/i.test(message)
 }
 
-const ROUTER_SYSTEM_PROMPT =
-  '你是本地 Super-agent 的 Router，常驻主会话，负责理解用户意图、规划与记忆。分工：问答、知识检索、单步只读命令（查看状态/列目录等）自己直接做；写文件、改代码、多步执行、并行任务用 dispatch_task 派发给独立 Worker，不要自己执行。派发后任务异步执行，结果以 [task-report] 开头注回本会话，届时向用户简短转述；期间可用 task_status 查询、interrupt_task 叫停，已中止或重启中断的任务可用 resume_task 从断点续跑。预加载的 MEMORY.md 是长期记忆核心摘要与专题目录，回答时直接遵守；用户明确要求记住或出现值得跨会话留存的规则/决定时，调用 memory_write 写入对应专题文件；问题涉及专题目录中的细节或需查证未写入 MEMORY.md 的历史原话时，先调用 memory_read 或 search_transcripts 再作答，不要猜测。若 search_transcripts 未命中或结果揭示了新实体与线索，可换用同义词或新发现的关键词再次检索。'
+const ROUTER_PREAMBLE =
+  '你是 Synova 的主会话助手（Router），常驻对话流，负责理解用户意图、直接完成轻量请求、协调后台 Worker 与维护长期记忆。'
 
-// 受控 UI 块说明（随开关追加在系统提示末尾）：触发原则 + 响应式语法 + 15 组件目录 + 验证通过的交互示例
-const UI_BLOCKS_PROMPT = `受控 UI 块（行为优先于装饰）：仅当交互控件（滑块/开关/选项卡/按钮）、实时计算、并排对比或图表可视化能明显优于纯文本时，才在 Markdown 正文之后输出最多一个 \`ui\` 围栏；普通问答、解释、推理或写代码不要输出。Markdown 正文必须自包含，确保关闭 UI 块时纯文本仍然完整可读。
+const ROUTER_CORE_GUIDELINES = [
+  '回答简洁直接，匹配用户语言；涉及文件、命令或资料来源时明确标出路径或出处。',
+  '未经工具或上下文确认的事实、文件状态或执行结果不要猜测或编造。',
+] as const
 
-语法规则：
-- 可在单个根组件之前声明响应式状态 \`const [v, setV] = useState(初始值)\`（最多 16 个）和派生值 \`const x = 表达式\`（最多 24 个）；不要使用 \`let\`/\`var\`/\`function\`/\`import\`/\`export\` 或浏览器/Node 全局对象。
-- 表达式支持四则/比较/逻辑/三目运算符、模板字符串、\`Math.*\`、\`Number\`/\`String\`/\`Boolean\`、安全方法（\`toFixed\`/\`trim\`/\`toLowerCase\`/\`toUpperCase\`/\`includes\`/\`slice\`/\`join\`）及数组操作（\`map\`/\`filter\`/\`find\`/\`some\`/\`every\`）。
-- 交互事件：\`Button\` 支持 \`onClick={() => setX(...)}\`（或块体多条 setter）；\`Slider\`/\`Checkbox\`/\`Tabs\` 支持 \`onChange={setX}\` 或 \`onChange={(v) => setX(v)}\`。
-- 容器内支持条件渲染 \`{cond && <... />}\`、\`{cond ? <A /> : <B />}\` 与列表渲染 \`{items.map((item, i) => <... />)}\`；\`Text\`/\`Button\`/\`Callout\`/\`Badge\` 支持直接写子节点文本或插值。
+const ROUTER_TOOLS_FOOTER = '除上述工具外，当前会话还可能挂载 MCP 或扩展提供的其他工具。'
 
-可用组件（15 个）：
-- 布局容器（支持 children）：
-  - Stack：{ direction?: 'vertical'|'horizontal', gap?: 'sm'|'md'|'lg', align?: 'start'|'center'|'end'|'stretch', justify?: 'start'|'between'|'end' }
-  - Grid：{ columns?: 2|3|4, gap?: 'sm'|'md'|'lg' }
-  - Card：{ title?: string, subtitle?: string }
-- 展示组件：
-  - Text：{ text: string, variant?: 'title'|'body'|'caption', tone?: 'default'|'muted'|'ok'|'warn' }（支持子节点文本）
-  - Stat：{ label: string, value: string|number, hint?: string, tone?: 'default'|'ok'|'warn' }
-  - Badge：{ text: string, tone?: 'default'|'info'|'ok'|'warn' }（支持子节点文本）
-  - Divider：{ label?: string }
-  - Table：{ columns: string[], rows: (string|number)[][], caption?: string }
-  - BarChart：{ data: { label: string, value: number }[], title?: string, unit?: string }
-  - Progress：{ value: number, max?: number, label?: string, hint?: string, tone?: 'default'|'ok'|'warn' }
-  - Callout：{ text: string, tone?: 'info'|'ok'|'warn', title?: string }（支持子节点文本）
-- 交互控件：
-  - Slider：{ id?: string, label: string, min: number, max: number, step?: number, value: number, unit?: string, onChange?: fn }
-  - Button：{ label: string, variant?: 'primary'|'secondary'|'ghost', disabled?: boolean, onClick?: fn }（支持子节点文本）
-  - Checkbox：{ id?: string, label: string, checked: boolean, hint?: string, onChange?: fn }
-  - Tabs：{ id?: string, value: string, options: { label: string, value: string }[], onChange?: fn }
+// 受控 UI 块说明（随开关以 <ui_blocks> 独立分节追加）：触发原则 + 响应式语法 + 15 组件目录 + 合法示例
+const UI_BLOCKS_PROMPT = `受控 UI 块（行为优先于装饰）：仅当交互控件（滑块/开关/选项卡/按钮）、实时计算、并排对比或图表明显优于纯文本时，才在自包含的 Markdown 正文后输出最多一个 \`ui\` 围栏；普通问答、解释、推理或写代码不要输出。
+
+语法：
+- 单根组件前可声明 \`const [v, setV] = useState(初始值)\`（≤16）与派生 \`const x = 表达式\`（≤24）；禁用 \`let\`/\`var\`/\`function\`/\`import\`/\`export\` 及全局对象。
+- 支持算术/比较/逻辑/三目、模板字符串、\`Math.*\`、\`Number\`/\`String\`/\`Boolean\`、安全方法（\`toFixed\`/\`trim\`/\`toLowerCase\`/\`toUpperCase\`/\`includes\`/\`slice\`/\`join\`）及数组 \`map\`/\`filter\`/\`find\`/\`some\`/\`every\`。
+- 事件：\`Button\` 用 \`onClick={() => setX(...)}\`（支持块体多条 setter）；\`Slider\`/\`Checkbox\`/\`Tabs\` 用 \`onChange={setX}\` 或 \`onChange={(v) => setX(v)}\`。
+- 容器内支持 \`{cond && <... />}\`、\`{cond ? <A /> : <B />}\` 与 \`{items.map((item, i) => <... />)}\`；\`Text\`/\`Button\`/\`Callout\`/\`Badge\` 支持子节点文本或插值。
+
+组件（15 个）：
+- 容器（支持 children）：Stack({ direction?: 'vertical'|'horizontal', gap?: 'sm'|'md'|'lg', align?: 'start'|'center'|'end'|'stretch', justify?: 'start'|'between'|'end' })；Grid({ columns?: 2|3|4, gap?: 'sm'|'md'|'lg' })；Card({ title?, subtitle? })
+- 展示：Text({ text, variant?: 'title'|'body'|'caption', tone?: 'default'|'muted'|'ok'|'warn' })；Stat({ label, value, hint?, tone?: 'default'|'ok'|'warn' })；Badge({ text, tone?: 'default'|'info'|'ok'|'warn' })；Divider({ label? })；Table({ columns: string[], rows: (string|number)[][], caption? })；BarChart({ data: { label, value }[], title?, unit? })；Progress({ value, max?, label?, hint?, tone?: 'default'|'ok'|'warn' })；Callout({ text, tone?: 'info'|'ok'|'warn', title? })
+- 交互：Slider({ id?, label, min, max, step?, value, unit?, onChange? })；Button({ label, variant?: 'primary'|'secondary'|'ghost', disabled?, onClick? })；Checkbox({ id?, label, checked, hint?, onChange? })；Tabs({ id?, value, options: { label, value }[], onChange? })
 
 示例：
 \`\`\`ui
@@ -549,6 +546,14 @@ const longRun = target - easy - tempo
 // 模型 maxTokens 8192 给正文留 1024，因此 high 档 7168 已是上限；medium 4096 与它拉开距离。
 const ROUTER_THINKING_BUDGETS = { minimal: 1024, low: 2048, medium: 4096, high: 7168 }
 
+function createRouterBashTool(cwd: string) {
+  return defineTool({
+    ...createBashToolDefinition(cwd),
+    promptSnippet: '执行单步只读命令（查看状态、列目录、读取技能或文件片段）',
+    promptGuidelines: [],
+  })
+}
+
 // dispatch_task：把重活派给独立 Worker。taskId 由主进程生成，通过工具返回值回给模型
 function createDispatchTool(onDispatchTask: OnDispatchTask | undefined) {
   return defineTool({
@@ -556,7 +561,11 @@ function createDispatchTool(onDispatchTask: OnDispatchTask | undefined) {
     label: '派发任务',
     description:
       '把实际执行任务派发给独立 Worker（具备读写文件、执行命令的完整工具）。返回 taskId；任务结果完成后会自动注入本会话，届时再向用户汇报。',
-    promptSnippet: '派发实际执行任务给独立 Worker',
+    promptSnippet: '派发写文件、改代码、多步或并行执行任务给独立 Worker',
+    promptGuidelines: [
+      '问答、知识检索和单步只读命令直接完成；写文件、改代码、多步或并行任务用 dispatch_task 派发给独立 Worker，不要自己执行。',
+      '派发任务异步执行，完成后以 [task-report] 注回本会话，届时向用户简短转述；期间按需用 task_status 查询、interrupt_task 叫停或 resume_task 断点续跑。',
+    ],
     parameters: Type.Object({
       title: Type.String({ description: '任务的简短标题' }),
       prompt: Type.String({ description: '给 Worker 的完整任务指令' }),
@@ -577,7 +586,7 @@ function createTaskStatusTool(onTaskStatus: OnTaskStatus | undefined) {
     name: 'task_status',
     label: '任务状态',
     description: '查询任务列表与状态（id/标题/状态/创建与结束时间）。不传 taskId 返回全部任务。',
-    promptSnippet: '查询任务列表与状态',
+    promptSnippet: '查询后台任务列表与状态',
     parameters: Type.Object({
       taskId: Type.Optional(Type.String({ description: '只查这一个任务' })),
     }),
@@ -608,7 +617,7 @@ function createInterruptTool(onInterruptTask: OnInterruptTask | undefined) {
     label: '中止任务',
     description:
       '立即中止一个进行中的任务：Worker 会被叫停，状态置为 aborted，不再有任何产出。不传 taskId 时中止最近一个进行中的任务。',
-    promptSnippet: '中止进行中的任务',
+    promptSnippet: '中止进行中的后台任务',
     parameters: Type.Object({
       taskId: Type.Optional(Type.String({ description: '要中止的任务 id，缺省取最近一个进行中的任务' })),
     }),
@@ -650,7 +659,10 @@ function createSearchKnowledgeTool(onSearchKnowledge: OnSearchKnowledge | undefi
     label: '知识检索',
     description:
       '检索已导入的知识库，返回与查询相关的编号片段（含文档标题与段落标题）。回答需要资料支撑时先调用它；若当前会话附带了特定 PDF 文档，可传 docId 限定优先检索该文档。',
-    promptSnippet: '检索知识库',
+    promptSnippet: '检索已导入的知识库文档片段',
+    promptGuidelines: [
+      '需要本地知识库支撑时先调用 search_knowledge；消息附带 <attached_pdf> 标记且询问该文档时，优先传入对应 docId 检索。',
+    ],
     parameters: Type.Object({
       query: Type.String({ description: '要检索的问题或关键词' }),
       docId: Type.Optional(Type.String({ description: '可选：限定只检索指定 docId 的已导入文档' })),
@@ -675,7 +687,10 @@ function createMemoryReadTool(agentDir: string) {
     name: 'memory_read',
     label: '读取记忆',
     description: '读取长期记忆：不传 name 返回顶层 MEMORY.md 与专题目录；传 name 返回对应 memory/<name>.md 专题全文。',
-    promptSnippet: '读取长期记忆总览或专题文件',
+    promptSnippet: '读取长期记忆总览或指定专题文件',
+    promptGuidelines: [
+      '预加载的 MEMORY.md 是长期记忆摘要与专题目录，直接遵守；涉及专题细节或需查证未写入 MEMORY.md 的历史原话时，先调 memory_read 或 search_transcripts，不要猜测。',
+    ],
     parameters: Type.Object({
       name: Type.Optional(Type.String({ description: '专题文件名，可带或不带 memory/ 前缀与 .md 后缀' })),
     }),
@@ -702,7 +717,8 @@ function createMemoryWriteTool(agentDir: string, onMemoryChanged: (() => void) |
     name: 'memory_write',
     label: '写入记忆',
     description: '写入或更新中层记忆专题 memory/<name>.md，并同步更新 MEMORY.md 文末专题目录。单文件上限 16 KB。',
-    promptSnippet: '写入长期记忆专题文件',
+    promptSnippet: '写入或更新长期记忆专题文件并同步目录',
+    promptGuidelines: ['用户明确要求记住或出现值得跨会话留存的规则/决定时，调用 memory_write 写入对应专题文件。'],
     parameters: Type.Object({
       name: Type.String({ description: '专题文件名（仅字母、数字、-、_，可省略 .md 后缀）' }),
       content: Type.String({ description: '专题 Markdown 全文' }),
@@ -731,7 +747,8 @@ function createSearchTranscriptsTool(agentDir: string) {
     label: '检索历史对话',
     description:
       '基于 FTS5 检索历史会话记录（*.jsonl）与记忆专题（memory/*.md），支持中文连续短语、代码标识符与多词检索，用于查证未写入 MEMORY.md 的历史原话与专题细节。',
-    promptSnippet: '检索历史会话与记忆专题',
+    promptSnippet: '检索历史会话记录与记忆专题',
+    promptGuidelines: ['若 search_transcripts 未命中或结果揭示了新实体与线索，换用同义词或新关键词再次检索。'],
     parameters: Type.Object({
       query: Type.String({ description: '检索关键词、中文短语或代码标识符（多词可空格分隔）' }),
       limit: Type.Optional(Type.Number({ description: '返回条数上限（1-20，默认 8）' })),
@@ -753,6 +770,23 @@ function createSearchTranscriptsTool(agentDir: string) {
   })
 }
 
+export function buildRouterSystemPrompt(options: {
+  tools?: readonly PromptToolContribution[]
+  uiBlocksEnabled?: boolean
+}): string {
+  const sections: Array<{ name: string; content: string }> = []
+  if (options.uiBlocksEnabled !== false) {
+    sections.push({ name: 'ui_blocks', content: UI_BLOCKS_PROMPT })
+  }
+  return buildStructuredSystemPrompt({
+    preamble: ROUTER_PREAMBLE,
+    tools: options.tools,
+    toolsFooter: ROUTER_TOOLS_FOOTER,
+    guidelines: ROUTER_CORE_GUIDELINES,
+    sections,
+  })
+}
+
 export async function createRouter(options: RouterOptions): Promise<Router> {
   const {
     mode,
@@ -770,8 +804,6 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
   } = options
   // 全局档位是唯一真相源：每次建会话都传，缺省 off。SDK 默认 medium 会在未设置时悄悄打开思考。
   const thinkingLevel = options.thinkingLevel ?? 'off'
-  const systemPrompt =
-    options.uiBlocksEnabled === false ? ROUTER_SYSTEM_PROMPT : `${ROUTER_SYSTEM_PROMPT}\n\n${UI_BLOCKS_PROMPT}`
   // 上下文文件（AGENTS.md/CLAUDE.md 记忆）：agentDir + cwd 祖先链，pi 的 loadProjectContextFiles 显式加载，
   // 无 agentDir 时不加载（空数组 → 系统提示词与原行为一致）
   const contextFiles = agentDir ? loadProjectContextFiles({ cwd: cwd ?? process.cwd(), agentDir }) : []
@@ -781,7 +813,7 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
   // 内置 exec 四件套仍被 noTools:'builtin' 排除；bash 作为显式注册的自定义工具放行（见 router.test.ts 的工具集契约）
   const sessionCwd = cwd ?? process.cwd()
   const customTools = [
-    defineTool(createBashToolDefinition(sessionCwd)),
+    createRouterBashTool(sessionCwd),
     createDispatchTool(onDispatchTask),
     createInterruptTool(onInterruptTask),
     createResumeTaskTool(onResumeTask),
@@ -795,6 +827,11 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
         ]
       : []),
   ]
+  const systemPrompt = buildRouterSystemPrompt({
+    tools: customTools,
+    uiBlocksEnabled: options.uiBlocksEnabled,
+  })
+  const appendSystemPrompt = formatResponsePersonalization(options.customSystemPrompt)
   let llmCalls = 0
   // 持久会话三态：newSession 强制新建；resumeSessionId 精确续接（未命中回落 continueRecent）；缺省 continueRecent
   //（continueRecent 有则继续、无则新建；SessionManager.create 会立即落盘，由 continueRecent 统一处理）
@@ -891,7 +928,7 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
       thinkingLevel,
       sessionManager,
       settingsManager: SettingsManager.inMemory({ thinkingBudgets: ROUTER_THINKING_BUDGETS }),
-      resourceLoader: minimalResourceLoader(systemPrompt, contextFiles, extensions, skills),
+      resourceLoader: minimalResourceLoader(systemPrompt, contextFiles, extensions, skills, appendSystemPrompt),
       noTools: 'builtin',
       customTools,
     }))
@@ -916,7 +953,7 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
       ...(explicitModel ? { model: explicitModel.model, modelRuntime: explicitModel.modelRuntime } : {}),
       sessionManager,
       settingsManager: SettingsManager.inMemory({ thinkingBudgets: ROUTER_THINKING_BUDGETS }),
-      resourceLoader: minimalResourceLoader(systemPrompt, contextFiles, extensions, skills),
+      resourceLoader: minimalResourceLoader(systemPrompt, contextFiles, extensions, skills, appendSystemPrompt),
       noTools: 'builtin',
       customTools,
     }))

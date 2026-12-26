@@ -43,7 +43,7 @@ describe('stripSkillBlocks and chat unwrapping', () => {
       { role: 'assistant', content: '好的' },
     ])
     assert.deepEqual(history, [
-      { id: 'history-0', role: 'user', content: '帮我用 /alpha 写周报' },
+      { id: 'history-0', role: 'user', content: '帮我用 /alpha 写周报', skills: ['alpha'] },
       { id: 'history-1', role: 'assistant', content: '好的' },
     ])
 

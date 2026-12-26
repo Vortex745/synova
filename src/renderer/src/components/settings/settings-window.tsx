@@ -1,10 +1,11 @@
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { Brain, LoaderCircle, Plug, Puzzle, SlidersHorizontal, X, type LucideIcon } from 'lucide-react'
+import { Brain, LoaderCircle, Plug, Puzzle, SlidersHorizontal, Sparkles, X, type LucideIcon } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { SIDEBAR_ROW, SIDEBAR_ROW_CURRENT, SIDEBAR_ROW_IDLE } from '@/components/layout/row'
 import { MemoryCard } from '@/components/memory/memory-card'
 import { GeneralPanel } from '@/components/settings/general-panel'
 import { McpPanel } from '@/components/settings/mcp-panel'
+import { PersonalizationPanel } from '@/components/settings/personalization-panel'
 import { SkillsPanel } from '@/components/settings/skills-panel'
 import { Button } from '@/components/motion/button/base'
 import { EASE_EXIT } from '@/lib/ease'
@@ -16,7 +17,7 @@ import { useScrollLock } from '@/lib/scroll-lock'
 import { cn } from '@/lib/utils'
 import { useMemoryStore } from '@/stores/memory-store'
 
-export type SettingsTab = 'memory' | 'general' | 'mcp' | 'skills'
+export type SettingsTab = 'memory' | 'general' | 'personalization' | 'mcp' | 'skills'
 
 interface SettingsNavItem {
   id: SettingsTab
@@ -27,11 +28,11 @@ interface SettingsNavItem {
 const SETTINGS_NAV: SettingsNavItem[] = [
   { id: 'memory', label: '长期记忆', icon: Brain },
   { id: 'general', label: '通用', icon: SlidersHorizontal },
+  { id: 'personalization', label: '个性化', icon: Sparkles },
   { id: 'mcp', label: 'MCP', icon: Plug },
   { id: 'skills', label: 'Skills', icon: Puzzle },
 ]
 
-// 设置窗口：左侧分类导航 + 右侧独立滚动内容区，承载长期记忆、通用、MCP 与 Skills。
 export function SettingsWindow({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('memory')
   const tabRefs = useRef<Partial<Record<SettingsTab, HTMLButtonElement | null>>>({})
@@ -146,7 +147,7 @@ export function SettingsWindow({ open, onClose }: { open: boolean; onClose: () =
                     role="tablist"
                     aria-label="设置分类"
                     onKeyDown={onTabListKeyDown}
-                    className="scrollbar-hide flex flex-col gap-1 max-md:w-full max-md:flex-row max-md:justify-between max-md:gap-1"
+                    className="scrollbar-hide flex flex-col gap-1 max-md:w-full max-md:flex-row max-md:justify-start max-md:gap-1 max-md:overflow-x-auto"
                   >
                     {SETTINGS_NAV.map((item) => {
                       const selected = item.id === activeTab
@@ -201,6 +202,8 @@ export function SettingsWindow({ open, onClose }: { open: boolean; onClose: () =
                         <MemoryCard />
                       ) : activeItem.id === 'general' ? (
                         <GeneralPanel />
+                      ) : activeItem.id === 'personalization' ? (
+                        <PersonalizationPanel />
                       ) : activeItem.id === 'mcp' ? (
                         <McpPanel />
                       ) : (

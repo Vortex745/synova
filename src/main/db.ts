@@ -6,6 +6,7 @@ import type { SendShortcut, ThinkingTier } from '../shared/protocol.ts'
 import {
   DEFAULT_SEND_SHORTCUT,
   DEFAULT_THINKING_TIER,
+  normalizeSystemPrompt,
   parseThinkingTier,
   tierForLegacyLevel,
 } from '../shared/protocol.ts'
@@ -48,6 +49,7 @@ export const MEMORY_PINNED_POS_KEY = 'memory.pinnedPos'
 export const UI_BLOCKS_ENABLED_KEY = 'ui.blocks.enabled'
 // 发送快捷键（"chat.sendShortcut" 'enter'|'ctrl-enter'）：缺省 'enter'
 export const CHAT_SEND_SHORTCUT_KEY = 'chat.sendShortcut'
+export const CHAT_SYSTEM_PROMPT_KEY = 'chat.systemPrompt'
 // Skills 启停状态（"skills.enabledMap" JSON Record<string, boolean>）：key 为 `${source}:${name}`
 export const SKILLS_ENABLED_MAP_KEY = 'skills.enabledMap'
 
@@ -74,6 +76,11 @@ export function getUiBlocksEnabledSetting(db: AppDb): boolean {
 // 缺省 'enter'；只有显式 'ctrl-enter' 为 Ctrl/Cmd+Enter 发送
 export function getSendShortcutSetting(db: AppDb): SendShortcut {
   return getSetting(db, CHAT_SEND_SHORTCUT_KEY) === 'ctrl-enter' ? 'ctrl-enter' : DEFAULT_SEND_SHORTCUT
+}
+
+export function getSystemPromptSetting(db: AppDb): string {
+  const raw = getSetting(db, CHAT_SYSTEM_PROMPT_KEY)
+  return raw ? normalizeSystemPrompt(raw) : ''
 }
 
 export function getSkillsEnabledMap(db: AppDb): Record<string, boolean> {

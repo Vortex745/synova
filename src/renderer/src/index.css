@@ -139,9 +139,12 @@
   --skill-chip-fg: oklch(45% 0.16 245);
   --skill-chip-border: oklch(62% 0.16 245 / 0.28);
   --skill-chip-hover-bg: oklch(62% 0.16 245 / 0.18);
+  /* 用户实心气泡（--primary 亮暗反相）内的行内技能令牌：亮色深气泡上用高明度冷蓝 */
+  --skill-chip-on-primary-fg: oklch(84% 0.11 245);
+  --skill-chip-on-primary-border: oklch(84% 0.11 245 / 0.45);
 
-  /* Inset 外壳：侧边栏是地面，页面与第二栏是卡片。三阶灰都保证 4.5:1 */
-  --shell-ground: oklch(96% 0 0);
+  /* Inset 外壳：侧边栏是地面，页面与第二栏是卡片。三阶灰都保证 4.5:1；亮色实值与 Windows titleBarOverlay 对齐 */
+  --shell-ground: #f2f2f2;
   --shell-page: oklch(99% 0 0);
   --shell-line: oklch(15% 0 0 / 0.09);
   --shell-row: var(--muted-foreground);
@@ -288,6 +291,9 @@
   --skill-chip-fg: oklch(87% 0.1 245);
   --skill-chip-border: oklch(72% 0.14 245 / 0.34);
   --skill-chip-hover-bg: oklch(72% 0.14 245 / 0.24);
+  /* 暗色模式下用户实心气泡翻白（#f5f5f5），回切深冷蓝保证对比度 >= 4.5:1 */
+  --skill-chip-on-primary-fg: oklch(45% 0.16 245);
+  --skill-chip-on-primary-border: oklch(62% 0.16 245 / 0.35);
 
   /* 暗色上层更亮：地面 #151515，卡片 #1c1c1c */
   --shell-ground: #151515;
@@ -313,7 +319,6 @@
   }
   html {
     @apply font-sans;
-    scrollbar-gutter: stable;
   }
   body {
     @apply bg-background text-foreground antialiased;
@@ -434,6 +439,14 @@
   text-decoration-color: var(--skill-chip-border);
 }
 
+.skill-chip-on-primary {
+  color: var(--skill-chip-on-primary-fg);
+}
+
+.skill-chip-on-primary:hover {
+  text-decoration-color: var(--skill-chip-on-primary-border);
+}
+
 .skill-chip:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
@@ -525,10 +538,9 @@
   text-wrap: balance;
 }
 
-/* 中文正文：整数字符行宽 + 两端对齐（窄栏与英文段落由 lang 排除） */
+/* 中文正文：两端对齐并撑满同轴时间线（窄栏与英文段落由 lang 排除） */
 .chat-markdown :where(p, li):lang(zh),
 .prose-body-zh:lang(zh) {
-  max-width: 46em;
   text-align: justify;
 }
 
@@ -949,7 +961,7 @@ body[data-recede='true'] .shell-page-card {
 .shell-fold {
   position: absolute;
   top: 16px;
-  inset-inline-start: calc(188px - var(--fold) * 172px);
+  inset-inline-start: calc(192px - var(--fold) * 176px);
   z-index: 20;
   -webkit-app-region: no-drag;
 }
@@ -1009,7 +1021,7 @@ body[data-recede='true'] .synova-toast-host {
     inset: 0;
     width: auto;
     z-index: 25;
-    padding-top: calc(56px + env(safe-area-inset-top, 0px) + 8px);
+    padding-top: calc(48px + env(safe-area-inset-top, 0px) + 8px);
     padding-bottom: max(16px, env(safe-area-inset-bottom, 0px));
     padding-inline: max(16px, env(safe-area-inset-left, 0px)) max(16px, env(safe-area-inset-right, 0px));
     background: var(--shell-ground);
@@ -1044,7 +1056,8 @@ body[data-recede='true'] .synova-toast-host {
   }
 
   .shell-page-header {
-    height: calc(56px + env(safe-area-inset-top, 0px));
+    display: block;
+    height: calc(48px + env(safe-area-inset-top, 0px));
   }
 
   .shell-fold {
@@ -1069,10 +1082,12 @@ body[data-recede='true'] .synova-toast-host {
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    height: calc(56px + env(safe-area-inset-top, 0px));
+    height: calc(48px + env(safe-area-inset-top, 0px));
     padding-top: env(safe-area-inset-top, 0px);
     padding-inline-start: max(16px, env(safe-area-inset-left, 0px));
-    padding-inline-end: max(12px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)));
+    padding-inline-end: max(8px, env(safe-area-inset-right, 0px));
+    background: var(--shell-page);
+    border-bottom: 1px solid var(--shell-line);
     -webkit-app-region: drag;
   }
 
@@ -1141,7 +1156,7 @@ body[data-recede='true'] .synova-toast-host {
   }
 
   .shell-fold {
-    inset-inline-start: 188px;
+    inset-inline-start: 192px;
   }
 
   .app-shell[data-folded='true'] .shell-fold {

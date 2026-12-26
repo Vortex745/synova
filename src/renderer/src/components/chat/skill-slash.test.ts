@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'vitest'
 import type { SkillCardView } from '../../../../shared/protocol.ts'
-import { detectSlashTrigger, filterSkillsForSlash, serializeComposerSegments } from './skill-slash.ts'
+import {
+  detectSlashTrigger,
+  filterSkillsForSlash,
+  parseUserMessageSegments,
+  serializeComposerSegments,
+  skillNamesFromIds,
+} from './skill-slash.ts'
 
 function makeSkill(name: string, description: string, source: 'global' | 'imported' = 'global'): SkillCardView {
   return {
@@ -81,5 +87,40 @@ describe('skill-slash helpers', () => {
     )
 
     assert.deepEqual(serializeComposerSegments([{ kind: 'text', text: '   ' }]), { text: '', skillIds: [] })
+  })
+
+  it('extracts deduplicated skill names from skillIds', () => {
+    assert.deepEqual(skillNamesFromIds(['global:bro', 'imported:alpha', 'global:bro', 'plain']), [
+      'bro',
+      'alpha',
+      'plain',
+    ])
+    assert.deepEqual(skillNamesFromIds(undefined), [])
+  })
+
+  it('parses sent user message into inline skill chips only for attached skills at command boundaries', () => {
+    // 单个技能与纯文本无引用技能
+    assert.deepEqual(parseUserMessageSegments('/bro', ['bro']), [{ kind: 'skill', name: 'bro' }])
+    assert.deepEqual(parseUserMessageSegments('/bro'), [{ kind: 'text', text: '/bro' }])
+
+    // 混合正文、换行、中文标点、多技能且最长名优先匹配
+    assert.deepEqual(
+      parseUserMessageSegments('帮我用 /chart-pro 和 /chart，总结一下\n/bro', ['chart', 'chart-pro', 'bro']),
+      [
+        { kind: 'text', text: '帮我用 ' },
+        { kind: 'skill', name: 'chart-pro' },
+        { kind: 'text', text: ' 和 ' },
+        { kind: 'skill', name: 'chart' },
+        { kind: 'text', text: '，总结一下\n' },
+        { kind: 'skill', name: 'bro' },
+      ]
+    )
+
+    // URL 与路径绝不误匹配
+    assert.deepEqual(parseUserMessageSegments('参考 https://example.com/bro 和 /bro/sub，用 /bro 查一下', ['bro']), [
+      { kind: 'text', text: '参考 https://example.com/bro 和 /bro/sub，用 ' },
+      { kind: 'skill', name: 'bro' },
+      { kind: 'text', text: ' 查一下' },
+    ])
   })
 })

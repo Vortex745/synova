@@ -10,7 +10,15 @@ export function createRouterSlot<T>(): RouterSlot<T> {
   let promise: Promise<T> | null = null
   return {
     current: () => promise,
-    ensure: (create) => (promise ??= create()),
+    ensure: (create) => {
+      if (promise) return promise
+      const created = create()
+      promise = created
+      void created.catch(() => {
+        if (promise === created) promise = null
+      })
+      return created
+    },
     release: (captured, resolved, dispose) => {
       if (resolved === undefined || promise !== captured) return false
       dispose(resolved)

@@ -2,8 +2,8 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { ADMIN_PORT_DEFAULT } from '../shared/admin.ts'
-import { WIN_SET_OVERLAY_CHANNEL, type WindowOverlayTheme } from '../shared/protocol.ts'
-import { parseIpcRequest, windowSetOverlayRequestSchema } from './ipc-schemas.ts'
+import { WIN_CONTROL_CHANNEL, WIN_SET_OVERLAY_CHANNEL, WIN_STATE_CHANNEL } from '../shared/protocol.ts'
+import { parseIpcRequest, windowControlRequestSchema, windowSetOverlayRequestSchema } from './ipc-schemas.ts'
 import { registerChatIpc } from './chat/ipc.ts'
 import { openDb } from './db.ts'
 import { createLogger, initLogger } from './logger.ts'
@@ -36,12 +36,6 @@ loadDotEnv()
 let mainWin: BrowserWindow | null = null
 let chatIpc: ReturnType<typeof registerChatIpc> | null = null
 
-// titleBarOverlay 的 color 需不透明色，值与 index.css 的 --shell-page（页面卡片底色）实值一致；主题同步经 win:set-overlay
-const WINDOW_OVERLAY_COLORS: Record<WindowOverlayTheme, { color: string; symbolColor: string }> = {
-  light: { color: '#fcfcfc', symbolColor: '#171717' },
-  dark: { color: '#1c1c1c', symbolColor: '#f5f5f5' },
-}
-
 const isWindows = process.platform === 'win32'
 
 // 更名后沿用旧数据目录，避免升级后丢会话与配置；--user-data-dir 显式隔离时让位
@@ -67,9 +61,8 @@ function createWindow(): void {
     minHeight: 600,
     show: false,
     autoHideMenuBar: true,
+    // Windows 仅隐藏原生标题栏、关闭 titleBarOverlay，由渲染层在圆角卡片内部绘制同心窗口按钮，保持四边 8px 灰边等厚且不裁切圆角
     titleBarStyle: isWindows ? 'hidden' : undefined,
-    // height 48 与 header h-12 对齐（height 仅 Windows 支持，非 win32 不启用）
-    titleBarOverlay: isWindows ? { ...WINDOW_OVERLAY_COLORS.light, height: 48 } : undefined,
     webPreferences: {
       preload: join(import.meta.dirname, '../preload/index.js'),
       sandbox: true,
@@ -80,6 +73,12 @@ function createWindow(): void {
   win.on('closed', () => {
     mainWin = null
   })
+
+  const emitWindowState = () => {
+    if (!win.isDestroyed()) win.webContents.send(WIN_STATE_CHANNEL, { maximized: win.isMaximized() })
+  }
+  win.on('maximize', emitWindowState)
+  win.on('unmaximize', emitWindowState)
 
   win.once('ready-to-show', () => win.show())
 
@@ -160,11 +159,22 @@ void app
       agentDir: join(userData, 'pi-agent'),
       onSkillsUpdated: chatIpc.notifySkillsUpdated,
     })
-    ipcMain.handle(WIN_SET_OVERLAY_CHANNEL, (event, request: unknown) => {
-      const { theme } = parseIpcRequest(windowSetOverlayRequestSchema, WIN_SET_OVERLAY_CHANNEL, request)
-      if (!isWindows) return
+    ipcMain.handle(WIN_SET_OVERLAY_CHANNEL, (_event, request: unknown) => {
+      parseIpcRequest(windowSetOverlayRequestSchema, WIN_SET_OVERLAY_CHANNEL, request)
+    })
+    ipcMain.handle(WIN_CONTROL_CHANNEL, (event, request: unknown) => {
+      const { action } = parseIpcRequest(windowControlRequestSchema, WIN_CONTROL_CHANNEL, request)
       const win = BrowserWindow.fromWebContents(event.sender)
-      if (win && !win.isDestroyed()) win.setTitleBarOverlay(WINDOW_OVERLAY_COLORS[theme])
+      if (!win || win.isDestroyed()) return { maximized: false }
+      if (action === 'minimize') win.minimize()
+      else if (action === 'toggle-maximize') {
+        if (win.isMaximized()) win.unmaximize()
+        else win.maximize()
+      } else if (action === 'close') {
+        win.close()
+        return { maximized: false }
+      }
+      return { maximized: win.isMaximized() }
     })
     createWindow()
 

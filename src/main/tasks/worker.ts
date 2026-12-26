@@ -27,6 +27,7 @@ import { createLogger } from '../logger.ts'
 
 const tasksLog = createLogger('tasks')
 import {
+  buildStructuredSystemPrompt,
   driveFakeAssistantStream,
   errorMessageOf,
   fakeChatModelConfig,
@@ -37,6 +38,7 @@ import {
   toolCallLabel,
   workerResourceLoader,
   type AgentMode,
+  type PromptToolContribution,
   type ScriptedTurn,
 } from '../chat/pi-shared.ts'
 import { resolveSubagentExtension } from '../chat/subagent-extension.ts'
@@ -99,14 +101,62 @@ export function computeResumeTurnBudget(maxTurns: number, turnsUsed: number): nu
 export const RESUME_WORKER_PROMPT_PREFIX = '任务从上次暂停处恢复。'
 export const RESUME_WORKER_INSTRUCTION = `${RESUME_WORKER_PROMPT_PREFIX}请先核对任务目录当前已有文件与已完成进度，不要重复已完成的工作，继续完成原任务并在结束时调用 report_result。`
 
-const WORKER_SYSTEM_PROMPT = [
-  '你是独立 Worker，在任务目录内完成分派的任务。',
+const WORKER_PREAMBLE = '你是独立 Worker，在当前任务目录内完成分派的任务。'
+
+const WORKER_BUILTIN_TOOLS: readonly PromptToolContribution[] = [
+  {
+    name: 'read',
+    promptSnippet: '读取文件内容（支持 offset/limit 分段读取）',
+    promptGuidelines: ['读文件优先用 read，不要用 bash 跑 cat/sed。'],
+  },
+  {
+    name: 'edit',
+    promptSnippet: '精确替换文件片段，支持单次调用传入多处不重叠修改（edits[]）',
+    promptGuidelines: [
+      '局部修改优先用 edit，改前先 read 原文；同文件多处改动合并进同一次 edits[]，每项 oldText 保持唯一且最小、互不重叠。',
+    ],
+  },
+  {
+    name: 'write',
+    promptSnippet: '创建新文件或整文件重写',
+    promptGuidelines: ['仅在新建文件或整文件重写时使用 write。'],
+  },
+  {
+    name: 'bash',
+    promptSnippet: '执行命令（含 ls、rg、find 等目录与内容检索）',
+    promptGuidelines: ['列目录、搜索内容和查找文件用 bash（ls/rg/find）。'],
+  },
+]
+
+const WORKER_CORE_GUIDELINES = [
   '只读写任务目录内的文件；不要读取模型凭据、应用数据库或 Router 会话文件。',
-  '先写一句计划（要做什么、怎么做），再调用工具；根据工具结果修改计划。',
-  '改文件前先读取原文，改完后读回确认；执行命令后读取输出再判断成败。',
-  '结束时必须调用 report_result，把实际产生或修改的文件路径填进 artifacts；没有产物就在 summary 里说明。',
-  '不要声称未确认的结果。',
-].join('\n')
+  '先写一句简短计划再调用工具，按工具结果调整；改完文件读回确认，跑完命令看退出码与输出再判断成败。',
+  '保持简洁，明确写出文件路径，不要声称未确认的结果。',
+] as const
+
+const WORKER_REPORT_SNIPPET = '任务结束时汇报结果与产物路径'
+const WORKER_REPORT_GUIDELINE =
+  '结束时必须调用 report_result，把实际产生或修改的相对文件路径填入 artifacts；无产物填空数组并在 summary 中说明。'
+
+export function buildWorkerSystemPrompt(
+  options: {
+    extraTools?: readonly PromptToolContribution[]
+    hasSubagent?: boolean
+  } = {}
+): string {
+  const reportFallback: PromptToolContribution = {
+    name: REPORT_RESULT_TOOL_NAME,
+    promptSnippet: WORKER_REPORT_SNIPPET,
+    promptGuidelines: [WORKER_REPORT_GUIDELINE],
+  }
+  const extraTools = options.extraTools ?? [reportFallback]
+  return buildStructuredSystemPrompt({
+    preamble: WORKER_PREAMBLE,
+    tools: [...WORKER_BUILTIN_TOOLS, ...extraTools],
+    toolsFooter: options.hasSubagent ? '除上述工具外，当前会话还提供 subagent 工具用于委派隔离的子任务。' : undefined,
+    guidelines: WORKER_CORE_GUIDELINES,
+  })
+}
 
 const BUDGET_REMINDER =
   '已达到回合预算的收尾回合：立即停止扩展工作，调用 report_result 汇报已完成的内容、未完成的部分和实际产物路径。'
@@ -227,7 +277,8 @@ function createReportResultTool(taskDir: string, onReport: (report: WorkerReport
     label: '汇报结果',
     description:
       '任务结束时调用：status=ok 表示任务已完成，failed 表示无法完成。artifacts 是产生或修改的文件路径（相对任务目录），没有产物给空数组。',
-    promptSnippet: '任务结束时汇报结果',
+    promptSnippet: WORKER_REPORT_SNIPPET,
+    promptGuidelines: [WORKER_REPORT_GUIDELINE],
     parameters: Type.Object({
       status: Type.Union([Type.Literal('ok'), Type.Literal('failed')]),
       summary: Type.String({ description: '给用户看的一句话结果；没有产物时说明没有产生文件' }),
@@ -406,13 +457,14 @@ async function createWorkerSession(options: {
   } else {
     sessionManager = sessionDir ? SessionManager.create(taskDir, sessionDir) : SessionManager.inMemory()
   }
+  const hasSubagent = extensions.extensions.some((extension) => extension.tools.has('subagent'))
   const base = {
     cwd: taskDir,
     agentDir,
     sessionManager,
     settingsManager: SettingsManager.inMemory(),
     resourceLoader: workerResourceLoader(
-      WORKER_SYSTEM_PROMPT,
+      buildWorkerSystemPrompt({ extraTools: [reportTool], hasSubagent }),
       skills,
       loadWorkerContextFiles(taskDir, agentDir),
       extensions

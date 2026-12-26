@@ -480,15 +480,30 @@ export function Composer({
   }
 
   const onInput = () => {
-    if (composingRef.current) return
+    if (composingRef.current) {
+      // IME 组字期间同步清空占位符，避免预编辑文字与占位符重叠
+      const el = editorRef.current
+      if (el) setIsEmpty(isEditorVisuallyEmpty(el))
+      return
+    }
     setHoverCloseSignal((value) => value + 1)
     syncFromDom()
     updateSlashFromSelection()
   }
 
-  const onCompositionStart = (_event: CompositionEvent<HTMLDivElement>) => {
+  const onCompositionStart = (event: CompositionEvent<HTMLDivElement>) => {
     composingRef.current = true
     closeSlashMenu()
+    if (event.data.length > 0) setIsEmpty(false)
+  }
+
+  const onCompositionUpdate = (event: CompositionEvent<HTMLDivElement>) => {
+    if (event.data.length > 0) {
+      setIsEmpty(false)
+      return
+    }
+    const el = editorRef.current
+    if (el) setIsEmpty(isEditorVisuallyEmpty(el))
   }
 
   const onCompositionEnd = (_event: CompositionEvent<HTMLDivElement>) => {
@@ -686,6 +701,7 @@ export function Composer({
         style={{ minHeight: minRows * LINE_HEIGHT, maxHeight: maxRows * LINE_HEIGHT }}
         onInput={onInput}
         onCompositionStart={onCompositionStart}
+        onCompositionUpdate={onCompositionUpdate}
         onCompositionEnd={onCompositionEnd}
         onPaste={onPaste}
         onKeyDown={onKeyDown}

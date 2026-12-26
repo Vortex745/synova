@@ -33,8 +33,25 @@ test('thinking deltas append to one line without touching message content', () =
   const state = useChatStore.getState()
   assert.equal(state.thinkingByKey['m1:0']!.text, '先拆解，再作答')
   assert.equal(state.thinkingByKey['m1:0']!.phase, 'end')
+  assert.equal(typeof state.thinkingByKey['m1:0']!.durationMs, 'number')
+  assert.ok(state.thinkingByKey['m1:0']!.durationMs! >= 0)
   assert.equal(state.timelineRefs.filter((r) => r.kind === 'thinking').length, 1, 'one ref per thinking key')
   assert.equal(Object.keys(state.messagesById).length, 0, 'thinking never writes into messagesById')
+})
+
+test('standalone thinking end and restored history leave durationMs undefined', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatThinking({ key: 'm1:0', phase: 'end', delta: '单包终态' })
+  assert.equal(useChatStore.getState().thinkingByKey['m1:0']!.durationMs, undefined)
+
+  store.applyChatHistory({
+    messages: [
+      { id: 'u1', role: 'user', content: '问' },
+      { id: 'a1', role: 'assistant', content: '答', thinking: '历史推理' },
+    ],
+  })
+  assert.equal(useChatStore.getState().thinkingByKey['a1:history']!.durationMs, undefined)
 })
 
 test('history with thinking blocks restores the thinking row before the message', () => {
@@ -511,4 +528,56 @@ test('uiStateByKey lifecycle: reset, dropLastAssistantTurn, and deleteMessage/re
 
   store.applyChatHistory({ messages: [], reset: true })
   assert.deepEqual(useChatStore.getState().uiStateByKey, {})
+})
+
+test('hydrateStatus populates availableTiers and chat status from main process and tolerates failure', async () => {
+  reset()
+  useChatStore.setState({
+    currentSessionId: null,
+    thinkingTier: 'high',
+    availableTiers: [],
+    context: { tokens: 0, window: 0, acpEnabled: false },
+    uiBlocksEnabled: true,
+    sendShortcut: 'enter',
+    systemPrompt: 'keep-me',
+    checkpoint: null,
+  })
+  let fail = false
+  const api = {
+    getChatStatus: async () => {
+      if (fail) throw new Error('ipc unavailable')
+      return {
+        sessionId: 'sess-42',
+        thinkingTier: 'max' as const,
+        availableTiers: ['low', 'high', 'max'] as const,
+        context: { tokens: 1200, window: 131072, acpEnabled: true },
+        uiBlocksEnabled: false,
+        sendShortcut: 'ctrl-enter' as const,
+        systemPrompt: undefined as unknown as string,
+        checkpoint: null,
+      }
+    },
+  }
+  const host = globalThis as unknown as { window?: unknown }
+  const previous = host.window
+  host.window = { api }
+  try {
+    const status = await useChatStore.getState().hydrateStatus()
+    assert.ok(status)
+    const state = useChatStore.getState()
+    assert.equal(state.currentSessionId, 'sess-42')
+    assert.equal(state.thinkingTier, 'max')
+    assert.deepEqual(state.availableTiers, ['low', 'high', 'max'])
+    assert.deepEqual(state.context, { tokens: 1200, window: 131072, acpEnabled: true })
+    assert.equal(state.uiBlocksEnabled, false)
+    assert.equal(state.sendShortcut, 'ctrl-enter')
+    assert.equal(state.systemPrompt, 'keep-me', 'missing systemPrompt in older main response keeps current string')
+
+    fail = true
+    const failed = await useChatStore.getState().hydrateStatus()
+    assert.equal(failed, null)
+    assert.deepEqual(useChatStore.getState().availableTiers, ['low', 'high', 'max'])
+  } finally {
+    host.window = previous
+  }
 })

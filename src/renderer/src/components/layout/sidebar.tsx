@@ -210,7 +210,7 @@ export function Sidebar({
       inert={inert}
     >
       <div
-        className="titlebar mb-4 flex h-9 shrink-0 items-center gap-[9px] pr-11 max-md:hidden"
+        className="titlebar mb-3 flex h-8 shrink-0 items-center gap-[9px] pr-10 max-md:hidden"
         data-test="sidebar-header"
       >
         <SynovaLogo className="h-6 w-auto shrink-0 text-foreground" />

@@ -19,6 +19,7 @@ import {
   CHAT_ROLLBACK_CHECKPOINT_CHANNEL,
   CHAT_SEND_CHANNEL,
   CHAT_SET_SEND_SHORTCUT_CHANNEL,
+  CHAT_SET_SYSTEM_PROMPT_CHANNEL,
   CHAT_SET_THINKING_LEVEL_CHANNEL,
   CHAT_SET_UI_ENABLED_CHANNEL,
   CHAT_STOP_CHANNEL,
@@ -43,6 +44,7 @@ import {
   type ChatRollbackCheckpointResponse,
   type ChatSendResponse,
   type ChatSetSendShortcutResponse,
+  type ChatSetSystemPromptResponse,
   type ChatSetThinkingTierResponse,
   type ChatSetUiEnabledResponse,
   type ChatStatusResponse,
@@ -58,8 +60,10 @@ import {
 import {
   CHAT_CURRENT_SESSION_KEY,
   CHAT_SEND_SHORTCUT_KEY,
+  CHAT_SYSTEM_PROMPT_KEY,
   getSendShortcutSetting,
   getSetting,
+  getSystemPromptSetting,
   getThinkingTierSetting,
   getUiBlocksEnabledSetting,
   openDb,
@@ -95,6 +99,7 @@ import {
   chatResumeTaskRequestSchema,
   chatSendRequestSchema,
   chatSetSendShortcutRequestSchema,
+  chatSetSystemPromptRequestSchema,
   chatSetThinkingTierRequestSchema,
   chatSetUiEnabledRequestSchema,
   chatSwitchSessionRequestSchema,
@@ -156,7 +161,7 @@ function sendToWindow(getWindow: () => BrowserWindow | null, channel: string, pa
 // SDK 状态 → 产品档位状态：只暴露被三档覆盖的可用档位，UI 据此决定是否显示控件
 function toTierStatus(
   status: ThinkingStatus
-): Omit<ChatStatusResponse, 'context' | 'uiBlocksEnabled' | 'sendShortcut'> {
+): Omit<ChatStatusResponse, 'context' | 'uiBlocksEnabled' | 'sendShortcut' | 'systemPrompt'> {
   return {
     thinkingTier: tierForSdkLevel(status.thinkingLevel),
     availableTiers: THINKING_TIERS.filter((tier) => status.availableLevels.includes(SDK_LEVEL_BY_TIER[tier])),
@@ -224,6 +229,7 @@ export function registerChatIpc(
   const db = openDb()
   // 当前存活 Router 创建时使用的 ui 开关值（与 db 设置不一致且 Router 空闲时重建生效）
   let routerUiBlocksEnabled = getUiBlocksEnabledSetting(db)
+  let routerSystemPrompt = getSystemPromptSetting(db)
   // agentDir 与会话文件同目录（userData/pi-agent），不写用户 ~/.pi
   const agentDir = join(app.getPath('userData'), 'pi-agent')
   const pendingDeleteDir = join(agentDir, PENDING_DELETE_DIR_NAME)
@@ -378,6 +384,7 @@ export function registerChatIpc(
           ? undefined
           : (getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined)
     const uiBlocksEnabled = getUiBlocksEnabledSetting(db)
+    const customSystemPrompt = getSystemPromptSetting(db)
     // 建 Router 前先清脏标记，若创建期间有新的 memory_write、mcp 或 skills 修改会重新置 true，留待下次空闲发送前重建
     memoryDirty = false
     mcpDirty = false
@@ -394,6 +401,7 @@ export function registerChatIpc(
       realModelId: getSetting(db, ROUTER_MODEL_KEY),
       thinkingLevel: SDK_LEVEL_BY_TIER[getThinkingTierSetting(db)],
       uiBlocksEnabled,
+      customSystemPrompt,
       resolveSkills: () => loadEnabledUserSkills(db, agentDir, resolveGlobalSkillsDir()),
       onDispatchTask: (input) => dispatcher.handleDispatch(input),
       onInterruptTask: (taskId) => dispatcher.interrupt(taskId),
@@ -414,6 +422,7 @@ export function registerChatIpc(
     // 每次创建成功都落账当前会话 id：下次启动按它精确恢复，切会话/新会话后 current 标记也以它为准
     setSetting(db, CHAT_CURRENT_SESSION_KEY, router.getSessionId())
     routerUiBlocksEnabled = uiBlocksEnabled
+    routerSystemPrompt = customSystemPrompt
     activeRouter = router
     dispatcher.attachRouter(router)
     return router
@@ -432,7 +441,11 @@ export function registerChatIpc(
     // 切换开关、记忆落盘、MCP 或 Skills 配置更新时 Router 忙碌：等空闲后的下一次发送先重建以应用最新状态
     if (
       router.isIdle() &&
-      (routerUiBlocksEnabled !== getUiBlocksEnabledSetting(db) || memoryDirty || mcpDirty || skillsDirty)
+      (routerUiBlocksEnabled !== getUiBlocksEnabledSetting(db) ||
+        routerSystemPrompt !== getSystemPromptSetting(db) ||
+        memoryDirty ||
+        mcpDirty ||
+        skillsDirty)
     ) {
       await rebuildIdleRouter()
       router = await getRouter()
@@ -447,6 +460,7 @@ export function registerChatIpc(
       context: EMPTY_CONTEXT,
       uiBlocksEnabled: getUiBlocksEnabledSetting(db),
       sendShortcut: getSendShortcutSetting(db),
+      systemPrompt: getSystemPromptSetting(db),
       checkpoint: null,
     }
     try {
@@ -457,6 +471,7 @@ export function registerChatIpc(
         context: router.getContextStatus(),
         uiBlocksEnabled: getUiBlocksEnabledSetting(db),
         sendShortcut: getSendShortcutSetting(db),
+        systemPrompt: getSystemPromptSetting(db),
         checkpoint: router.getCheckpoint(),
       }
     } catch {
@@ -498,6 +513,16 @@ export function registerChatIpc(
       const { shortcut } = parseIpcRequest(chatSetSendShortcutRequestSchema, CHAT_SET_SEND_SHORTCUT_CHANNEL, request)
       setSetting(db, CHAT_SEND_SHORTCUT_KEY, shortcut)
       return { shortcut }
+    }
+  )
+
+  ipcMain.handle(
+    CHAT_SET_SYSTEM_PROMPT_CHANNEL,
+    async (_event, request: unknown): Promise<ChatSetSystemPromptResponse> => {
+      const { prompt } = parseIpcRequest(chatSetSystemPromptRequestSchema, CHAT_SET_SYSTEM_PROMPT_CHANNEL, request)
+      setSetting(db, CHAT_SYSTEM_PROMPT_KEY, prompt)
+      const appliedImmediately = routerSystemPrompt === prompt ? true : await rebuildIdleRouter()
+      return { systemPrompt: prompt, appliedImmediately }
     }
   )
 
