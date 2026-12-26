@@ -140,7 +140,7 @@ export const CHAT_STREAM_CHANNEL = 'chat:stream'
 export interface ChatToolStreamEvent {
   kind: 'tool'
   key: string
-  phase: 'start' | 'end'
+  phase: 'start' | 'update' | 'end'
   toolName?: string
   callId?: string
   // 人可读的工具名称与简洁参数预览（不重复工具名、不暴露原始 JSON 数组）
@@ -148,12 +148,68 @@ export interface ChatToolStreamEvent {
   detail?: string
   // 单行摘要（保留向后兼容）
   summary?: string
+  input?: string
+  output?: string
   // 真实执行结果（来自 tool_execution_end）与耗时
   status?: 'success' | 'error'
   durationMs?: number
 }
 
 export type ChatStreamEvent = ChatToolStreamEvent
+
+// Worker 内 pi-subagent 的步骤流：start/update/end 按键（taskId+callId）就地合并。
+// seq 每任务单调递增（不密集），渲染层丢弃终态后的事件；主进程在渲染层就绪前直接丢弃不缓冲
+// （抽屉回放走会话 JSONL，实况步骤不需要补发）
+export const CHAT_SUBAGENT_STEP_CHANNEL = 'chat:subagent-step'
+
+export interface ChatSubagentProgress {
+  currentTool?: string
+  currentToolArgs?: string
+  recentOutput?: string[]
+  toolCount?: number
+  tokens?: number
+  turnCount?: number
+  status?: string
+}
+
+export interface ChatSubagentStepEvent {
+  taskId: string
+  seq: number
+  callId: string
+  phase: 'start' | 'update' | 'end'
+  agent: string
+  task?: string
+  progress?: ChatSubagentProgress
+  finalOutput?: string
+  sessionFile?: string
+  isError?: boolean
+  durationMs?: number
+}
+
+export const CHAT_SUBAGENT_DETAIL_CHANNEL = 'chat:get-subagent-detail'
+
+export interface ChatSubagentDetailRequest {
+  taskId: string
+  callId: string
+}
+
+export interface ChatSubagentDetailStep {
+  id: string
+  kind: 'tool' | 'thinking'
+  label: string
+  toolName?: string
+  input?: string
+  output?: string
+  isError?: boolean
+}
+
+export interface ChatSubagentDetailResponse {
+  agent: string
+  task: string
+  finalOutput?: string
+  // 子会话不可用（文件缺失/未写完/越界）时为空数组，UI 回落实况进展
+  steps: ChatSubagentDetailStep[]
+}
 
 // Worker 执行活动预览：每任务一行有界单行（≤120 字符），非转录。
 // seq 每任务单调递增（不密集），渲染层丢弃 seq <= 已见值；主进程在渲染层就绪前直接丢弃不缓冲；
@@ -474,7 +530,7 @@ export interface ChatSetThinkingTierResponse {
 }
 
 // 思考内容流：与 chat:chunk 同样高频，但独立通道独立合批，delta 绝不双发。
-// key 由主进程指派 = `${anchorMessageId}:${contentIndex}`，渲染层按 key 懒 upsert 就地追加。
+// key 由主进程指派 = `${anchorMessageId}:t${blockSeq}`（run 内单调），渲染层按 key 懒 upsert 就地追加。
 export const CHAT_THINKING_CHANNEL = 'chat:thinking'
 
 export interface ChatThinkingEvent {
@@ -526,6 +582,8 @@ export interface ChatApi {
   onChatChunk: (listener: (event: ChatChunkEvent) => void) => () => void
   onChatThinking: (listener: (event: ChatThinkingEvent) => void) => () => void
   onChatStream: (listener: (event: ChatStreamEvent) => void) => () => void
+  onChatSubagentStep: (listener: (event: ChatSubagentStepEvent) => void) => () => void
+  getSubagentDetail: (taskId: string, callId: string) => Promise<ChatSubagentDetailResponse>
   onChatTaskActivity: (listener: (event: ChatTaskActivityEvent) => void) => () => void
   onChatNotice: (listener: (event: ChatNoticeEvent) => void) => () => void
   onChatTaskEvent: (listener: (event: ChatTaskEvent) => void) => () => void

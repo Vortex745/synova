@@ -1,7 +1,7 @@
 import { test } from 'vitest'
 import assert from 'node:assert/strict'
 import { DEFAULT_CHAT_INPUT_CAPABILITIES } from '../../../shared/protocol.ts'
-import { useChatStore, selectStreamingActive, groupPositions } from './chat-store.ts'
+import { selectDelegationChip, useChatStore, selectStreamingActive, groupPositions } from './chat-store.ts'
 
 function reset(): void {
   useChatStore.setState({
@@ -10,6 +10,9 @@ function reset(): void {
     toolLinesByKey: {},
     taskLinesById: {},
     compactionsBySeq: {},
+    subagentRunsByKey: {},
+    recentSubagentKey: null,
+    detailSubagentKey: null,
     activityByTaskId: {},
     thinkingByKey: {},
     uiBlocksByKey: {},
@@ -750,4 +753,169 @@ test('applyChatHistory restores images and textFiles on user messages', () => {
   assert.deepEqual(state.messagesById['u-rich']?.textFiles, textFiles)
   assert.equal(state.messagesById['u-plain']?.images, undefined)
   assert.equal(state.messagesById['u-plain']?.textFiles, undefined)
+})
+
+test('subagent steps form one run and the chip follows recent visibility', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatSubagentStep({
+    taskId: 't1',
+    seq: 1,
+    callId: 'c1',
+    phase: 'start',
+    agent: 'delegate',
+    task: 'say hi',
+  })
+  store.applyChatSubagentStep({
+    taskId: 't1',
+    seq: 2,
+    callId: 'c1',
+    phase: 'update',
+    agent: 'delegate',
+    progress: { currentTool: 'write', recentOutput: ['ok'], toolCount: 1, tokens: 12 },
+  })
+
+  store.applyChatSubagentStep({
+    taskId: 't1',
+    seq: 1,
+    callId: 'c1',
+    phase: 'update',
+    agent: 'delegate',
+    progress: { currentTool: 'stale' },
+  })
+  const running = selectDelegationChip(useChatStore.getState())
+  assert.equal(running?.text, '正在调用 delegate 子智能体')
+  assert.equal(running?.tone, 'running')
+  const run = useChatStore.getState().subagentRunsByKey['t1:c1']!
+  assert.equal(run.phase, 'running')
+  assert.equal(run.progress?.currentTool, 'write')
+  assert.equal(run.progress?.toolCount, 1)
+
+  store.applyChatSubagentStep({
+    taskId: 't1',
+    seq: 3,
+    callId: 'c1',
+    phase: 'end',
+    agent: 'delegate',
+    finalOutput: 'done',
+    isError: false,
+  })
+  const done = selectDelegationChip(useChatStore.getState())
+  assert.equal(done?.text, '子智能体已完成 · delegate')
+  assert.equal(done?.tone, 'done')
+  assert.equal(useChatStore.getState().subagentRunsByKey['t1:c1']!.finalOutput, 'done')
+
+  store.dismissRecentSubagent()
+  assert.equal(selectDelegationChip(useChatStore.getState()), null)
+})
+
+test('selectDelegationChip counts concurrent runs and reports failures', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatSubagentStep({ taskId: 't1', seq: 1, callId: 'c1', phase: 'start', agent: 'a' })
+  store.applyChatSubagentStep({ taskId: 't2', seq: 1, callId: 'c2', phase: 'start', agent: 'b' })
+  const many = selectDelegationChip(useChatStore.getState())
+  assert.equal(many?.text, '2 个子智能体运行中')
+  assert.equal(many?.tone, 'running')
+
+  store.applyChatSubagentStep({ taskId: 't1', seq: 2, callId: 'c1', phase: 'end', agent: 'a', isError: false })
+  const oneLeft = selectDelegationChip(useChatStore.getState())
+  assert.equal(oneLeft?.text, '正在调用 b 子智能体', 'a finished run does not mask the running one')
+
+  store.applyChatSubagentStep({ taskId: 't2', seq: 2, callId: 'c2', phase: 'end', agent: 'b', isError: true })
+  const failed = selectDelegationChip(useChatStore.getState())
+  assert.equal(failed?.text, '子智能体失败 · b')
+  assert.equal(failed?.tone, 'failed')
+
+  store.applyChatSubagentStep({
+    taskId: 't2',
+    seq: 3,
+    callId: 'c2',
+    phase: 'update',
+    agent: 'b',
+    progress: { toolCount: 9 },
+  })
+  const run = useChatStore.getState().subagentRunsByKey['t2:c2']!
+  assert.equal(run.phase, 'failed')
+  assert.equal(run.progress?.toolCount, undefined, 'late update ignored after the terminal step')
+})
+
+test('reset: true clears tool lines and every subagent plane', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatStream({ kind: 'tool', key: 'a1:tool', phase: 'end', toolName: 'write' })
+  store.applyChatSubagentStep({ taskId: 't1', seq: 1, callId: 'c1', phase: 'start', agent: 'delegate' })
+  store.applyChatSubagentStep({
+    taskId: 't1',
+    seq: 2,
+    callId: 'c1',
+    phase: 'end',
+    agent: 'delegate',
+    finalOutput: 'ok',
+    isError: false,
+  })
+  store.openSubagentDetail('t1:c1')
+  assert.equal(useChatStore.getState().detailSubagentKey, 't1:c1')
+
+  useChatStore.getState().applyChatHistory({ messages: [], reset: true })
+  const state = useChatStore.getState()
+  assert.deepEqual(state.subagentRunsByKey, {})
+  assert.equal(state.recentSubagentKey, null)
+  assert.equal(state.detailSubagentKey, null)
+  assert.deepEqual(state.toolLinesByKey, {})
+})
+
+test('openSubagentDetail ignores a key without a run', () => {
+  reset()
+  useChatStore.getState().openSubagentDetail('missing:run')
+  assert.equal(useChatStore.getState().detailSubagentKey, null, 'no run means no drawer')
+})
+
+test('applyChatHistory deduplicates repeated history thinking refs and ignores stale cross-session pushes', () => {
+  reset()
+  useChatStore.setState({ currentSessionId: null })
+  const store = useChatStore.getState()
+
+  const s1Messages = [
+    { id: 'history-0', role: 'user' as const, content: '问一' },
+    { id: 'history-1', role: 'assistant' as const, content: '答一', thinking: '思考一' },
+  ]
+  store.applyChatHistory({ sessionId: 's1', messages: [], reset: true })
+  store.applyChatHistory({ sessionId: 's1', messages: s1Messages })
+  // 同会话重复推非 reset 历史时，思考行不得复制
+  store.applyChatHistory({ sessionId: 's1', messages: s1Messages })
+
+  let state = useChatStore.getState()
+  assert.deepEqual(
+    state.timelineRefs,
+    [
+      { kind: 'message', id: 'history-0' },
+      { kind: 'thinking', key: 'history-1:history' },
+      { kind: 'message', id: 'history-1' },
+    ],
+    'duplicate non-reset history must not duplicate thinking refs'
+  )
+
+  // 切到 s2 后，迟到的 s1 非 reset 历史必须被丢弃
+  store.applyChatHistory({ sessionId: 's2', messages: [], reset: true })
+  store.applyChatHistory({ sessionId: 's1', messages: s1Messages })
+  state = useChatStore.getState()
+  assert.equal(state.currentSessionId, 's2')
+  assert.deepEqual(state.timelineRefs, [])
+  assert.deepEqual(state.thinkingByKey, {})
+})
+
+test('tool output stays on the matching row until session reset', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatStream({ kind: 'tool', phase: 'start', key: 'a:1', toolName: 'bash' })
+  store.applyChatStream({ kind: 'tool', phase: 'update', key: 'a:1', output: '进行中' })
+  assert.equal(useChatStore.getState().toolLinesByKey['a:1']?.output, '进行中')
+  store.applyChatStream({ kind: 'tool', phase: 'end', key: 'a:1', output: '完成' })
+  store.applyChatStream({ kind: 'tool', phase: 'update', key: 'a:1', output: '迟到' })
+  const line = useChatStore.getState().toolLinesByKey['a:1']
+  assert.ok(line?.phase === 'end')
+  assert.equal(line.output, '完成')
+  store.applyChatHistory({ reset: true, messages: [] })
+  assert.deepEqual(useChatStore.getState().toolLinesByKey, {})
 })

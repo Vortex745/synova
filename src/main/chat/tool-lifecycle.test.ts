@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import type { ChatStreamEvent } from '../../shared/protocol.ts'
-import { formatToolDisplay } from './pi-shared.ts'
+import { boundText, formatToolDisplay } from './pi-shared.ts'
 import { createRouter } from './router.ts'
 
 describe('formatToolDisplay', () => {
@@ -57,6 +57,7 @@ describe('router tool_execution_end lifecycle', () => {
     assert.equal(end.toolName, 'search_knowledge')
     assert.equal(end.displayTitle, '检索知识库')
     assert.equal(end.status, 'success')
+    assert.match(end.output ?? '', /测试片段/)
     router.dispose()
   })
 
@@ -87,4 +88,9 @@ describe('router tool_execution_end lifecycle', () => {
     assert.equal(end.status, 'error')
     router.dispose()
   })
+})
+
+test('tool text strips colors and counts the truncation marker within the character limit', () => {
+  assert.equal(boundText('\x1b[31m文字\x1b[0m', 2), '文字')
+  assert.equal(boundText('🙂'.repeat(10), 8), '🙂\n…（已截断）')
 })

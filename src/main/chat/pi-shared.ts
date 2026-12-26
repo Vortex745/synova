@@ -491,6 +491,84 @@ export function toolCallLabel(name: string, args: JsonObject): string {
   return text.length > 0 ? `${name} ${text.slice(0, 60)}` : name
 }
 
+export const TOOL_TEXT_LIMIT = 4000
+export const SUBAGENT_LINE_LIMIT = 300
+export const SUBAGENT_RECENT_LINES = 20
+export const SUBAGENT_STEP_LIMIT = 200
+
+// 引导符 ESC(0x1b) 是匹配目标本身，no-control-regex 在这里没有可改的写法
+// eslint-disable-next-line no-control-regex
+const ANSI_PATTERN = /\u001b\[[0-?]*[ -/]*[@-~]/g
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_PATTERN, '')
+}
+
+export function boundText(text: string, limit: number): string {
+  const clean = stripAnsi(text)
+  const suffix = '\n…（已截断）'
+  let length = 0
+  let end = 0
+  for (const point of clean) {
+    if (++length > limit) return clean.slice(0, end) + suffix.slice(0, Math.max(0, limit))
+    if (length <= limit - suffix.length) end += point.length
+  }
+  return clean
+}
+
+export function toolResultText(result: unknown): string {
+  if (typeof result !== 'object' || result === null) return ''
+  const content = (result as { content?: unknown }).content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((item) => typeof item === 'object' && item !== null && (item as { type?: string }).type === 'text')
+    .map((item) => (item as { text?: unknown }).text)
+    .filter((text): text is string => typeof text === 'string')
+    .join('')
+}
+
+const TOOL_LABELS: Record<string, string> = {
+  bash: '终端命令',
+  write: '编辑文件',
+  edit: '编辑文件',
+  read: '读取文件',
+  grep: '搜索文件',
+  find: '搜索文件',
+  ls: '搜索文件',
+  dispatch_task: '派发任务',
+  interrupt_task: '任务管理',
+  task_status: '任务管理',
+  search_knowledge: '知识检索',
+  subagent: '子代理',
+  report_result: '汇报结果',
+}
+
+export function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : undefined
+}
+
+export function stringField(record: Record<string, unknown> | undefined, key: string): string | undefined {
+  const value = record?.[key]
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+export function toolDisplayInfo(
+  name: string,
+  args: Record<string, unknown> | undefined
+): { label: string; input?: string } {
+  const label = TOOL_LABELS[name] ?? (name.startsWith('mcp__') ? 'MCP 工具' : '工具')
+  let raw: string | undefined
+  if (name === 'bash') raw = stringField(args, 'command')
+  else if (name === 'write' || name === 'edit' || name === 'read') raw = stringField(args, 'path')
+  else if (name === 'grep') raw = stringField(args, 'pattern')
+  else if (name === 'search_knowledge') raw = stringField(args, 'query')
+  else if (name === 'dispatch_task') raw = stringField(args, 'title')
+  else if (name === 'subagent') {
+    raw = [stringField(args, 'agent'), stringField(args, 'task')].filter(Boolean).join('：') || undefined
+  } else if (args && Object.keys(args).length > 0) raw = JSON.stringify(args)
+  return raw ? { label, input: boundText(raw, TOOL_TEXT_LIMIT) } : { label }
+}
+
 export function textOf(message: { role: string; content: unknown }): string {
   if (typeof message.content === 'string') return message.content
   if (Array.isArray(message.content)) {
@@ -541,15 +619,21 @@ export function toHistoryMessages(
   messages: ReadonlyArray<{ role: string; content?: unknown; summary?: string; stopReason?: string }>
 ): ChatHistoryMessage[] {
   const out: ChatHistoryMessage[] = []
+  // 同一用户回合内多步 toolUse 会拆成多条 assistant 消息（中间仅隔 toolResult）；
+  // 在线流式时它们共用同一个 messageId 归并为 1 条思考 + 1 条回答，恢复历史时同样合并为 1 条，
+  // 避免切会话/重启后为每个中间 toolUse 步骤渲染出多余的「已完成思考」与空回答行。
+  let canMergeAssistant = false
   for (const message of messages) {
-    if (message.role === 'user' || message.role === 'assistant') {
+    if (message.role === 'user') {
+      // 任何 user 消息（含内部协议注入如 [task-report]/[RESUME-CHECKPOINT]）都开启新回合，不可跨回合合并助手
+      canMergeAssistant = false
       const rawContent = textOf(message as { role: string; content: unknown })
-      const extracted = message.role === 'user' ? extractUserMetaBlocks(rawContent) : null
-      const content = extracted ? extracted.text : rawContent
-      const attachments = extracted && extracted.attachments.length > 0 ? extracted.attachments : undefined
-      const textFiles = extracted && extracted.textFiles.length > 0 ? extracted.textFiles : undefined
-      const skills = extracted && extracted.skills.length > 0 ? extracted.skills : undefined
-      const extractedImages = message.role === 'user' ? imagesOf(message as { role: string; content: unknown }) : []
+      const extracted = extractUserMetaBlocks(rawContent)
+      const content = extracted.text
+      const attachments = extracted.attachments.length > 0 ? extracted.attachments : undefined
+      const textFiles = extracted.textFiles.length > 0 ? extracted.textFiles : undefined
+      const skills = extracted.skills.length > 0 ? extracted.skills : undefined
+      const extractedImages = imagesOf(message as { role: string; content: unknown })
       const images: ChatImageAttachment[] | undefined =
         extractedImages.length > 0
           ? extractedImages.map((img) => ({
@@ -557,26 +641,43 @@ export function toHistoryMessages(
               dataUrl: `data:${img.mimeType};base64,${img.data}`,
             }))
           : undefined
-      const thinking = message.role === 'assistant' ? thinkingOf(message.content) : undefined
-      const stopReason =
-        message.role === 'assistant' && (message.stopReason === 'aborted' || message.stopReason === 'error')
-          ? message.stopReason
-          : undefined
-      // 只有思考块、图片或附件、没有正文的回合也要保留，否则重启后历史记录整行消失
-      if (content.length === 0 && !thinking && !attachments && !images && !textFiles) continue
-      if (message.role === 'user' && (isInternalUserMessage(rawContent) || isInternalUserMessage(content))) continue
+      // 只有图片或附件、没有正文的回合也要保留，否则重启后历史记录整行消失
+      if (content.length === 0 && !attachments && !images && !textFiles) continue
+      if (isInternalUserMessage(rawContent) || isInternalUserMessage(content)) continue
       out.push({
         id: `history-${out.length}`,
-        role: message.role,
+        role: 'user',
         content,
-        ...(stopReason ? { stopReason } : {}),
-        ...(thinking ? { thinking } : {}),
         ...(attachments ? { attachments } : {}),
         ...(skills ? { skills } : {}),
         ...(images ? { images } : {}),
         ...(textFiles ? { textFiles } : {}),
       })
+    } else if (message.role === 'assistant') {
+      const content = textOf(message as { role: string; content: unknown })
+      const thinking = thinkingOf(message.content)
+      const stopReason =
+        message.stopReason === 'aborted' || message.stopReason === 'error' ? message.stopReason : undefined
+      // 只有思考块、没有正文的回合也要保留，否则重启后历史记录整行消失
+      if (content.length === 0 && !thinking) continue
+      const prev = canMergeAssistant ? out[out.length - 1] : undefined
+      if (prev && prev.role === 'assistant' && !prev.summary) {
+        if (content.length > 0) prev.content += content
+        if (thinking) prev.thinking = prev.thinking ? `${prev.thinking}\n\n${thinking}` : thinking
+        if (stopReason) prev.stopReason = stopReason
+        else delete prev.stopReason
+      } else {
+        out.push({
+          id: `history-${out.length}`,
+          role: 'assistant',
+          content,
+          ...(stopReason ? { stopReason } : {}),
+          ...(thinking ? { thinking } : {}),
+        })
+        canMergeAssistant = true
+      }
     } else if (message.role === 'compactionSummary' || message.role === 'branchSummary') {
+      canMergeAssistant = false
       if (!message.summary) continue
       out.push({ id: `history-${out.length}`, role: 'assistant', content: message.summary, summary: true })
     }

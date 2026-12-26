@@ -1,3 +1,4 @@
+import { DelegationChip } from '@/components/chat/subagent-detail'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Copy, Menu, Minus, PanelLeftClose, PanelLeftOpen, Square, X } from 'lucide-react'
 import { IconSwap } from '@/components/agents/icon-swap'
@@ -257,6 +258,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             className="titlebar shell-page-header flex h-12 shrink-0 items-center justify-end px-2 max-md:px-0"
             data-test="header"
           >
+            <DelegationChip />
             {!layout.mobile ? <WindowControls /> : null}
           </header>
           {children}

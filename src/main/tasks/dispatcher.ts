@@ -3,7 +3,13 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { SessionManager, type LoadSkillsResult } from '@earendil-works/pi-coding-agent'
 import type { AppDb } from '../db/client.ts'
-import type { ChatNoticeEvent, ChatTaskActivityEvent, ChatTaskEvent, SandboxMode } from '../../shared/protocol.ts'
+import type {
+  ChatSubagentStepEvent,
+  ChatNoticeEvent,
+  ChatTaskActivityEvent,
+  ChatTaskEvent,
+  SandboxMode,
+} from '../../shared/protocol.ts'
 import { extractFirstUserPrompt } from '../chat/checkpoint.ts'
 import { errorMessageOf, TASK_REPORT_PREFIX, type AgentMode } from '../chat/pi-shared.ts'
 import type { ApprovalRequester } from '../sandbox/approval-broker.ts'
@@ -35,6 +41,7 @@ export interface TaskDispatcherOptions {
   onTaskEvent: (event: ChatTaskEvent) => void
   onNotice: (event: ChatNoticeEvent) => void
   /** 任务执行活动预览（seq 由本层逐任务赋值，单调递增不密集）；缺省不订阅 */
+  onSubagentStep?: (event: ChatSubagentStepEvent) => void
   onActivity?: (event: ChatTaskActivityEvent) => void
   /** 可选技能加载器：透传给 runWorker */
   resolveSkills?: (taskDir: string) => LoadSkillsResult
@@ -145,6 +152,8 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
     const controller = new AbortController()
     // seq 逐任务赋值：每任务单调递增（不密集），并行 Worker 各自独立计数
     const onActivity = options.onActivity
+    const onSubagentStep = options.onSubagentStep
+    let subagentSeq = 0
     let activitySeq = 0
     const sessionDir = options.agentDir ? join(options.agentDir, 'workers', taskId) : undefined
     const done = (async () => {
@@ -178,6 +187,12 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
             ? (activity) => {
                 activitySeq += 1
                 onActivity({ taskId, seq: activitySeq, kind: activity.kind, label: activity.label })
+              }
+            : undefined,
+          onStep: onSubagentStep
+            ? (step) => {
+                subagentSeq += 1
+                onSubagentStep({ taskId, seq: subagentSeq, ...step })
               }
             : undefined,
           onStart: () => {

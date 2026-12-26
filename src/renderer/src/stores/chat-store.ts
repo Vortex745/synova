@@ -20,6 +20,8 @@ import {
   type ChatStatusResponse,
   type ChatStopReason,
   type ChatStreamEvent,
+  type ChatSubagentProgress,
+  type ChatSubagentStepEvent,
   type ChatTaskActivityEvent,
   type ChatTaskEvent,
   type ChatTaskStatus,
@@ -64,6 +66,8 @@ export type ToolLine =
   | {
       key: string
       phase: 'start'
+      input?: string
+      output?: string
       toolName?: string
       displayTitle?: string
       detail?: string
@@ -72,15 +76,66 @@ export type ToolLine =
   | {
       key: string
       phase: 'end'
+      input?: string
       toolName?: string
       displayTitle?: string
       detail?: string
       summary?: string
       status: 'success' | 'error'
+      output?: string
       durationMs?: number
     }
 
 // 任务事件行：一个任务一行，状态就地更新（不逐 token）
+// 子代理运行（Worker 内 pi-subagent 的一次调用）：start/update/end 按 key 合并成一条，progress 逐次覆盖合并
+export interface SubagentRun {
+  seq: number
+  key: string
+  taskId: string
+  callId: string
+  agent: string
+  task?: string
+  phase: 'running' | 'done' | 'failed'
+  progress?: ChatSubagentProgress
+  finalOutput?: string
+  isError?: boolean
+  updatedAt: number
+}
+
+interface DelegationChip {
+  key: string
+  text: string
+  tone: 'running' | 'done' | 'failed'
+}
+
+function subagentRunKey(taskId: string, callId: string): string {
+  return `${taskId}:${callId}`
+}
+
+// 头部子代理指示：运行中有优先（单个给 agent 名，多个给计数）；否则展示最近一次终态，直到下一次用户发送
+export function selectDelegationChip(state: {
+  subagentRunsByKey: Record<string, SubagentRun>
+  recentSubagentKey: string | null
+}): DelegationChip | null {
+  const running = Object.values(state.subagentRunsByKey).filter((run) => run.phase === 'running')
+  if (running.length > 0) {
+    const latest = running.reduce((a, b) => (b.updatedAt >= a.updatedAt ? b : a))
+    return {
+      key: latest.key,
+      tone: 'running',
+      text: running.length === 1 ? `正在调用 ${latest.agent} 子智能体` : `${running.length} 个子智能体运行中`,
+    }
+  }
+  const recent = state.recentSubagentKey ? state.subagentRunsByKey[state.recentSubagentKey] : undefined
+  if (!recent) return null
+  const failed = recent.phase === 'failed'
+  return {
+    key: recent.key,
+    tone: failed ? 'failed' : 'done',
+    text: failed ? `子智能体失败 · ${recent.agent}` : `子智能体已完成 · ${recent.agent}`,
+  }
+}
+
 export interface TaskLine {
   taskId: string
   title: string
@@ -213,6 +268,9 @@ interface ChatState {
   timelineRefs: TimelineRef[]
   messagesById: Record<string, ChatMessage>
   toolLinesByKey: Record<string, ToolLine>
+  subagentRunsByKey: Record<string, SubagentRun>
+  recentSubagentKey: string | null
+  detailSubagentKey: string | null
   taskLinesById: Record<string, TaskLine>
   approvalsById: Record<string, ChatApprovalRequestEvent>
   compactionsBySeq: Record<number, CompactionLine>
@@ -269,6 +327,10 @@ interface ChatState {
   applyChatChunk: (event: ChatChunkEvent) => void
   applyChatThinking: (event: ChatThinkingEvent) => void
   applyChatStream: (event: ChatStreamEvent) => void
+  applyChatSubagentStep: (event: ChatSubagentStepEvent) => void
+  openSubagentDetail: (key: string) => void
+  closeSubagentDetail: () => void
+  dismissRecentSubagent: () => void
   applyChatTaskActivity: (event: ChatTaskActivityEvent) => void
   applyChatNotice: (event: ChatNoticeEvent) => void
   applyChatTaskEvent: (event: ChatTaskEvent) => void
@@ -291,6 +353,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   taskLinesById: {},
   approvalsById: {},
   compactionsBySeq: {},
+  subagentRunsByKey: {},
+  recentSubagentKey: null,
+  detailSubagentKey: null,
   activityByTaskId: {},
   thinkingByKey: {},
   uiBlocksByKey: {},
@@ -339,6 +404,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ...(cleanTextFiles ? { textFiles: cleanTextFiles } : {}),
         },
       },
+      recentSubagentKey: null,
       awaitingReply: true,
       checkpoint: null,
     }))
@@ -600,15 +666,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
   applyChatStream: (event) =>
     set((state) => {
       const prev = state.toolLinesByKey[event.key]
+      if (event.phase === 'update' && prev?.phase !== 'start') return state
+      const input = event.input ?? prev?.input
+      const output = event.output ?? prev?.output
       const toolName = event.toolName ?? prev?.toolName
       const displayTitle = event.displayTitle ?? prev?.displayTitle
       const detail = event.detail ?? prev?.detail
       const summary = event.summary ?? prev?.summary
       const line: ToolLine =
-        event.phase === 'start'
+        event.phase !== 'end'
           ? {
               key: event.key,
               phase: 'start',
+              ...(input ? { input } : {}),
+              ...(output ? { output } : {}),
               ...(toolName ? { toolName } : {}),
               ...(displayTitle ? { displayTitle } : {}),
               ...(detail ? { detail } : {}),
@@ -622,6 +693,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
               ...(detail ? { detail } : {}),
               ...(summary ? { summary } : {}),
               status: event.status ?? 'success',
+              ...(input ? { input } : {}),
+              ...(output ? { output } : {}),
               ...(typeof event.durationMs === 'number' ? { durationMs: event.durationMs } : {}),
             }
       return {
@@ -632,6 +705,39 @@ export const useChatStore = create<ChatState>((set, get) => ({
         awaitingReply: false,
       }
     }),
+  // 活动预览 seq 门卫：seq <= 已见值丢弃（seq 单调不密集，按比较去重）
+  applyChatSubagentStep: (event) =>
+    set((state) => {
+      const key = subagentRunKey(event.taskId, event.callId)
+      const prev = state.subagentRunsByKey[key]
+      if (prev && (prev.phase !== 'running' || event.seq <= prev.seq)) return state
+      const phase: SubagentRun['phase'] =
+        event.phase === 'end' ? (event.isError === true ? 'failed' : 'done') : 'running'
+      const task = event.task ?? prev?.task
+      const progress = event.progress ?? prev?.progress
+      const finalOutput = event.finalOutput ?? prev?.finalOutput
+      const isError = event.phase === 'end' ? event.isError === true : prev?.isError
+      const run: SubagentRun = {
+        seq: event.seq,
+        key,
+        taskId: event.taskId,
+        callId: event.callId,
+        agent: event.agent || prev?.agent || '',
+        phase,
+        ...(task !== undefined ? { task } : {}),
+        ...(progress !== undefined ? { progress: { ...prev?.progress, ...event.progress } } : {}),
+        ...(finalOutput !== undefined ? { finalOutput } : {}),
+        ...(isError !== undefined ? { isError } : {}),
+        updatedAt: Date.now(),
+      }
+      return {
+        subagentRunsByKey: { ...state.subagentRunsByKey, [key]: run },
+        recentSubagentKey: event.phase === 'end' ? key : state.recentSubagentKey,
+      }
+    }),
+  openSubagentDetail: (key) => set((state) => (state.subagentRunsByKey[key] ? { detailSubagentKey: key } : state)),
+  closeSubagentDetail: () => set({ detailSubagentKey: null }),
+  dismissRecentSubagent: () => set({ recentSubagentKey: null }),
   // 活动预览 seq 门卫：seq <= 已见值丢弃（seq 单调不密集，按比较去重）
   applyChatTaskActivity: (event) =>
     set((state) => {
@@ -714,6 +820,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           taskLinesById: {},
           approvalsById: pendingApprovals,
           compactionsBySeq: {},
+          subagentRunsByKey: {},
+          recentSubagentKey: null,
+          detailSubagentKey: null,
           activityByTaskId: {},
           thinkingByKey: {},
           uiBlocksByKey: {},
@@ -723,7 +832,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
           historyLoaded: true,
         }
       }
-      // 历史早于一切在线内容，整体前置；历史到达前已产生的条目（按 id 去重）保留在其后。
+      // 丢弃来自旧会话的迟到非 reset 历史（例如连续切会话时的在途回包）
+      if (event.sessionId && state.currentSessionId && event.sessionId !== state.currentSessionId) {
+        return state
+      }
+      // 历史早于一切在线内容，整体前置；历史到达前已产生的条目（按消息 id 与思考 key 去重）保留在其后。
       // 带思考块的历史消息额外生成一条终态思考行，排在消息之前（提问 → 思考 → 回答）
       const known = new Set(event.messages.map((m) => m.id))
       const history: Record<string, ChatMessage> = {}
@@ -753,9 +866,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
         refs.push({ kind: 'message', id: m.id })
       }
+      const knownThinking = new Set(Object.keys(restoredThinking))
       return {
         currentSessionId: event.sessionId ?? state.currentSessionId,
-        timelineRefs: [...refs, ...state.timelineRefs.filter((ref) => ref.kind !== 'message' || !known.has(ref.id))],
+        timelineRefs: [
+          ...refs,
+          ...state.timelineRefs.filter(
+            (ref) =>
+              !(ref.kind === 'message' && known.has(ref.id)) && !(ref.kind === 'thinking' && knownThinking.has(ref.key))
+          ),
+        ],
         messagesById: { ...state.messagesById, ...history },
         thinkingByKey: { ...state.thinkingByKey, ...restoredThinking },
         uiBlocksByKey: { ...state.uiBlocksByKey, ...restoredUiBlocks },
