@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Alert, AlertClose, AlertContent, AlertDescription, AlertIcon } from '@/components/motion/alert'
 import { MessageScroller } from '@/components/agents/message-scroller'
 import { ChatInput } from '@/components/chat/chat-input'
 import { EmptyHero } from '@/components/chat/empty-hero'
 import { AwaitingRow, CheckpointBar, TaskEntry, TimelineEntry, ToolGroupEntry } from '@/components/chat/rows'
+import { SkillHoverCard } from '@/components/chat/skill-hover-card'
 import { useStreamActivity } from '@/components/chat/stream-text'
 import { BubbleMenuHost } from '@/components/chat/chat-menu'
 import { AppShell } from '@/components/layout/app-shell'
@@ -57,6 +58,7 @@ export function App() {
   const applyChatContext = useChatStore((s) => s.applyChatContext)
   const applyChatUi = useChatStore((s) => s.applyChatUi)
   const applyChatCheckpoint = useChatStore((s) => s.applyChatCheckpoint)
+  const hydrateStatus = useChatStore((s) => s.hydrateStatus)
 
   useEffect(() => window.api.onChatChunk(applyChatChunk), [applyChatChunk])
   useEffect(() => window.api.onChatStream(applyChatStream), [applyChatStream])
@@ -72,6 +74,10 @@ export function App() {
   const initMemory = useMemoryStore((s) => s.init)
   const applyMemoryEvent = useMemoryStore((s) => s.applyEvent)
   const applyKnowledgeImportEvent = useKnowledgeUploadStore((s) => s.applyImportEvent)
+  const skills = useSkillsStore((s) => s.skills)
+  const loadSkills = useSkillsStore((s) => s.load)
+  const loadSkillDetail = useSkillsStore((s) => s.loadDetailCached)
+  const timelineViewportRef = useRef<HTMLElement | null>(null)
   // 记忆初始化与事件订阅常驻全局：原入口 MemoryButton 已随记忆迁入设置窗口
   useEffect(() => {
     initMemory()
@@ -79,32 +85,27 @@ export function App() {
   }, [initMemory, applyMemoryEvent])
   useEffect(() => window.api.onKnowledgeImportEvent(applyKnowledgeImportEvent), [applyKnowledgeImportEvent])
   useEffect(() => {
-    void useSkillsStore.getState().load({ silent: true })
-  }, [])
+    void loadSkills({ silent: true })
+  }, [loadSkills])
   const [statusReady, setStatusReady] = useState(false)
   useEffect(() => {
+    let cancelled = false
     let fallbackTimer = 0
-    window.api
-      .getChatStatus()
-      .then((s) => {
-        if (s.sessionId) useKnowledgeUploadStore.getState().bindPendingSession(s.sessionId)
-        useChatStore.setState((prev) => ({
-          currentSessionId: s.sessionId ?? prev.currentSessionId,
-          thinkingTier: s.thinkingTier,
-          availableTiers: s.availableTiers,
-          context: s.context,
-          uiBlocksEnabled: s.uiBlocksEnabled,
-          sendShortcut: s.sendShortcut,
-          checkpoint: s.checkpoint ?? null,
-        }))
+    void hydrateStatus()
+      .then((status) => {
+        if (cancelled) return
+        if (status?.sessionId) useKnowledgeUploadStore.getState().bindPendingSession(status.sessionId)
       })
-      .catch(() => {})
       .finally(() => {
+        if (cancelled) return
         // 页面重载时主进程 flushToRenderer 幂等跳过，短延迟后兜底放行首屏避免白屏
         fallbackTimer = window.setTimeout(() => setStatusReady(true), 150)
       })
-    return () => window.clearTimeout(fallbackTimer)
-  }, [])
+    return () => {
+      cancelled = true
+      window.clearTimeout(fallbackTimer)
+    }
+  }, [hydrateStatus])
 
   // 历史恢复整批到达时抑制入场动画（在 FLIP 之前登记，子行 layout effect 已注册）
   useLayoutEffect(() => {
@@ -124,6 +125,7 @@ export function App() {
   const groupPos = groupPositions(refs, useChatStore.getState().messagesById)
   // 稳定引用：内联 ref 回调每次渲染都会被 React 以 null 重挂，会把线程容器打断
   const scrollerRef = useCallback((el: HTMLElement | null) => {
+    timelineViewportRef.current = el
     registerScrollElement(el)
     bindThreadContainer(el)
   }, [])
@@ -240,6 +242,12 @@ export function App() {
                   <AwaitingRow active={awaitingReply} />
                 </MessageScroller>
                 <ChatInput onSend={useChatStore.getState().sendMessage} />
+                <SkillHoverCard
+                  containerRef={timelineViewportRef}
+                  skills={skills}
+                  loadDetailCached={loadSkillDetail}
+                  closeSignal={historyRevision}
+                />
               </>
             )}
           </ViewTransition>

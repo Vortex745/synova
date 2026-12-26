@@ -149,6 +149,8 @@ export interface ChatHistoryMessage {
   uiBlocks?: UiBlockResult[]
   // 用户消息附带的已导入 PDF（与正文同源持久化，历史恢复时还原卡片）
   attachments?: ChatPdfAttachment[]
+  // 用户消息显式引用的技能名（从 <skill name="..."> 恢复，用于在气泡内按行内胶囊还原展示）
+  skills?: string[]
 }
 
 export interface ChatHistoryEvent {
@@ -228,6 +230,13 @@ export const SEND_SHORTCUTS = ['enter', 'ctrl-enter'] as const
 export type SendShortcut = (typeof SEND_SHORTCUTS)[number]
 export const DEFAULT_SEND_SHORTCUT: SendShortcut = 'enter'
 export const CHAT_SET_SEND_SHORTCUT_CHANNEL = 'chat:set-send-shortcut'
+
+export const SYSTEM_PROMPT_MAX_LENGTH = 8000
+export const CHAT_SET_SYSTEM_PROMPT_CHANNEL = 'chat:set-system-prompt'
+
+export function normalizeSystemPrompt(value: string): string {
+  return value.replace(/\r\n?/g, '\n').trim()
+}
 export const SDK_LEVEL_BY_TIER: Record<ThinkingTier, ThinkingLevel> = {
   low: 'low',
   high: 'medium',
@@ -276,7 +285,17 @@ export interface ChatStatusResponse {
   context: ChatContextStatus
   uiBlocksEnabled: boolean
   sendShortcut: SendShortcut
+  systemPrompt: string
   checkpoint?: ChatCheckpointState | null
+}
+
+export interface ChatSetSystemPromptRequest {
+  prompt: string
+}
+
+export interface ChatSetSystemPromptResponse {
+  systemPrompt: string
+  appliedImmediately: boolean
 }
 
 export interface ChatSetSendShortcutRequest {
@@ -323,6 +342,7 @@ export interface ChatApi {
   setThinkingTier: (tier: ThinkingTier) => Promise<ChatSetThinkingTierResponse>
   setUiBlocksEnabled: (enabled: boolean) => Promise<ChatSetUiEnabledResponse>
   setSendShortcut: (shortcut: SendShortcut) => Promise<ChatSetSendShortcutResponse>
+  setSystemPrompt: (prompt: string) => Promise<ChatSetSystemPromptResponse>
   newChatSession: () => Promise<void>
   stopChat: () => Promise<void>
   listChatSessions: () => Promise<ChatListSessionsResponse>
@@ -527,19 +547,32 @@ export interface RagApi {
   onRagImportEvent: (listener: (event: RagImportEvent) => void) => () => void
 }
 
-// ---- 窗口 chrome（titleBarOverlay 主题）----
+// ---- 窗口 chrome（无边框自控窗口按钮与状态同步）----
 
 export const WIN_SET_OVERLAY_CHANNEL = 'win:set-overlay'
+export const WIN_CONTROL_CHANNEL = 'win:control'
+export const WIN_STATE_CHANNEL = 'win:state'
 
-// 渲染层只传主题名：overlay 颜色表跟随主进程，不进协议
 export type WindowOverlayTheme = 'light' | 'dark'
+export type WindowControlAction = 'minimize' | 'toggle-maximize' | 'close' | 'state'
 
 export interface WindowSetOverlayThemeRequest {
   theme: WindowOverlayTheme
 }
 
+export interface WindowControlRequest {
+  action: WindowControlAction
+}
+
+export interface WindowStateEvent {
+  maximized: boolean
+}
+
 export interface WindowApi {
+  isWindows?: boolean
   setOverlayTheme: (theme: WindowOverlayTheme) => Promise<void>
+  controlWindow: (action: WindowControlAction) => Promise<WindowStateEvent>
+  onWindowState: (listener: (event: WindowStateEvent) => void) => () => void
 }
 
 // ---- 长期记忆（MEMORY.md）----

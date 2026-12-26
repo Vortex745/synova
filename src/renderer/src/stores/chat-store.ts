@@ -11,6 +11,8 @@ import type {
   ChatNoticeEvent,
   ChatNoticeKind,
   ChatPdfAttachment,
+  ChatSetSystemPromptResponse,
+  ChatStatusResponse,
   ChatStopReason,
   ChatStreamEvent,
   ChatTaskActivityEvent,
@@ -22,6 +24,7 @@ import type {
   ThinkingTier,
 } from '../../../shared/protocol'
 import { uiBlockKey, type UiBlockResult, type UiJsonValue } from '../../../shared/ui-blocks.ts'
+import { skillNamesFromIds } from '../components/chat/skill-slash.ts'
 
 export interface ChatMessage {
   id: string
@@ -34,6 +37,8 @@ export interface ChatMessage {
   stopReason?: ChatStopReason
   // 用户消息附带的已导入 PDF（静态展示，与正文同源持久化）
   attachments?: ChatPdfAttachment[]
+  // 用户消息显式引用的技能名（与输入框同形态渲染为行内技能标签）
+  skills?: string[]
 }
 
 // 工具生命周期行：start=正在调用，end 到达时就地替换为终态（key 由主进程指派，start/end 稳定一致）
@@ -87,6 +92,8 @@ export interface ThinkingLine {
   key: string
   phase: 'start' | 'end'
   text: string
+  startedAt?: number
+  durationMs?: number
 }
 
 // 任一平面说「有运行中的流」：流式 assistant、进行中的工具、进行中的思考。
@@ -174,6 +181,7 @@ interface ChatState {
   // 受控 UI 块开关（默认开启，侧边栏开关可关闭并持久化到主进程）
   uiBlocksEnabled: boolean
   sendShortcut: SendShortcut
+  systemPrompt: string
   thinkingTier: ThinkingTier
   availableTiers: ThinkingTier[]
   // 模型侧会话上下文用量；window=0 表示未知（进度条隐藏），acpEnabled=false 时压缩入口不可用
@@ -196,9 +204,11 @@ interface ChatState {
   rollbackCheckpoint: () => Promise<void>
   resumeTask: (taskId: string) => Promise<void>
   consumeDraftInjection: (seq: number) => void
+  hydrateStatus: () => Promise<ChatStatusResponse | null>
   changeThinkingTier: (tier: ThinkingTier) => void
   changeUiBlocksEnabled: (enabled: boolean) => void
   changeSendShortcut: (shortcut: SendShortcut) => void
+  saveSystemPrompt: (prompt: string) => Promise<ChatSetSystemPromptResponse>
   patchUiBlockState: (blockKey: string, patch: Record<string, UiJsonValue>) => void
   /** 手动压缩：主进程注入固定指令，由模型调用 ACP compress；失败走提示气泡 */
   requestCompression: () => void
@@ -232,6 +242,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   uiStateByKey: {},
   uiBlocksEnabled: true,
   sendShortcut: 'enter',
+  systemPrompt: '',
   thinkingTier: 'high',
   availableTiers: [],
   context: { tokens: 0, window: 0, acpEnabled: false },
@@ -245,6 +256,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   sendMessage: (text, skillIds, attachments) => {
     const id = crypto.randomUUID()
     const cleanAttachments = attachments && attachments.length > 0 ? attachments : undefined
+    const cleanSkills = skillNamesFromIds(skillIds)
     set((state) => ({
       timelineRefs: [...state.timelineRefs, { kind: 'message', id }],
       messagesById: {
@@ -255,6 +267,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           content: text,
           streaming: false,
           ...(cleanAttachments ? { attachments: cleanAttachments } : {}),
+          ...(cleanSkills.length > 0 ? { skills: cleanSkills } : {}),
         },
       },
       awaitingReply: true,
@@ -310,6 +323,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
   consumeDraftInjection: (seq) =>
     set((state) => (state.draftInjection?.seq === seq ? { draftInjection: null } : state)),
+  // 归口 store 动作以绑定当前 store 实例身份：开发态 chat-store 热重载后，App 凭 [hydrateStatus] 依赖自动回捞档位与设置
+  hydrateStatus: async () => {
+    try {
+      const status = await window.api.getChatStatus()
+      set((prev) => ({
+        currentSessionId: status.sessionId ?? prev.currentSessionId,
+        thinkingTier: status.thinkingTier,
+        availableTiers: status.availableTiers,
+        context: status.context,
+        uiBlocksEnabled: status.uiBlocksEnabled,
+        sendShortcut: status.sendShortcut,
+        systemPrompt: status.systemPrompt ?? prev.systemPrompt,
+        checkpoint: status.checkpoint ?? null,
+      }))
+      return status
+    } catch {
+      return null
+    }
+  },
   // 档位切换：主进程回执是 clamp 后的真实值，用它校准 UI（要 max 但模型只到 medium 时显示 high）；
   // 失败回落 getChatStatus 重取真实状态
   changeThinkingTier: (tier) => {
@@ -359,6 +391,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
           .then((s) => useChatStore.setState({ sendShortcut: s.sendShortcut }))
           .catch(() => {})
       })
+  },
+  saveSystemPrompt: async (prompt) => {
+    const result = await window.api.setSystemPrompt(prompt)
+    set({ systemPrompt: result.systemPrompt })
+    return result
   },
   patchUiBlockState: (blockKey, patch) => {
     if (Object.keys(patch).length === 0) return
@@ -426,10 +463,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
   applyChatThinking: (event) =>
     set((state) => {
       const prev = state.thinkingByKey[event.key]
+      const now = Date.now()
+      const startedAt = prev?.startedAt ?? (event.phase === 'end' ? undefined : now)
+      const durationMs =
+        event.phase === 'end'
+          ? (prev?.durationMs ?? (startedAt !== undefined ? Math.max(0, now - startedAt) : undefined))
+          : undefined
       const line: ThinkingLine = {
         key: event.key,
         phase: event.phase === 'end' ? 'end' : 'start',
         text: (prev?.text ?? '') + (event.delta ?? ''),
+        ...(startedAt !== undefined ? { startedAt } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
       }
       let timelineRefs = state.timelineRefs
       if (!prev) {
@@ -576,6 +621,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           summary: m.summary,
           ...(m.stopReason ? { stopReason: m.stopReason } : {}),
           ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
+          ...(m.skills && m.skills.length > 0 ? { skills: m.skills } : {}),
         }
         refs.push({ kind: 'message', id: m.id })
       }

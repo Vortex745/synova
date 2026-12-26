@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { SEND_SHORTCUTS, THINKING_TIERS } from '../shared/protocol.ts'
+import { normalizeSystemPrompt, SEND_SHORTCUTS, SYSTEM_PROMPT_MAX_LENGTH, THINKING_TIERS } from '../shared/protocol.ts'
 
 // IPC 边界：渲染层是不可信输入，在这里解析一次，进入业务层就是确定类型。
 // 每个 channel 一个 schema，错误统一成「invalid <channel> request」，保持既有报错口径。
@@ -27,6 +27,14 @@ export const chatSetUiEnabledRequestSchema = z.object({
 
 export const chatSetSendShortcutRequestSchema = z.object({
   shortcut: z.enum(SEND_SHORTCUTS),
+})
+
+export const chatSetSystemPromptRequestSchema = z.object({
+  prompt: z
+    .string()
+    .max(SYSTEM_PROMPT_MAX_LENGTH * 2)
+    .transform(normalizeSystemPrompt)
+    .pipe(z.string().max(SYSTEM_PROMPT_MAX_LENGTH)),
 })
 
 export const chatSwitchSessionRequestSchema = z.object({
@@ -69,6 +77,10 @@ export const ragSearchTestRequestSchema = z.object({
 
 export const windowSetOverlayRequestSchema = z.object({
   theme: z.enum(['light', 'dark']),
+})
+
+export const windowControlRequestSchema = z.object({
+  action: z.enum(['minimize', 'toggle-maximize', 'close', 'state']),
 })
 
 export const memoryPinnedPosSchema = z.object({

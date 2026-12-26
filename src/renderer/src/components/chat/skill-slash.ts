@@ -85,3 +85,62 @@ export function serializeComposerSegments(segments: readonly ComposerSegment[]):
 export function slashItemElementId(menuId: string, skillName: string): string {
   return `${menuId}-item-${skillName}`
 }
+
+export type UserMessageSegment = { kind: 'text'; text: string } | { kind: 'skill'; name: string }
+
+/**
+ * Extract deduplicated skill names from Composer skillIds (`global:<name>` / `imported:<name>`).
+ */
+export function skillNamesFromIds(skillIds?: readonly string[]): string[] {
+  if (!skillIds || skillIds.length === 0) return []
+  const seen = new Set<string>()
+  const names: string[] = []
+  for (const raw of skillIds) {
+    const trimmed = raw.trim()
+    const colon = trimmed.indexOf(':')
+    const name = colon > 0 ? trimmed.slice(colon + 1) : trimmed
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    names.push(name)
+  }
+  return names
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Split a sent user message into prose and explicit inline skill chips.
+ * Only matches `/<name>` tokens belonging to `skillNames` at slash-command boundaries
+ * (start or after whitespace; followed by end, whitespace, or sentence punctuation),
+ * leaving URLs, file paths, and unattached `/text` untouched.
+ */
+export function parseUserMessageSegments(text: string, skillNames?: readonly string[]): UserMessageSegment[] {
+  if (!text) return []
+  if (!skillNames || skillNames.length === 0) return [{ kind: 'text', text }]
+
+  const unique = [...new Set(skillNames.map((n) => n.trim()).filter(Boolean))].sort((a, b) => b.length - a.length)
+  if (unique.length === 0) return [{ kind: 'text', text }]
+
+  const alternation = unique.map(escapeRegExp).join('|')
+  const re = new RegExp(`(^|\\s)/(${alternation})(?=$|\\s|[，。！？、；：,.!?;:)\\]）】」])`, 'g')
+
+  const segments: UserMessageSegment[] = []
+  let cursor = 0
+  let match: RegExpExecArray | null
+  while ((match = re.exec(text)) !== null) {
+    const prefix = match[1]!
+    const name = match[2]!
+    const tokenStart = match.index + prefix.length
+    if (tokenStart > cursor) {
+      segments.push({ kind: 'text', text: text.slice(cursor, tokenStart) })
+    }
+    segments.push({ kind: 'skill', name })
+    cursor = match.index + match[0].length
+  }
+  if (cursor < text.length) {
+    segments.push({ kind: 'text', text: text.slice(cursor) })
+  }
+  return segments
+}
