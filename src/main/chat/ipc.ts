@@ -98,7 +98,7 @@ import { searchKnowledgeDigest } from '../rag/retrieval.ts'
 import { validateLocalPdfPath } from '../rag/upload-ipc.ts'
 import { createLogger } from '../logger.ts'
 import { createApprovalBroker } from '../sandbox/approval-broker.ts'
-import { createRagClientFromSettings } from '../rag/siliconflow.ts'
+import { getRagRuntimeFromSettings } from '../models/service.ts'
 
 const { app, ipcMain } = electron
 const chatLog = createLogger('chat')
@@ -204,7 +204,7 @@ function assertImageSupported(router: Router): ChatInputCapabilities {
   if (!caps.modalities.includes('image')) {
     const name = caps.modelName
     throw new Error(
-      `当前模型${name ? `（${name}）` : ''}不支持图片输入，请在 models.json 中配置支持视觉的模型（input 包含 "image"）`
+      `当前模型${name ? `（${name}）` : ''}不支持图片输入，请在「设置 → 模型」中开启图片识别或更换支持视觉的模型`
     )
   }
   return caps
@@ -325,6 +325,7 @@ export function registerChatIpc(
   getMcpRuntimeStatus: () => McpRuntimeStatus
   notifyMcpUpdated: () => Promise<boolean>
   notifySkillsUpdated: () => Promise<boolean>
+  notifyModelUpdated: () => Promise<boolean>
   flushPendingDeletes: () => void
 } {
   const imageStageStore = createImageStageStore({ createThumbnail: createElectronThumbnail })
@@ -333,8 +334,8 @@ export function registerChatIpc(
   const pendingCompactions: ChatCompactionEvent[] = []
   const pendingApprovalEvents: ChatApprovalRequestEvent[] = []
   let rendererLoaded = false
-  let mcpDirty = false
-  let skillsDirty = false
+  let configRevision = 0
+  let routerConfigRevision = 0
   let activeRouter: Router | null = null
   const routerSlot = createRouterSlot<Router>()
   const disposeRouter = (router: Router): void => {
@@ -401,8 +402,6 @@ export function registerChatIpc(
   }
   // 产品只有真实模型一条路；脚本化假模型仅保留给测试与离线验收（SUPER_AGENT_MODE=fake 时启用）
   const agentMode: AgentMode = process.env.SUPER_AGENT_MODE === 'fake' ? 'fake' : 'real'
-  // 知识检索客户端只建一次，所有 search_knowledge 调用复用
-  const ragClient = createRagClientFromSettings(db)
   // ACP 熔断状态落 app.db settings：加载失败或 context 处理器连续失败时，下个会话直接跳过 ACP，
   // 让 pi 内置压缩接管；冷却到期后半开重试（成功加载即清除）
   const acpGuard = createAcpBreaker({
@@ -490,6 +489,7 @@ export function registerChatIpc(
     agentDir,
     workerMode: agentMode,
     workerModel: getSetting(db, WORKER_MODEL_KEY),
+    getWorkerModel: () => getSetting(db, WORKER_MODEL_KEY),
     workerStreamDelayMs: Number(process.env.SUPER_AGENT_WORKER_DELAY ?? process.env.SUPER_AGENT_FAKE_DELAY ?? 0),
     resolveSkills: (taskDir) => loadWorkerEffectiveSkills(db, taskDir, agentDir, resolveGlobalSkillsDir()),
     getSandboxMode: () => getSandboxModeSetting(db),
@@ -519,10 +519,7 @@ export function registerChatIpc(
           : (getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined)
     const uiBlocksEnabled = getUiBlocksEnabledSetting(db)
     const customSystemPrompt = getSystemPromptSetting(db)
-    // 建 Router 前先清脏标记，若创建期间有新的 mcp 或 skills 修改会重新置 true，留待下次空闲发送前重建；
-    // 长期记忆按会话冻结（仅在新建/切换会话或重启时读取新快照），避免中途重建破坏 KV 前缀缓存
-    mcpDirty = false
-    skillsDirty = false
+    const targetConfigRevision = configRevision
     const router = await createRouter({
       mode: agentMode,
       // 假模型流间隔（毫秒）：离线验收需要可观测的流式窗口（停流断言），产品路径恒 0
@@ -541,7 +538,16 @@ export function registerChatIpc(
       onInterruptTask: (taskId) => dispatcher.interrupt(taskId),
       onResumeTask: (taskId) => dispatcher.resume(taskId),
       onTaskStatus: (taskId) => listTasks(db, taskId),
-      onSearchKnowledge: (query, docId) => searchKnowledgeDigest(db, ragClient, query, docId ? { docId } : undefined),
+      onSearchKnowledge: (query, docId) => {
+        const runtime = getRagRuntimeFromSettings(db, agentDir)
+        return searchKnowledgeDigest(db, runtime.embedding.client, query, {
+          ...(docId ? { docId } : {}),
+          embedModel: runtime.embedding.model,
+          rerankModel: runtime.rerank.model,
+          embedClient: runtime.embedding.client,
+          rerankClient: runtime.rerank.client,
+        })
+      },
       onChunk,
       onStreamEvent,
       onThinking,
@@ -557,6 +563,7 @@ export function registerChatIpc(
     setSetting(db, CHAT_CURRENT_SESSION_KEY, router.getSessionId())
     routerUiBlocksEnabled = uiBlocksEnabled
     routerSystemPrompt = customSystemPrompt
+    routerConfigRevision = targetConfigRevision
     activeRouter = router
     dispatcher.attachRouter(router)
     return router
@@ -655,7 +662,9 @@ export function registerChatIpc(
             items.push({ kind: 'pdf', jobId, fileName, ...(sessionId ? { sessionId } : {}) })
           } else if (kind === 'image') {
             if (!supportsImage) {
-              errors.push(`当前模型${caps.modelName ? `（${caps.modelName}）` : ''}不支持图片输入：${fileName}`)
+              errors.push(
+                `当前模型${caps.modelName ? `（${caps.modelName}）` : ''}不支持图片输入，请在「设置 → 模型」中开启图片识别：${fileName}`
+              )
               continue
             }
             if (imageStageStore.getSessionCount(effectiveSessionId) >= caps.maxImagesPerMessage) {
@@ -685,13 +694,11 @@ export function registerChatIpc(
       request
     )
     let router = await getRouter()
-    // 切换开关、MCP 或 Skills 配置更新时 Router 忙碌：等空闲后的下一次发送先重建以应用最新状态（长期记忆会话内冻结，不触发中途重建）
     if (
       router.isIdle() &&
       (routerUiBlocksEnabled !== getUiBlocksEnabledSetting(db) ||
         routerSystemPrompt !== getSystemPromptSetting(db) ||
-        mcpDirty ||
-        skillsDirty)
+        routerConfigRevision !== configRevision)
     ) {
       await rebuildIdleRouter()
       router = await getRouter()
@@ -1061,11 +1068,15 @@ export function registerChatIpc(
     return true
   }
   const notifyMcpUpdated = async (): Promise<boolean> => {
-    mcpDirty = true
+    configRevision += 1
     return rebuildIdleRouter()
   }
   const notifySkillsUpdated = async (): Promise<boolean> => {
-    skillsDirty = true
+    configRevision += 1
+    return rebuildIdleRouter()
+  }
+  const notifyModelUpdated = async (): Promise<boolean> => {
+    configRevision += 1
     return rebuildIdleRouter()
   }
   const getMcpRuntimeStatus = (): McpRuntimeStatus =>
@@ -1075,6 +1086,7 @@ export function registerChatIpc(
     getMcpRuntimeStatus,
     notifyMcpUpdated,
     notifySkillsUpdated,
+    notifyModelUpdated,
     flushPendingDeletes,
     flushToRenderer: (win: BrowserWindow) => {
       // 幂等守卫：did-finish-load 可能多次触发（如页面重载），二次调用不重放 notice/task-event/history

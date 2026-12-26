@@ -55,6 +55,7 @@ export const SANDBOX_MODE_KEY = 'sandbox.mode'
 export const CHAT_SYSTEM_PROMPT_KEY = 'chat.systemPrompt'
 // Skills 启停状态（"skills.enabledMap" JSON Record<string, boolean>）：key 为 `${source}:${name}`
 export const SKILLS_ENABLED_MAP_KEY = 'skills.enabledMap'
+export const MODELS_CONFIG_KEY = 'models.config'
 
 export function getSetting(db: AppDb, key: string): string | undefined {
   return db.select({ value: settings.value }).from(settings).where(eq(settings.key, key)).get()?.value

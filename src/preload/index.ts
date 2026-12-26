@@ -51,6 +51,10 @@ import {
   MCP_LIST_CHANNEL,
   MCP_SAVE_CHANNEL,
   MCP_TOGGLE_CHANNEL,
+  MODELS_CHECK_CHANNEL,
+  MODELS_DETECT_CHANNEL,
+  MODELS_LIST_CHANNEL,
+  MODELS_SAVE_CHANNEL,
   SKILLS_DELETE_CHANNEL,
   SKILLS_IMPORT_CHANNEL,
   SKILLS_LIST_CHANNEL,
@@ -74,6 +78,7 @@ import {
   type McpApi,
   type MemoryApi,
   type MemoryEvent,
+  type ModelsApi,
   type RagImportEvent,
   type SandboxApprovalDecision,
   type SandboxMode,
@@ -95,7 +100,7 @@ function listen<T>(channel: string, listener: (payload: T) => void): () => void 
   }
 }
 
-const api: ChatApi & WindowApi & MemoryApi & KnowledgeUploadApi & McpApi & SkillsApi = {
+const api: ChatApi & WindowApi & MemoryApi & KnowledgeUploadApi & McpApi & SkillsApi & ModelsApi = {
   sendChatMessage: (text, skillIds, attachments, options) =>
     ipcRenderer.invoke(CHAT_SEND_CHANNEL, {
       text,
@@ -188,6 +193,10 @@ const api: ChatApi & WindowApi & MemoryApi & KnowledgeUploadApi & McpApi & Skill
   importSkill: (request) => ipcRenderer.invoke(SKILLS_IMPORT_CHANNEL, request),
   deleteSkill: (id) => ipcRenderer.invoke(SKILLS_DELETE_CHANNEL, { id }),
   resolveSkillDropPath: (file) => webUtils.getPathForFile(file),
+  listModelConfigs: () => ipcRenderer.invoke(MODELS_LIST_CHANNEL),
+  saveModelConfig: (input) => ipcRenderer.invoke(MODELS_SAVE_CHANNEL, input),
+  detectProviderModels: (request) => ipcRenderer.invoke(MODELS_DETECT_CHANNEL, request),
+  checkModelConfig: (request) => ipcRenderer.invoke(MODELS_CHECK_CHANNEL, request),
 }
 
 contextBridge.exposeInMainWorld('api', api)

@@ -168,7 +168,7 @@ describe('useAttachmentStore actions', () => {
     assert.match(err, /当前模型/)
     assert.match(err, /deepseek-chat/)
     assert.match(err, /不支持图片输入/)
-    assert.match(err, /models\.json/)
+    assert.match(err, /设置 → 模型/)
     assert.equal(selectSessionRichAttachments(useAttachmentStore.getState(), 'sess-a').images.length, 0)
   })
 

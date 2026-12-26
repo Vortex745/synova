@@ -18,6 +18,10 @@ export interface RetrieveOptions {
   topK?: number
   skipRerank?: boolean
   docIds?: string[]
+  embedModel?: string
+  rerankModel?: string
+  embedClient?: SiliconFlowClient
+  rerankClient?: SiliconFlowClient
 }
 
 export interface RetrieveWithMetaResult {
@@ -26,17 +30,17 @@ export interface RetrieveWithMetaResult {
 }
 
 // RAW-RAG 的 retrieve 步：问题向量化，全库余弦取 top-K 候选；不做文档筛查、分组或 LLM 逐段打分
-async function ensureEmbeddings(db: AppDb, client: SiliconFlowClient): Promise<void> {
-  const missing = listPassagesMissingEmbedding(db, MODEL_EMBED)
+async function ensureEmbeddings(db: AppDb, client: SiliconFlowClient, embedModel: string = MODEL_EMBED): Promise<void> {
+  const missing = listPassagesMissingEmbedding(db, embedModel)
   for (let start = 0; start < missing.length; start += EMBED_BATCH_SIZE) {
     const batch = missing.slice(start, start + EMBED_BATCH_SIZE)
-    const vectors = await client.embed({ model: MODEL_EMBED, input: batch.map((passage) => passage.content) })
+    const vectors = await client.embed({ model: embedModel, input: batch.map((passage) => passage.content) })
     insertEmbeddings(
       db,
       batch.map((passage, index) => ({
         passageId: passage.id,
         docId: passage.docId,
-        model: MODEL_EMBED,
+        model: embedModel,
         vec: toBuffer(normalize(vectors[index])),
       }))
     )
@@ -60,13 +64,18 @@ export async function retrieveWithMeta(
   query: string,
   opts?: RetrieveOptions
 ): Promise<RetrieveWithMetaResult> {
-  await ensureEmbeddings(db, client)
-  const allRows = listEmbeddedPassages(db, MODEL_EMBED)
+  const embedModel = opts?.embedModel ?? MODEL_EMBED
+  const rerankModel = opts?.rerankModel ?? MODEL_RERANK
+  const embedClient = opts?.embedClient ?? client
+  const rerankClient = opts?.rerankClient ?? client
+
+  await ensureEmbeddings(db, embedClient, embedModel)
+  const allRows = listEmbeddedPassages(db, embedModel)
   const docIdFilter = opts?.docIds && opts.docIds.length > 0 ? new Set(opts.docIds) : null
   const rows = docIdFilter ? allRows.filter((row) => docIdFilter.has(row.docId)) : allRows
   if (rows.length === 0) return { passages: [], reranked: false }
 
-  const [queryVector] = await client.embed({ model: MODEL_EMBED, input: [query] })
+  const [queryVector] = await embedClient.embed({ model: embedModel, input: [query] })
   if (queryVector === undefined) return { passages: [], reranked: false }
   const queryNorm = normalize(queryVector)
 
@@ -82,8 +91,8 @@ export async function retrieveWithMeta(
     // RAW-RAG 的 rerank 步：一次请求把候选交给 cross-encoder，取 top-k。
     // 重排接口失败时退回向量召回 top-k，检索不整体失败。
     try {
-      const results = await client.rerank({
-        model: MODEL_RERANK,
+      const results = await rerankClient.rerank({
+        model: rerankModel,
         query,
         documents: candidates.map((candidate) => candidate.row.content),
         topN: topK,
@@ -121,9 +130,24 @@ export async function searchKnowledgeDigest(
   db: AppDb,
   client: SiliconFlowClient,
   query: string,
-  options?: { docId?: string }
+  options?: {
+    docId?: string
+    embedModel?: string
+    rerankModel?: string
+    embedClient?: SiliconFlowClient
+    rerankClient?: SiliconFlowClient
+  }
 ): Promise<string> {
-  const passages = await retrieve(db, client, query, options?.docId ? { docIds: [options.docId] } : undefined)
+  const retrieveOpts: RetrieveOptions | undefined = options
+    ? {
+        ...(options.docId ? { docIds: [options.docId] } : {}),
+        ...(options.embedModel ? { embedModel: options.embedModel } : {}),
+        ...(options.rerankModel ? { rerankModel: options.rerankModel } : {}),
+        ...(options.embedClient ? { embedClient: options.embedClient } : {}),
+        ...(options.rerankClient ? { rerankClient: options.rerankClient } : {}),
+      }
+    : undefined
+  const passages = await retrieve(db, client, query, retrieveOpts)
   if (passages.length === 0) {
     return options?.docId ? '未在指定文档中找到相关内容。' : '知识库中还没有相关内容。'
   }

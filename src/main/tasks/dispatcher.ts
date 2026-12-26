@@ -27,6 +27,8 @@ export interface TaskDispatcherOptions {
   workerMode: AgentMode
   /** real 模式下 settings 键 worker.model 的值（"provider/model"），缺省第一个可用 */
   workerModel?: string
+  /** 动态读取最新 worker.model（设置页修改后台任务模型后无需重启即对下次任务生效） */
+  getWorkerModel?: () => string | undefined
   workerStreamDelayMs?: number
   /** Worker 模型回合预算，缺省 runWorker 的 12 */
   workerMaxTurns?: number
@@ -160,7 +162,7 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
           sessionDir,
           resumeSessionFile,
           initialTurns,
-          realModelId: options.workerModel,
+          realModelId: options.getWorkerModel?.() ?? options.workerModel,
           streamDelayMs: options.workerStreamDelayMs,
           maxTurns: options.workerMaxTurns,
           resolveSkills: options.resolveSkills,

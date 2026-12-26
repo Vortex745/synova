@@ -976,3 +976,96 @@ export interface SkillsApi {
   deleteSkill: (id: string) => Promise<SkillsDeleteResponse>
   resolveSkillDropPath: (file: File) => string
 }
+
+export const MODELS_LIST_CHANNEL = 'models:list'
+export const MODELS_SAVE_CHANNEL = 'models:save'
+export const MODELS_DETECT_CHANNEL = 'models:detect'
+export const MODELS_CHECK_CHANNEL = 'models:check'
+
+export const MODEL_SLOT_IDS = ['chat', 'worker', 'memory', 'embedding', 'rerank', 'ocr'] as const
+export type ModelSlotId = (typeof MODEL_SLOT_IDS)[number]
+
+export const MODEL_PROTOCOLS = ['openai-compatible'] as const
+export type ModelProtocol = (typeof MODEL_PROTOCOLS)[number]
+
+export type ModelProbeKind = 'chat' | 'embedding' | 'rerank' | 'ocr'
+
+export const MODEL_CONTEXT_WINDOW_MIN = 1024
+export const MODEL_CONTEXT_WINDOW_MAX = 1_048_576
+
+export interface ModelCheckResult {
+  status: 'ok' | 'error'
+  checkedAt: string
+  latencyMs: number
+  message?: string
+}
+
+export interface ModelSlotConfig {
+  slot: ModelSlotId
+  protocol: ModelProtocol
+  baseUrl: string
+  apiKey: string
+  model: string
+  supportsVision: boolean
+  contextWindow: number
+  followPrimary?: boolean
+  lastCheck?: ModelCheckResult
+}
+
+export type ModelSlotView = ModelSlotConfig & {
+  label: string
+  probeKind: ModelProbeKind
+  supportsVisionOption: boolean
+  supportsContextWindowOption: boolean
+  canFollowPrimary: boolean
+  followingPrimary: boolean
+}
+
+export interface ModelSlotInput {
+  slot: ModelSlotId
+  protocol: ModelProtocol
+  baseUrl: string
+  apiKey: string
+  model: string
+  supportsVision: boolean
+  contextWindow: number
+  followPrimary?: boolean
+}
+
+export interface ModelDetectRequest {
+  protocol: ModelProtocol
+  baseUrl: string
+  apiKey: string
+}
+
+export interface ModelDetectResponse {
+  models: string[]
+}
+
+export interface ModelCheckRequest {
+  slot: ModelSlotId
+}
+
+export interface ModelCheckResponse {
+  slot: ModelSlotView
+  slots: ModelSlotView[]
+  check: ModelCheckResult
+}
+
+export interface ModelsListResponse {
+  slots: ModelSlotView[]
+}
+
+export interface ModelSaveResponse {
+  slot: ModelSlotView
+  slots: ModelSlotView[]
+  check: ModelCheckResult
+  appliedImmediately: boolean
+}
+
+export interface ModelsApi {
+  listModelConfigs: () => Promise<ModelsListResponse>
+  saveModelConfig: (input: ModelSlotInput) => Promise<ModelSaveResponse>
+  detectProviderModels: (request: ModelDetectRequest) => Promise<ModelDetectResponse>
+  checkModelConfig: (request: ModelCheckRequest) => Promise<ModelCheckResponse>
+}

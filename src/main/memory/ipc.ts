@@ -20,8 +20,9 @@ import {
 } from '../ipc-schemas.ts'
 import { errorMessageOf } from '../chat/pi-shared.ts'
 import { createLogger } from '../logger.ts'
+import { getModelSlotConfig } from '../models/service.ts'
 import { MODEL_LLM } from '../rag/config.ts'
-import { createRagClientFromSettings } from '../rag/siliconflow.ts'
+import { createSiliconFlowClient } from '../rag/siliconflow.ts'
 import {
   MEMORY_FILE_NAME,
   createFakeMemoryClient,
@@ -74,8 +75,8 @@ export function registerMemoryIpc(options: { getWindow: () => BrowserWindow | nu
   const db = openDb()
   // 与 chat 同款目录与模式开关：fake 只用于离线验收（3s 延迟给 UI 留出可观测的整理中窗口）
   const agentDir = join(app.getPath('userData'), 'pi-agent')
-  const client: MemoryChatClient =
-    process.env.SUPER_AGENT_MODE === 'fake' ? createFakeMemoryClient(3000) : createRagClientFromSettings(db)
+  const fakeClient: MemoryChatClient | null =
+    process.env.SUPER_AGENT_MODE === 'fake' ? createFakeMemoryClient(3000) : null
   const idleMs = resolveIdleMs()
 
   let running = false
@@ -113,7 +114,17 @@ export function registerMemoryIpc(options: { getWindow: () => BrowserWindow | nu
     lastError = undefined
     sendToWindow({ status: 'summarizing' })
     try {
-      const result = await runConsolidation({ agentDir, client, model: MODEL_LLM })
+      let activeClient: MemoryChatClient
+      let activeModel: string
+      if (fakeClient) {
+        activeClient = fakeClient
+        activeModel = MODEL_LLM
+      } else {
+        const memoryCfg = getModelSlotConfig(db, 'memory', agentDir)
+        activeClient = createSiliconFlowClient({ baseUrl: memoryCfg.baseUrl, apiKey: memoryCfg.apiKey })
+        activeModel = memoryCfg.model
+      }
+      const result = await runConsolidation({ agentDir, client: activeClient, model: activeModel })
       if (result.kind === 'ok') {
         sendToWindow(result.updatedAt ? { status: 'idle', updatedAt: result.updatedAt } : { status: 'idle' })
       } else {

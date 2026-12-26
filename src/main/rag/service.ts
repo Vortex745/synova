@@ -16,18 +16,10 @@ import type {
 } from '../../shared/protocol.ts'
 import { MEMORY_INDEX_FILE_NAME } from '../memory/fts-index.ts'
 import { MEMORY_TOPICS_DIR } from '../memory/store.ts'
+import { getModelSlotConfig, getRagRuntimeFromSettings } from '../models/service.ts'
 import { listTasks } from '../tasks/store.ts'
 import { answerQuestion } from './answer.ts'
-import {
-  DENSE_CANDIDATES,
-  MODEL_EMBED,
-  MODEL_LLM,
-  MODEL_OCR,
-  MODEL_RERANK,
-  TOP_R,
-  WINDOW_CHARS,
-  WINDOW_OVERLAP,
-} from './config.ts'
+import { DENSE_CANDIDATES, MODEL_DECISION, TOP_R, WINDOW_CHARS, WINDOW_OVERLAP } from './config.ts'
 import { createImportQueue, rechunkLegacyDocs } from './importer.ts'
 import type { ParseResult } from './pymupdf.ts'
 import { retrieveWithMeta } from './retrieval.ts'
@@ -165,6 +157,14 @@ export function createRagService(deps: {
     client,
     parsePdf,
     workRoot,
+    resolveModels: () => {
+      const runtime = getRagRuntimeFromSettings(db, agentDir)
+      return {
+        ocr: runtime.ocr,
+        embedding: runtime.embedding,
+        decision: { client: createRagClientFromSettings(db), model: MODEL_DECISION },
+      }
+    },
     onEvent: (event) => {
       for (const listener of listeners) listener(event)
     },
@@ -175,6 +175,10 @@ export function createRagService(deps: {
       const docs = listDocs(db)
       const imports = listImports(db)
       const tasks = listTasks(db)
+      const embedCfg = getModelSlotConfig(db, 'embedding', agentDir)
+      const rerankCfg = getModelSlotConfig(db, 'rerank', agentDir)
+      const ocrCfg = getModelSlotConfig(db, 'ocr', agentDir)
+      const chatCfg = getModelSlotConfig(db, 'chat', agentDir)
       return {
         docsCount: docs.length,
         needsReviewCount: docs.filter((doc) => doc.status === 'needs-review').length,
@@ -183,10 +187,10 @@ export function createRagService(deps: {
         tasksCount: tasks.length,
         memory: readMemoryStats(agentDir, logFilePath),
         ragConfig: {
-          embedModel: MODEL_EMBED,
-          rerankModel: MODEL_RERANK,
-          ocrModel: MODEL_OCR,
-          llmModel: MODEL_LLM,
+          embedModel: embedCfg.model,
+          rerankModel: rerankCfg.model,
+          ocrModel: ocrCfg.model,
+          llmModel: chatCfg.model,
           windowChars: WINDOW_CHARS,
           windowOverlap: WINDOW_OVERLAP,
           denseCandidates: DENSE_CANDIDATES,
@@ -218,12 +222,19 @@ export function createRagService(deps: {
     removeDoc: (docId) => deleteDoc(db, docId),
     searchTest: async (query, options) => {
       const started = Date.now()
-      const { passages, reranked } = await retrieveWithMeta(db, client, query, {
+      const runtime = getRagRuntimeFromSettings(db, agentDir)
+      const { passages, reranked } = await retrieveWithMeta(db, runtime.embedding.client, query, {
         topK: options?.topK,
         skipRerank: options?.skipRerank,
+        embedModel: runtime.embedding.model,
+        rerankModel: runtime.rerank.model,
+        embedClient: runtime.embedding.client,
+        rerankClient: runtime.rerank.client,
       })
       const shouldGenerate = options?.generateAnswer !== false
-      const answer = shouldGenerate ? (await answerQuestion(client, query, passages)).answer : null
+      const answer = shouldGenerate
+        ? (await answerQuestion(runtime.chat.client, query, passages, runtime.chat.model)).answer
+        : null
       return {
         passages: passages.map(({ docId, docTitle, heading, content, score }) => ({
           docId,
