@@ -330,6 +330,51 @@ export type SendShortcut = (typeof SEND_SHORTCUTS)[number]
 export const DEFAULT_SEND_SHORTCUT: SendShortcut = 'enter'
 export const CHAT_SET_SEND_SHORTCUT_CHANNEL = 'chat:set-send-shortcut'
 
+export const SANDBOX_MODES = ['review', 'full-access'] as const
+export type SandboxMode = (typeof SANDBOX_MODES)[number]
+export const DEFAULT_SANDBOX_MODE: SandboxMode = 'review'
+export const CHAT_SET_SANDBOX_MODE_CHANNEL = 'chat:set-sandbox-mode'
+export const CHAT_APPROVAL_EVENT_CHANNEL = 'chat:approval-event'
+export const CHAT_RESOLVE_APPROVAL_CHANNEL = 'chat:resolve-approval'
+
+export type SandboxApprovalStatus = 'pending' | 'approved' | 'rejected' | 'aborted'
+export type SandboxRiskLevel = 'high' | 'critical'
+export type SandboxApprovalDecision = 'allow' | 'deny'
+
+export interface ChatApprovalRequestEvent {
+  id: string
+  taskId: string
+  taskTitle: string
+  toolName: string
+  risk: SandboxRiskLevel
+  summary: string
+  commandOrPath: string
+  reason: string
+  status: SandboxApprovalStatus
+  createdAt: string
+}
+
+export interface ChatSetSandboxModeRequest {
+  mode: SandboxMode
+}
+
+export interface ChatSetSandboxModeResponse {
+  mode: SandboxMode
+}
+
+export interface ChatResolveApprovalRequest {
+  id: string
+  decision: SandboxApprovalDecision
+}
+
+export interface ChatResolveApprovalResponse {
+  resolved: boolean
+}
+
+export function parseSandboxMode(value: string | undefined): SandboxMode {
+  return SANDBOX_MODES.find((mode) => mode === value) ?? DEFAULT_SANDBOX_MODE
+}
+
 export const SYSTEM_PROMPT_MAX_LENGTH = 8000
 export const CHAT_SET_SYSTEM_PROMPT_CHANNEL = 'chat:set-system-prompt'
 
@@ -384,6 +429,8 @@ export interface ChatStatusResponse {
   context: ChatContextStatus
   uiBlocksEnabled: boolean
   sendShortcut: SendShortcut
+  sandboxMode?: SandboxMode
+  pendingApprovals?: ChatApprovalRequestEvent[]
   systemPrompt: string
   checkpoint?: ChatCheckpointState | null
   inputCapabilities?: ChatInputCapabilities
@@ -457,6 +504,8 @@ export interface ChatApi {
   setThinkingTier: (tier: ThinkingTier) => Promise<ChatSetThinkingTierResponse>
   setUiBlocksEnabled: (enabled: boolean) => Promise<ChatSetUiEnabledResponse>
   setSendShortcut: (shortcut: SendShortcut) => Promise<ChatSetSendShortcutResponse>
+  setSandboxMode: (mode: SandboxMode) => Promise<ChatSetSandboxModeResponse>
+  resolveApproval: (id: string, decision: SandboxApprovalDecision) => Promise<ChatResolveApprovalResponse>
   setSystemPrompt: (prompt: string) => Promise<ChatSetSystemPromptResponse>
   newChatSession: () => Promise<void>
   stopChat: () => Promise<void>
@@ -485,6 +534,7 @@ export interface ChatApi {
   onChatContext: (listener: (event: ChatContextStatus) => void) => () => void
   onChatUi: (listener: (event: ChatUiEvent) => void) => () => void
   onChatCheckpoint: (listener: (event: ChatCheckpointEvent) => void) => () => void
+  onChatApprovalEvent: (listener: (event: ChatApprovalRequestEvent) => void) => () => void
 }
 
 // ---- 前台知识库 PDF 上传（Electron 桌面端薄 IPC，直接复用主进程 RagService 导入流水线）----

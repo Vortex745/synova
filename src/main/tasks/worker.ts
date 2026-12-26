@@ -11,7 +11,6 @@ import {
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import {
   createAgentSession,
-  createExtensionRuntime,
   defineTool,
   loadProjectContextFiles,
   loadSkills,
@@ -21,9 +20,17 @@ import {
   type LoadExtensionsResult,
   type LoadSkillsResult,
 } from '@earendil-works/pi-coding-agent'
+import {
+  registerRequiredChildExtensions,
+  type RequiredChildExtensionRegistration,
+} from 'pi-subagents/required-child-extensions'
 import { Type } from 'typebox'
-import type { ChatNoticeEvent } from '../../shared/protocol.ts'
+import { DEFAULT_SANDBOX_MODE, type ChatNoticeEvent, type SandboxMode } from '../../shared/protocol.ts'
 import { createLogger } from '../logger.ts'
+import type { ApprovalRequester } from '../sandbox/approval-broker.ts'
+import { createLocalSandboxBackend, type SandboxBackend } from '../sandbox/backend.ts'
+import { createSandboxGuardExtension } from '../sandbox/extension.ts'
+import { registerWorkerGuardBinding } from '../sandbox/guard-registry.ts'
 
 const tasksLog = createLogger('tasks')
 import {
@@ -59,10 +66,15 @@ export interface WorkerReport {
 
 export interface RunWorkerOptions {
   taskId: string
+  taskTitle?: string
   prompt: string
   mode: AgentMode
   agentDir?: string
   workspaceRoot: string
+  /** 实时读取当前沙箱权限模式（review=高危需审批，full-access=高危直接放行）；缺省 review */
+  getSandboxMode?: () => SandboxMode
+  /** 审查模式交互审批桥：未提供时高危操作严格 fail-closed 拒绝 */
+  requestApproval?: ApprovalRequester
   /** 提供时会话 JSONL 落盘该目录（目录由 runWorker 自建）；缺省 inMemory 不落盘 */
   sessionDir?: string
   /** 断点续跑：传入已有会话 .jsonl 绝对路径时以 SessionManager.open 恢复上下文并清洗残缺尾部 */
@@ -188,6 +200,10 @@ const ARTIFACT_CHECK_TRIGGER = '产物校验'
 // 子代理冒烟意图（T1 移到 Worker 侧）：fake 命中即发 subagent toolCall，由真扩展跑 delegate 子代理，
 // finalOutput 经 toolResult 回流 Worker 转录。锚定见 scriptedWorkerTurn 的 startsWith 注释
 export const WORKER_SUBAGENT_INTENT_MARKER = '子代理帮我写个 hello'
+
+// 高危命令审批冒烟意图：fake 命中即发一次删除任务目录外文件的 bash toolCall，用于离线验证审批卡片放行/拒绝与完全访问模式
+export const WORKER_HIGH_RISK_TRIGGER = '高危删除测试'
+export const WORKER_HIGH_RISK_COMMAND = 'rm -rf ../outside-target.txt'
 
 const SKILL_FILES: Record<string, string> = {
   'file-edit': [
@@ -365,9 +381,25 @@ function scriptedWorkerTurn(messages: { role: string; content: unknown }[], prom
       // 不含 pi 重试模式词（429/rate limit/timeout 等），保证测试不触发自动重试退避
       return { kind: 'error', errorMessage: '模拟错误：上游模型拒绝响应' }
     }
+    if (prompt.includes(WORKER_HIGH_RISK_TRIGGER)) {
+      return { kind: 'toolCall', name: 'bash', arguments: { command: WORKER_HIGH_RISK_COMMAND } }
+    }
     return { kind: 'toolCall', name: 'write', arguments: { path: filename, content: WORKER_FAKE_FILE_CONTENT } }
   }
   const toolName = (lastToolResult as { toolName?: string }).toolName
+  if (toolName === 'bash' && prompt.includes(WORKER_HIGH_RISK_TRIGGER)) {
+    const blocked = Boolean((lastToolResult as { isError?: boolean }).isError)
+    const detail = textOf(lastToolResult).trim()
+    return {
+      kind: 'toolCall',
+      name: REPORT_RESULT_TOOL_NAME,
+      arguments: {
+        status: blocked ? 'failed' : 'ok',
+        summary: blocked ? `高危命令被拦截：${detail}` : '高危命令已执行完成',
+        artifacts: [],
+      },
+    }
+  }
   if (toolName === 'subagent') {
     return {
       kind: 'toolCall',
@@ -415,6 +447,14 @@ async function createFakeWorkerModelRuntime(prompt: string, streamDelayMs: numbe
   return modelRuntime
 }
 
+function resolveChildGuardExtensionPath(): string | undefined {
+  const candidates = [
+    join(import.meta.dirname, 'child-guard.mjs'),
+    join(import.meta.dirname, '../sandbox/child-guard-entry.ts'),
+  ]
+  return candidates.find((candidate) => existsSync(candidate))
+}
+
 async function createWorkerSession(options: {
   taskDir: string
   prompt: string
@@ -426,6 +466,7 @@ async function createWorkerSession(options: {
   streamDelayMs: number
   skills: LoadSkillsResult
   extensions: LoadExtensionsResult
+  backend: SandboxBackend
   reportTool: ReturnType<typeof createReportResultTool>
 }): Promise<{ session: AgentSession; resumePlan?: ResumePlan }> {
   const {
@@ -439,6 +480,7 @@ async function createWorkerSession(options: {
     streamDelayMs,
     skills,
     extensions,
+    backend,
     reportTool,
   } = options
   let sessionManager: SessionManager
@@ -465,7 +507,8 @@ async function createWorkerSession(options: {
       loadWorkerContextFiles(taskDir, agentDir),
       extensions
     ),
-    customTools: [reportTool],
+    noTools: 'builtin' as const,
+    customTools: [...backend.createWorkerBuiltinTools(), reportTool],
   }
   if (mode === 'fake') {
     const modelRuntime = await createFakeWorkerModelRuntime(prompt, streamDelayMs)
@@ -549,6 +592,19 @@ export async function runWorker(options: RunWorkerOptions): Promise<WorkerOutcom
     if (!box.reported) box.reported = report
   })
 
+  const getSandboxMode = options.getSandboxMode ?? (() => DEFAULT_SANDBOX_MODE)
+  const taskTitle = options.taskTitle ?? '后台任务'
+  const backend = createLocalSandboxBackend(taskDir)
+  const unregisterGuardBinding = registerWorkerGuardBinding({
+    taskId: options.taskId,
+    taskTitle,
+    taskDir,
+    agentDir: options.agentDir,
+    getSandboxMode,
+    requestApproval: options.requestApproval,
+    signal: options.signal,
+  })
+  let requiredChildGuard: RequiredChildExtensionRegistration | undefined
   let session: AgentSession | undefined
   let unsubscribe: (() => void) | undefined
   const onAbort = (): void => {
@@ -574,20 +630,27 @@ export async function runWorker(options: RunWorkerOptions): Promise<WorkerOutcom
     // 会话目录由 runWorker 自建兜底（调用方无需预创建）；SessionManager.create 随后在其中落 jsonl
     const sessionDir = options.sessionDir
     if (sessionDir) mkdirSync(sessionDir, { recursive: true })
-    // pi-subagents 只挂 Worker：agentDir 缺省（inMemory 测试）→ 跳过，同 Router 语义；包未装 → resolve
-    // 返回 undefined，路径加载失败 → extensions.errors，两者都降级为无子代理会话（errors 走 notice）。
-    // resolve 需先于 loadAppExtensions：扩展模块 import 时就读 PI_CODING_AGENT_DIR 定位 config/agent 定义
-    let extensions: LoadExtensionsResult = { extensions: [], errors: [], runtime: createExtensionRuntime() }
-    if (options.agentDir) {
-      const subagentPath = resolveSubagentExtension(options.agentDir)
-      extensions = await loadAppExtensions({
-        cwd: taskDir,
-        loadConfig: () => ({ servers: [], errors: [] }),
-        ...(subagentPath ? { extensionPaths: [subagentPath] } : {}),
-      })
-      for (const error of extensions.errors) {
-        options.onNotice?.({ kind: 'extension-warning', message: `扩展 ${error.path} 加载失败：${error.error}` })
-      }
+    // 沙箱门禁扩展无条件注入（不依赖 agentDir），确保测试与生产同走一套权限检查；
+    // pi-subagents 仍仅在 agentDir 存在时加载，并通过 required-child-extensions 强制子代理继承同一门禁。
+    const sandboxExtension = createSandboxGuardExtension({
+      profile: 'worker',
+      cwd: taskDir,
+      agentDir: options.agentDir,
+      taskId: options.taskId,
+      taskTitle,
+      getSandboxMode,
+      requestApproval: options.requestApproval,
+      signal: options.signal,
+    })
+    const subagentPath = options.agentDir ? resolveSubagentExtension(options.agentDir) : undefined
+    const extensions = await loadAppExtensions({
+      cwd: taskDir,
+      loadConfig: () => ({ servers: [], errors: [] }),
+      extraFactories: [sandboxExtension],
+      ...(subagentPath ? { extensionPaths: [subagentPath] } : {}),
+    })
+    for (const error of extensions.errors) {
+      options.onNotice?.({ kind: 'extension-warning', message: `扩展 ${error.path} 加载失败：${error.error}` })
     }
     const created = await createWorkerSession({
       taskDir,
@@ -600,10 +663,21 @@ export async function runWorker(options: RunWorkerOptions): Promise<WorkerOutcom
       streamDelayMs: options.streamDelayMs ?? 0,
       skills,
       extensions,
+      backend,
       reportTool,
     })
     session = created.session
     const resumePlan = created.resumePlan
+    if (subagentPath) {
+      const childGuardPath = resolveChildGuardExtensionPath()
+      if (childGuardPath) {
+        requiredChildGuard = registerRequiredChildExtensions({
+          sessionId: session.sessionId,
+          extensions: [{ id: 'synova-worker-sandbox', path: childGuardPath }],
+          requireForAllRunners: true,
+        })
+      }
+    }
     // 扩展绑定（同 Router 的 print 模式先例）：发 session_start 激活扩展，事件处理器异常映射为 notice
     await session.bindExtensions({
       mode: 'print',
@@ -727,6 +801,9 @@ export async function runWorker(options: RunWorkerOptions): Promise<WorkerOutcom
     if (options.signal?.aborted) return { status: 'aborted', report: '任务已中止' }
     return { status: 'failed', report: `Worker 异常：${errorMessageOf(err)}` }
   } finally {
+    requiredChildGuard?.dispose()
+    unregisterGuardBinding()
+    void backend.dispose()
     options.signal?.removeEventListener('abort', onAbort)
     unsubscribe?.()
     if (previewTimer) clearTimeout(previewTimer)

@@ -76,7 +76,7 @@ test('没有 AGENTS.md 时系统提示词与原行为一致', async () => {
   const cwd = makeTempDir('t-mem-empty-cwd-')
   try {
     const { router } = await makeFakeRouter(agentDir, cwd)
-    assert.ok(router.getSystemPrompt().includes('Router'), 'base prompt unchanged without context files')
+    assert.ok(router.getSystemPrompt().includes('Synova'), 'base prompt unchanged without context files')
     router.dispose()
   } finally {
     cleanup(agentDir, cwd)

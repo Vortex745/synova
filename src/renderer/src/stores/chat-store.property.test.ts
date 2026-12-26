@@ -22,7 +22,7 @@ type ChatState = ReturnType<typeof useChatStore.getState>
 // 不变量：时间线 refs 是结构骨架，内容平面是真相。任意事件交错后必须满足：
 // 1) refs 不重复，且每条 ref 都能在对应平面找到内容（无悬空）；
 // 2) 每个平面条目都有且只有一条 ref（无孤儿）；
-// 3) 思考行排在所属 assistant 消息之前（2026-11-08 用户截图 bug 的回归）；
+// 3) 思考行与工具行排在所属 assistant 消息之前（思考行还排在同回合工具行之前）；
 // 4) selectStreamingActive 等价于「存在流式消息或进行中的工具/思考行」；
 // 5) deleteMessage / dropLastAssistantTurn 只删目标及其 ${id}: 前缀行，不误伤他人。
 
@@ -78,13 +78,27 @@ function assertInvariants(context: string): true {
     assert.ok(seen.has(`compaction:${seq}`), `${context}: compaction ${seq} 没有 ref`)
 
   state.timelineRefs.forEach((ref, index) => {
-    if (ref.kind !== 'thinking') return
-    const messageId = ref.key.slice(0, ref.key.indexOf(':'))
+    if (ref.kind !== 'thinking' && ref.kind !== 'tool') return
+    const sep = ref.key.indexOf(':')
+    if (sep <= 0) return
+    const messageId = ref.key.slice(0, sep)
     const messageIndex = state.timelineRefs.findIndex(
       (candidate) => candidate.kind === 'message' && candidate.id === messageId
     )
-    if (messageIndex >= 0)
-      assert.ok(index < messageIndex, `${context}: 思考行 ${ref.key} 必须排在消息 ${messageId} 之前`)
+    if (messageIndex >= 0) {
+      assert.ok(
+        index < messageIndex,
+        `${context}: ${ref.kind === 'thinking' ? '思考行' : '工具行'} ${ref.key} 必须排在消息 ${messageId} 之前`
+      )
+    }
+    if (ref.kind === 'thinking') {
+      const firstToolIndex = state.timelineRefs.findIndex(
+        (candidate) => candidate.kind === 'tool' && candidate.key.startsWith(`${messageId}:`)
+      )
+      if (firstToolIndex >= 0) {
+        assert.ok(index < firstToolIndex, `${context}: 思考行 ${ref.key} 必须排在同回合工具行之前`)
+      }
+    }
   })
 
   const live =
@@ -111,6 +125,7 @@ const thinkingOp = record({
 const toolOp = record({
   op: constant('tool' as const),
   id: idArb,
+  slot: constantFrom('tool1' as const, 'tool2' as const),
   phase: constantFrom('start' as const, 'end' as const),
   name: string({ maxLength: 6 }),
 })
@@ -160,7 +175,7 @@ function applyOp(op: ArbValue<typeof liveOp> | ArbValue<typeof historyOp> | ArbV
     store.applyChatChunk({ messageId: op.id, delta: op.delta, done: op.done, stopReason: op.done ? 'stop' : undefined })
   else if (op.op === 'thinking') store.applyChatThinking({ key: `${op.id}:t`, phase: op.phase, delta: op.delta })
   else if (op.op === 'tool')
-    store.applyChatStream({ kind: 'tool', key: `${op.id}:tool`, phase: op.phase, toolName: op.name })
+    store.applyChatStream({ kind: 'tool', key: `${op.id}:${op.slot}`, phase: op.phase, toolName: op.name })
   else if (op.op === 'task') store.applyChatTaskEvent({ taskId: op.taskId, title: op.taskId, status: op.status })
   else if (op.op === 'compaction') store.applyChatCompaction({ seq: op.seq, phase: op.phase, tokensBefore: 1000 })
   else if (op.op === 'history') {

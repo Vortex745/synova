@@ -4,6 +4,7 @@ import {
   CHAT_TEXT_FILE_MAX_BYTES,
   CHAT_TEXT_FILE_MAX_PER_MESSAGE,
   normalizeSystemPrompt,
+  SANDBOX_MODES,
   SEND_SHORTCUTS,
   SYSTEM_PROMPT_MAX_LENGTH,
   THINKING_TIERS,
@@ -85,6 +86,15 @@ export const chatSetUiEnabledRequestSchema = z.object({
 
 export const chatSetSendShortcutRequestSchema = z.object({
   shortcut: z.enum(SEND_SHORTCUTS),
+})
+
+export const chatSetSandboxModeRequestSchema = z.object({
+  mode: z.enum(SANDBOX_MODES),
+})
+
+export const chatResolveApprovalRequestSchema = z.object({
+  id: z.string().trim().min(1),
+  decision: z.enum(['allow', 'deny']),
 })
 
 export const chatSetSystemPromptRequestSchema = z.object({

@@ -2,11 +2,12 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { app } from 'electron'
 import { eq } from 'drizzle-orm'
-import type { SendShortcut, ThinkingTier } from '../shared/protocol.ts'
+import type { SandboxMode, SendShortcut, ThinkingTier } from '../shared/protocol.ts'
 import {
   DEFAULT_SEND_SHORTCUT,
   DEFAULT_THINKING_TIER,
   normalizeSystemPrompt,
+  parseSandboxMode,
   parseThinkingTier,
   tierForLegacyLevel,
 } from '../shared/protocol.ts'
@@ -49,6 +50,8 @@ export const MEMORY_PINNED_POS_KEY = 'memory.pinnedPos'
 export const UI_BLOCKS_ENABLED_KEY = 'ui.blocks.enabled'
 // 发送快捷键（"chat.sendShortcut" 'enter'|'ctrl-enter'）：缺省 'enter'
 export const CHAT_SEND_SHORTCUT_KEY = 'chat.sendShortcut'
+// Worker 沙箱权限模式（"sandbox.mode" 'review'|'full-access'）：缺省 'review'
+export const SANDBOX_MODE_KEY = 'sandbox.mode'
 export const CHAT_SYSTEM_PROMPT_KEY = 'chat.systemPrompt'
 // Skills 启停状态（"skills.enabledMap" JSON Record<string, boolean>）：key 为 `${source}:${name}`
 export const SKILLS_ENABLED_MAP_KEY = 'skills.enabledMap'
@@ -76,6 +79,11 @@ export function getUiBlocksEnabledSetting(db: AppDb): boolean {
 // 缺省 'enter'；只有显式 'ctrl-enter' 为 Ctrl/Cmd+Enter 发送
 export function getSendShortcutSetting(db: AppDb): SendShortcut {
   return getSetting(db, CHAT_SEND_SHORTCUT_KEY) === 'ctrl-enter' ? 'ctrl-enter' : DEFAULT_SEND_SHORTCUT
+}
+
+// 缺省 'review'（审查模式）；只有显式 'full-access' 为完全访问模式
+export function getSandboxModeSetting(db: AppDb): SandboxMode {
+  return parseSandboxMode(getSetting(db, SANDBOX_MODE_KEY))
 }
 
 export function getSystemPromptSetting(db: AppDb): string {

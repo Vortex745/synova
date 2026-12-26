@@ -280,7 +280,7 @@ describe('createRouter customSystemPrompt composition', () => {
   })
 
   it('structures Router prompt into Pi-style XML sections driven by active tools and omits memory rules without agentDir', async () => {
-    const { createRouter } = await import('./router.ts')
+    const { createRouter, ROUTER_IDENTITY_REPLY } = await import('./router.ts')
     const dir = mkdtempSync(join(tmpdir(), 'router-structured-prompt-'))
     try {
       const withMemory = await createRouter({
@@ -291,6 +291,9 @@ describe('createRouter customSystemPrompt composition', () => {
         onNotice: () => {},
       })
       const promptWithMemory = withMemory.getSystemPrompt()
+      assert.ok(promptWithMemory.includes('你是 Synova，一个能帮用户完成日常任务的 AI 助手'))
+      assert.ok(promptWithMemory.includes('你是谁'))
+      assert.ok(promptWithMemory.includes(ROUTER_IDENTITY_REPLY))
       assert.ok(promptWithMemory.includes('<tools>') && promptWithMemory.includes('</tools>'))
       assert.ok(promptWithMemory.includes('<rules>') && promptWithMemory.includes('</rules>'))
       assert.ok(promptWithMemory.includes('<ui_blocks>') && promptWithMemory.includes('</ui_blocks>'))
