@@ -320,6 +320,7 @@ export function createImageStageStore(options?: {
       width: thumb.width,
       height: thumb.height,
       thumbnailDataUrl: thumb.thumbnailDataUrl,
+      dataUrl: `data:${mimeType};base64,${base64}`,
     }
   }
 

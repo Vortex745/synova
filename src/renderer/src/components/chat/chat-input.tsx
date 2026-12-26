@@ -1,13 +1,16 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Paperclip, X } from 'lucide-react'
 import { AnimatePresence } from 'motion/react'
 import { AgentDisclosure } from '@/components/agents/agent-disclosure'
 import { ContextMeter } from '@/components/agents/context-meter'
 import {
+  AttachmentImageViewerContent,
   AttachmentPreviewModal,
+  IMAGE_VIEWER_LABELS,
   StagingImageCard,
   StagingPasteCard,
   StagingTextFileCard,
+  toStagedLightboxImages,
   type AttachmentPreviewTarget,
 } from '@/components/chat/attachment-cards'
 import { Composer } from '@/components/chat/composer'
@@ -15,6 +18,7 @@ import { StagingPdfCard } from '@/components/chat/pdf-upload-card'
 import { SandboxModeControl } from '@/components/chat/sandbox-mode-control'
 import { useStreamActivity } from '@/components/chat/stream-text'
 import { Button } from '@/components/motion/button/base'
+import { ImageViewer } from '@/components/motion/morphing-lightbox'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/motion/tooltip'
 import { TruncatedText } from '@/components/motion/truncated-text'
 import {
@@ -285,48 +289,47 @@ export function ChatInput({
 
   const hasTrayItems = stagedUploads.length > 0 || hasRichAttachments
   const hasSendableAttachments = hasRichAttachments || stagedUploads.some((item) => item.status === 'done')
+  const stagingLightboxImages = useMemo(() => toStagedLightboxImages(richAttachments.images), [richAttachments.images])
 
   return (
     <div className={hero ? '' : 'px-4 pt-2 pb-4'} data-test="chat-input-form">
       <div className={hero ? 'w-full' : 'mx-auto w-full max-w-3xl'} data-test="chat-input">
-        {!hero && hasTrayItems && (
-          <div className="mb-2 flex flex-wrap gap-2" data-test="pdf-upload-tray">
-            <AnimatePresence initial={false}>
-              {stagedUploads.map((item) => (
-                <StagingPdfCard
-                  key={item.jobId}
-                  item={item}
-                  onRemove={(jobId) => removeItem(currentSessionId, jobId)}
-                  onRetry={(jobId) => retryItem(currentSessionId, jobId)}
-                />
-              ))}
-              {richAttachments.images.map((item) => (
-                <StagingImageCard
-                  key={item.id}
-                  item={item}
-                  onRemove={(id) => removeImage(currentSessionId, id)}
-                  onPreview={setPreviewTarget}
-                />
-              ))}
-              {richAttachments.textFiles.map((item) => (
-                <StagingTextFileCard
-                  key={item.id}
-                  item={item}
-                  onRemove={(id) => removeTextFile(currentSessionId, id)}
-                  onPreview={setPreviewTarget}
-                />
-              ))}
-              {richAttachments.pastes.map((item) => (
-                <StagingPasteCard
-                  key={item.id}
-                  item={item}
-                  onRemove={(id) => removePaste(currentSessionId, id)}
-                  onPreview={setPreviewTarget}
-                />
-              ))}
-            </AnimatePresence>
-          </div>
-        )}
+        <ImageViewer images={stagingLightboxImages} labels={IMAGE_VIEWER_LABELS}>
+          {!hero && hasTrayItems && (
+            <div className="mb-2 flex flex-wrap gap-2" data-test="pdf-upload-tray">
+              <AnimatePresence initial={false}>
+                {stagedUploads.map((item) => (
+                  <StagingPdfCard
+                    key={item.jobId}
+                    item={item}
+                    onRemove={(jobId) => removeItem(currentSessionId, jobId)}
+                    onRetry={(jobId) => retryItem(currentSessionId, jobId)}
+                  />
+                ))}
+                {richAttachments.images.map((item) => (
+                  <StagingImageCard key={item.id} item={item} onRemove={(id) => removeImage(currentSessionId, id)} />
+                ))}
+                {richAttachments.textFiles.map((item) => (
+                  <StagingTextFileCard
+                    key={item.id}
+                    item={item}
+                    onRemove={(id) => removeTextFile(currentSessionId, id)}
+                    onPreview={setPreviewTarget}
+                  />
+                ))}
+                {richAttachments.pastes.map((item) => (
+                  <StagingPasteCard
+                    key={item.id}
+                    item={item}
+                    onRemove={(id) => removePaste(currentSessionId, id)}
+                    onPreview={setPreviewTarget}
+                  />
+                ))}
+              </AnimatePresence>
+            </div>
+          )}
+          <AttachmentImageViewerContent />
+        </ImageViewer>
         <Composer
           onSubmit={handleSubmit}
           hasAttachments={hasSendableAttachments}

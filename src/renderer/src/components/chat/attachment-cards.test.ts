@@ -2,6 +2,54 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import { CHAT_LARGE_PASTE_MAX_CHARS } from '../../../../shared/protocol.ts'
 import { buildPasteItem, formatByteSize } from '../../stores/attachment-store.ts'
+import { toStagedLightboxImages } from './attachment-cards.tsx'
+
+describe('toStagedLightboxImages', () => {
+  test('优先使用原图 dataUrl 与真实尺寸，并保留 thumbnailSrc 供缩略图卡片使用', () => {
+    const items = toStagedLightboxImages([
+      {
+        id: 'img-1',
+        fileName: 'diagram.jpg',
+        mimeType: 'image/jpeg',
+        byteSize: 4096,
+        width: 1920,
+        height: 1080,
+        thumbnailDataUrl: 'data:image/jpeg;base64,thumb',
+        dataUrl: 'data:image/jpeg;base64,full',
+      },
+      {
+        id: 'img-2',
+        fileName: 'fallback.png',
+        mimeType: 'image/png',
+        byteSize: 512,
+        width: 0,
+        height: 0,
+        thumbnailDataUrl: 'data:image/png;base64,only-thumb',
+      },
+    ])
+
+    assert.deepEqual(items, [
+      {
+        id: 'img-1',
+        src: 'data:image/jpeg;base64,full',
+        thumbnailSrc: 'data:image/jpeg;base64,thumb',
+        alt: 'diagram.jpg',
+        caption: 'diagram.jpg',
+        width: 1920,
+        height: 1080,
+      },
+      {
+        id: 'img-2',
+        src: 'data:image/png;base64,only-thumb',
+        thumbnailSrc: 'data:image/png;base64,only-thumb',
+        alt: 'fallback.png',
+        caption: 'fallback.png',
+        width: 1200,
+        height: 900,
+      },
+    ])
+  })
+})
 
 describe('formatByteSize', () => {
   test('按 B / KB / MB 分档格式化字节数，并兜底非法值', () => {
