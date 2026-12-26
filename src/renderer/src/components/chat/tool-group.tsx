@@ -169,9 +169,9 @@ export function ToolGroup({ toolKeys }: { toolKeys: string[] }) {
               const detail = line.detail
               const duration = line.phase === 'end' ? formatDurationMs(line.durationMs) : null
               const rowStatus = line.phase === 'start' ? 'running' : line.status
-              return (
+              const { input, output } = line
+              const row = (
                 <div
-                  key={line.key}
                   data-test="tool-row"
                   data-tool-status={rowStatus}
                   className="flex min-h-8 min-w-0 items-center gap-2 py-1 text-xs"
@@ -196,6 +196,24 @@ export function ToolGroup({ toolKeys }: { toolKeys: string[] }) {
                     <ToolStatusBadge line={line} reduce={reduce} />
                   </IconSwap>
                 </div>
+              )
+              return input || output ? (
+                <details key={line.key} className="group/row">
+                  <summary
+                    className="flex cursor-pointer list-none items-center gap-1 [&>div]:flex-1"
+                    onClick={skipNextThreadFlip}
+                  >
+                    {row}
+                    <ChevronDown
+                      className="size-3.5 text-muted-foreground group-open/row:rotate-180"
+                      aria-hidden="true"
+                    />
+                  </summary>
+                  {input && <pre className="chat-step-pre max-h-64 overflow-auto">{input}</pre>}
+                  {output && <pre className="chat-step-pre max-h-64 overflow-auto">{output}</pre>}
+                </details>
+              ) : (
+                <div key={line.key}>{row}</div>
               )
             })}
           </div>

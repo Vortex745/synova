@@ -56,6 +56,11 @@ import {
   TASK_REPORT_PREFIX,
   textOf,
   toHistoryMessages,
+  boundText,
+  toolResultText,
+  toolDisplayInfo,
+  asRecord,
+  TOOL_TEXT_LIMIT,
   USER_ENVELOPE_MARKER,
   type AgentMode,
   type PromptToolContribution,
@@ -1198,7 +1203,7 @@ class RouterLoop implements Router {
   // 确保工具真正执行完毕才结单，并在叫停/报错时自动收尾在途工具不留死转圈。
   private readonly activeTools = new Map<
     string,
-    { key: string; toolName?: string; displayTitle?: string; detail?: string; summary?: string }
+    { key: string; toolName?: string; displayTitle?: string; detail?: string; summary?: string; lastUpdateAt?: number }
   >()
   private readonly unsubscribe: () => void
 
@@ -1440,9 +1445,19 @@ class RouterLoop implements Router {
         this.emitToolExecutionStart(event.toolCallId, event.toolName, event.args)
         break
       }
+      case 'tool_execution_update': {
+        const active = this.activeTools.get(event.toolCallId)
+        const now = Date.now()
+        if (!active || now - (active.lastUpdateAt ?? 0) < 100) break
+        const output = boundText(toolResultText(event.partialResult), TOOL_TEXT_LIMIT)
+        if (!output) break
+        active.lastUpdateAt = now
+        this.deps.onStreamEvent?.({ kind: 'tool', key: active.key, phase: 'update', output })
+        break
+      }
       case 'tool_execution_end': {
         this.inToolExecution = false
-        this.emitToolExecutionEnd(event.toolCallId, event.toolName, event.isError, event.durationMs)
+        this.emitToolExecutionEnd(event.toolCallId, event.toolName, event.isError, event.durationMs, event.result)
         break
       }
       case 'message_update': {
@@ -1610,16 +1625,24 @@ class RouterLoop implements Router {
       toolName,
       callId,
       ...formatted,
+      input: toolDisplayInfo(toolName, asRecord(args)).input,
     })
   }
 
-  private emitToolExecutionEnd(callId: string, toolName: string, isError: boolean, durationMs?: number): void {
+  private emitToolExecutionEnd(
+    callId: string,
+    toolName: string,
+    isError: boolean,
+    durationMs?: number,
+    result?: unknown
+  ): void {
     const existing = this.activeTools.get(callId)
     this.activeTools.delete(callId)
     const anchor = this.currentIds[0]
     const key = existing?.key ?? (anchor ? `${anchor}:${callId}` : null)
     if (!key) return
     const fallback = formatToolDisplay(toolName)
+    const output = boundText(toolResultText(result), TOOL_TEXT_LIMIT)
     this.deps.onStreamEvent?.({
       kind: 'tool',
       key,
@@ -1630,6 +1653,7 @@ class RouterLoop implements Router {
       ...(existing?.detail ? { detail: existing.detail } : {}),
       summary: existing?.summary ?? fallback.summary,
       status: isError ? 'error' : 'success',
+      ...(output ? { output } : {}),
       ...(typeof durationMs === 'number' && Number.isFinite(durationMs) ? { durationMs } : {}),
     })
   }

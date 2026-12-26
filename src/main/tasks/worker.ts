@@ -25,7 +25,13 @@ import {
   type RequiredChildExtensionRegistration,
 } from 'pi-subagents/required-child-extensions'
 import { Type } from 'typebox'
-import { DEFAULT_SANDBOX_MODE, type ChatNoticeEvent, type SandboxMode } from '../../shared/protocol.ts'
+import {
+  DEFAULT_SANDBOX_MODE,
+  type ChatNoticeEvent,
+  type ChatSubagentProgress,
+  type ChatSubagentStepEvent,
+  type SandboxMode,
+} from '../../shared/protocol.ts'
 import { createLogger } from '../logger.ts'
 import type { ApprovalRequester } from '../sandbox/approval-broker.ts'
 import { createLocalSandboxBackend, type SandboxBackend } from '../sandbox/backend.ts'
@@ -35,6 +41,12 @@ import { registerWorkerGuardBinding } from '../sandbox/guard-registry.ts'
 const tasksLog = createLogger('tasks')
 import {
   buildStructuredSystemPrompt,
+  asRecord,
+  boundText,
+  stringField,
+  SUBAGENT_LINE_LIMIT,
+  SUBAGENT_RECENT_LINES,
+  TOOL_TEXT_LIMIT,
   driveFakeAssistantStream,
   errorMessageOf,
   fakeChatModelConfig,
@@ -62,6 +74,73 @@ export interface WorkerReport {
   status: 'ok' | 'failed'
   summary: string
   artifacts: string[]
+}
+
+// Worker 上报的子代理步骤：taskId 与 seq 由 dispatcher 逐任务赋值，Worker 只产业务字段
+export type WorkerSubagentStep = Omit<ChatSubagentStepEvent, 'taskId' | 'seq'>
+
+const SUBAGENT_STEP_INTERVAL_MS = 100
+
+interface ToolExecutionEvent {
+  type: 'tool_execution_start' | 'tool_execution_update' | 'tool_execution_end'
+  toolCallId: string
+  toolName: string
+  args?: unknown
+  partialResult?: unknown
+  result?: unknown
+  isError?: boolean
+  durationMs?: number
+}
+
+function numberField(record: Record<string, unknown> | undefined, key: string): number | undefined {
+  const value = record?.[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function subagentProgressOf(raw: unknown): ChatSubagentProgress | undefined {
+  const progress = asRecord(raw)
+  if (!progress) return undefined
+  const recentRaw = progress.recentOutput
+  const recentOutput = Array.isArray(recentRaw)
+    ? recentRaw
+        .filter((line): line is string => typeof line === 'string')
+        .slice(-SUBAGENT_RECENT_LINES)
+        .map((line) => boundText(line, SUBAGENT_LINE_LIMIT))
+    : []
+  const argsRaw = progress.currentToolArgs
+  const currentToolArgs =
+    typeof argsRaw === 'string'
+      ? argsRaw
+      : argsRaw === undefined || argsRaw === null
+        ? undefined
+        : JSON.stringify(argsRaw)
+  const currentTool = stringField(progress, 'currentTool')
+  const status = stringField(progress, 'status')
+  const toolCount = numberField(progress, 'toolCount')
+  const tokens = numberField(progress, 'tokens')
+  const turnCount = numberField(progress, 'turnCount')
+  const mapped: ChatSubagentProgress = {
+    ...(currentTool ? { currentTool } : {}),
+    ...(currentToolArgs ? { currentToolArgs: boundText(currentToolArgs, SUBAGENT_LINE_LIMIT) } : {}),
+    ...(recentOutput.length > 0 ? { recentOutput } : {}),
+    ...(toolCount !== undefined ? { toolCount } : {}),
+    ...(tokens !== undefined ? { tokens } : {}),
+    ...(turnCount !== undefined ? { turnCount } : {}),
+    ...(status ? { status } : {}),
+  }
+  return Object.keys(mapped).length > 0 ? mapped : undefined
+}
+
+// 子代理工具结果/进度的载荷：details.results[0] 是终态结果，details.progress[0] 或 results[0].progress 是进度快照
+function subagentDetailsOf(payload: unknown): {
+  result: Record<string, unknown> | undefined
+  progress: ChatSubagentProgress | undefined
+} {
+  const details = asRecord(asRecord(payload)?.details)
+  const results = Array.isArray(details?.results) ? (details.results as unknown[]) : []
+  const result = asRecord(results[0])
+  const progressEntries = Array.isArray(details?.progress) ? (details.progress as unknown[]) : []
+  return { result, progress: subagentProgressOf(progressEntries[0] ?? result?.progress) }
 }
 
 export interface RunWorkerOptions {
@@ -92,6 +171,8 @@ export interface RunWorkerOptions {
   onStart?: () => void
   /** 执行活动预览回调：tool=工具单行标签，text=当前输出尾部 ≤120 字符（整行替换，非转录）；缺省不订阅 */
   onActivity?: (activity: { kind: 'tool' | 'text'; label: string }) => void
+  /** 子代理生命周期步骤（start/update/end），taskId/seq 由 dispatcher 赋值；缺省不订阅 */
+  onStep?: (step: WorkerSubagentStep) => void
   /** 扩展加载/事件告警（pi-subagents 缺失或加载失败降级通知）；缺省不上报 */
   onNotice?: (event: ChatNoticeEvent) => void
   /** 模型回合预算，缺省 WORKER_MAX_TURNS */
@@ -408,6 +489,7 @@ function scriptedWorkerTurn(messages: { role: string; content: unknown }[], prom
     }
   }
   if (toolName === 'write') {
+    if (userTexts.some((text) => text.startsWith('Task: '))) return { kind: 'text', text: 'child done: ' + filename }
     if (prompt.includes(LONG_TRIGGER) || prompt.includes(RESUMABLE_LONG_TRIGGER)) {
       return {
         kind: 'toolCall',
@@ -626,6 +708,69 @@ export async function runWorker(options: RunWorkerOptions): Promise<WorkerOutcom
     onActivity({ kind: 'text', label: textBuf.slice(-120) })
     textBuf = ''
   }
+  const onStep = options.onStep
+  const subagentCalls = new Map<
+    string,
+    { agent: string; task?: string; lastEmittedAt: number; pending: WorkerSubagentStep | null }
+  >()
+  const onSubagentEvent = (event: ToolExecutionEvent): void => {
+    const callId = event.toolCallId
+    if (event.type === 'tool_execution_start') {
+      const args = asRecord(event.args)
+      const agent = boundText(stringField(args, 'agent') ?? '', SUBAGENT_LINE_LIMIT)
+      const taskRaw = stringField(args, 'task')
+      const task = taskRaw ? boundText(taskRaw, TOOL_TEXT_LIMIT) : undefined
+      onActivity?.({ kind: 'tool', label: `正在调用 ${agent} 子智能体` })
+      subagentCalls.set(callId, { agent, ...(task ? { task } : {}), lastEmittedAt: 0, pending: null })
+      onStep?.({ callId, phase: 'start', agent, ...(task ? { task } : {}) })
+      return
+    }
+    const entry = subagentCalls.get(callId)
+    if (event.type === 'tool_execution_update') {
+      const { progress } = subagentDetailsOf(event.partialResult)
+      if (!progress || !onStep) return
+      const step: WorkerSubagentStep = {
+        callId,
+        phase: 'update',
+        agent: entry?.agent ?? '',
+        ...(entry?.task ? { task: entry.task } : {}),
+        progress,
+      }
+      if (!entry) {
+        onStep(step)
+        return
+      }
+      const now = Date.now()
+      if (now - entry.lastEmittedAt >= SUBAGENT_STEP_INTERVAL_MS) {
+        entry.lastEmittedAt = now
+        entry.pending = null
+        onStep(step)
+      } else {
+        entry.pending = step
+      }
+      return
+    }
+    const { result, progress } = subagentDetailsOf(event.result)
+    const exitCode = numberField(result, 'exitCode')
+    const error = stringField(result, 'error')
+    const finalOutput = stringField(result, 'finalOutput') ?? stringField(result, 'output')
+    const sessionFile = stringField(result, 'sessionFile')
+    const isError = event.isError === true || (exitCode !== undefined && exitCode !== 0) || error !== undefined
+    if (entry?.pending) onStep?.(entry.pending)
+    const resultAgent = stringField(result, 'agent')
+    onStep?.({
+      callId,
+      phase: 'end',
+      agent: entry?.agent ?? (resultAgent ? boundText(resultAgent, SUBAGENT_LINE_LIMIT) : ''),
+      ...(entry?.task ? { task: entry.task } : {}),
+      ...(progress ? { progress } : {}),
+      ...(finalOutput ? { finalOutput: boundText(finalOutput, TOOL_TEXT_LIMIT) } : {}),
+      ...(sessionFile ? { sessionFile } : {}),
+      isError,
+      ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+    })
+    subagentCalls.delete(callId)
+  }
   try {
     // 会话目录由 runWorker 自建兜底（调用方无需预创建）；SessionManager.create 随后在其中落 jsonl
     const sessionDir = options.sessionDir
@@ -704,6 +849,13 @@ export async function runWorker(options: RunWorkerOptions): Promise<WorkerOutcom
         inToolExecution = false
         return
       }
+      if (
+        (event.type === 'tool_execution_start' ||
+          event.type === 'tool_execution_update' ||
+          event.type === 'tool_execution_end') &&
+        event.toolName === 'subagent'
+      )
+        onSubagentEvent(event)
       if (event.type === 'tool_execution_start') {
         inToolExecution = true
         return

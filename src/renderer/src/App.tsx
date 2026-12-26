@@ -1,3 +1,4 @@
+import { SubagentDetailDrawer } from '@/components/chat/subagent-detail'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Alert, AlertClose, AlertContent, AlertDescription, AlertIcon } from '@/components/motion/alert'
 import { MessageScroller } from '@/components/agents/message-scroller'
@@ -53,6 +54,8 @@ export function App() {
   const dismissNotice = useChatStore((s) => s.dismissNotice)
   const applyChatChunk = useChatStore((s) => s.applyChatChunk)
   const applyChatStream = useChatStore((s) => s.applyChatStream)
+  const applyChatSubagentStep = useChatStore((s) => s.applyChatSubagentStep)
+  useEffect(() => window.api.onChatSubagentStep(applyChatSubagentStep), [applyChatSubagentStep])
   const applyChatTaskActivity = useChatStore((s) => s.applyChatTaskActivity)
   const applyChatNotice = useChatStore((s) => s.applyChatNotice)
   const applyChatTaskEvent = useChatStore((s) => s.applyChatTaskEvent)
@@ -269,6 +272,7 @@ export function App() {
       <AttachmentPreviewModal preview={timelinePreview} onClose={() => setTimelinePreview(null)} />
       <BubbleMenuHost />
       <ToastHost />
+      <SubagentDetailDrawer />
     </AppShell>
   )
 }

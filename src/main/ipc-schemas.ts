@@ -121,6 +121,11 @@ export const chatUndoDeleteSessionRequestSchema = z.object({
   id: z.string().trim().min(1),
 })
 
+export const chatSubagentDetailRequestSchema = z.object({
+  taskId: z.string().trim().min(1),
+  callId: z.string().trim().min(1),
+})
+
 export const chatResumeTaskRequestSchema = z.object({
   taskId: z.string().trim().min(1),
 })

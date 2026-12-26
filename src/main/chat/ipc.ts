@@ -1,3 +1,4 @@
+import { loadSubagentDetail } from '../tasks/subagent-detail.ts'
 import { existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, rmSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import * as electron from 'electron'
@@ -33,6 +34,8 @@ import {
   CHAT_STOP_CHANNEL,
   CHAT_STATUS_CHANNEL,
   CHAT_STREAM_CHANNEL,
+  CHAT_SUBAGENT_DETAIL_CHANNEL,
+  CHAT_SUBAGENT_STEP_CHANNEL,
   CHAT_SWITCH_SESSION_CHANNEL,
   CHAT_TASK_ACTIVITY_CHANNEL,
   CHAT_TASK_EVENT_CHANNEL,
@@ -129,6 +132,7 @@ import {
   chatPickAttachmentRequestSchema,
   chatReadTextFileRequestSchema,
   chatResolveApprovalRequestSchema,
+  chatSubagentDetailRequestSchema,
   chatResumeTaskRequestSchema,
   chatSendRequestSchema,
   chatSetSandboxModeRequestSchema,
@@ -497,6 +501,9 @@ export function registerChatIpc(
     onTaskEvent,
     onNotice,
     onActivity: onTaskActivity,
+    onSubagentStep: (event) => {
+      if (rendererLoaded) sendToWindow(getWindow, CHAT_SUBAGENT_STEP_CHANNEL, event)
+    },
   })
 
   // 启动恢复：Worker 不跨进程存活，重启时仍 running/queued 的任务（幽灵）标记 interrupted，
@@ -1047,6 +1054,11 @@ export function registerChatIpc(
   })
 
   // 前端任务行一键续跑后台 Worker 任务
+  ipcMain.handle(CHAT_SUBAGENT_DETAIL_CHANNEL, (_event, request: unknown) => {
+    const { taskId, callId } = parseIpcRequest(chatSubagentDetailRequestSchema, CHAT_SUBAGENT_DETAIL_CHANNEL, request)
+    return loadSubagentDetail({ agentDir, taskId, callId })
+  })
+
   ipcMain.handle(CHAT_RESUME_TASK_CHANNEL, async (_event, request: unknown): Promise<ChatResumeTaskResponse> => {
     const { taskId } = parseIpcRequest(chatResumeTaskRequestSchema, CHAT_RESUME_TASK_CHANNEL, request)
     await getRouter()

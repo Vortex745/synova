@@ -155,3 +155,62 @@ test('toHistoryMessages marks compaction/branch summaries and skips non-chat mes
     'every history message carries an id'
   )
 })
+
+test('toHistoryMessages merges consecutive tool-use assistant steps within one turn without crossing user boundaries', () => {
+  const mapped = toHistoryMessages([
+    { role: 'user', content: '查一下上线时间' },
+    {
+      role: 'assistant',
+      stopReason: 'toolUse',
+      content: [
+        { type: 'thinking', thinking: '第一步先查本地知识库' },
+        { type: 'toolCall', id: 'c1', name: 'search_knowledge', arguments: { query: '上线时间' } },
+      ],
+    },
+    { role: 'toolResult', content: [{ type: 'text', text: '无结果' }] },
+    {
+      role: 'assistant',
+      stopReason: 'toolUse',
+      content: [
+        { type: 'thinking', thinking: '第二步执行只读命令检索' },
+        { type: 'toolCall', id: 'c2', name: 'bash', arguments: { command: 'curl ...' } },
+      ],
+    },
+    { role: 'toolResult', content: [{ type: 'text', text: '2027-01-08' }] },
+    {
+      role: 'assistant',
+      stopReason: 'stop',
+      content: [
+        { type: 'thinking', thinking: '汇总最终答复' },
+        { type: 'text', text: '将于 2027 年 1 月 8 日上线。' },
+      ],
+    },
+    // 内部协议注入消息不可合并前后两个独立助手回合
+    { role: 'user', content: '[task-report] 后台任务完成' },
+    {
+      role: 'assistant',
+      stopReason: 'stop',
+      content: [
+        { type: 'thinking', thinking: '转述任务结果' },
+        { type: 'text', text: '后台任务已完成。' },
+      ],
+    },
+  ])
+
+  assert.deepEqual(
+    mapped.map((m) => ({ role: m.role, content: m.content, thinking: m.thinking })),
+    [
+      { role: 'user', content: '查一下上线时间', thinking: undefined },
+      {
+        role: 'assistant',
+        content: '将于 2027 年 1 月 8 日上线。',
+        thinking: '第一步先查本地知识库\n\n第二步执行只读命令检索\n\n汇总最终答复',
+      },
+      {
+        role: 'assistant',
+        content: '后台任务已完成。',
+        thinking: '转述任务结果',
+      },
+    ]
+  )
+})
