@@ -131,6 +131,7 @@ describe('createImageStageStore', () => {
     assert.equal(fromPath.width, 320)
     assert.equal(fromPath.height, 240)
     assert.equal(fromPath.thumbnailDataUrl, 'data:image/png;base64,thumb')
+    assert.equal(fromPath.dataUrl, `data:image/png;base64,${Buffer.from(PNG_BYTES).toString('base64')}`)
 
     const fromBytes = store.stageFromBytes(WEBP_BYTES, { sessionId: 'sess-1' })
     assert.equal(fromBytes.fileName, '粘贴图片.webp')

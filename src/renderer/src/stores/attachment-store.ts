@@ -116,6 +116,46 @@ function cleanError(err: unknown): string {
   return raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
 }
 
+async function fileToDataUrl(file: File, mimeType: string): Promise<string> {
+  if (typeof FileReader !== 'undefined') {
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader()
+      reader.addEventListener(
+        'load',
+        () => {
+          if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+            resolve(reader.result)
+          } else {
+            reject(new Error('Failed to read image data URL'))
+          }
+        },
+        { once: true }
+      )
+      reader.addEventListener('error', () => reject(reader.error ?? new Error('Failed to read image')), { once: true })
+      reader.readAsDataURL(file)
+    })
+  }
+  const buffer = await file.arrayBuffer()
+  const bytes = new Uint8Array(buffer)
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize))
+  }
+  const resolvedMime = file.type || mimeType
+  return `data:${resolvedMime};base64,${btoa(binary)}`
+}
+
+async function withFallbackFullDataUrl(preview: StagedImagePreview, file: File): Promise<StagedImagePreview> {
+  if (preview.dataUrl) return preview
+  try {
+    const dataUrl = await fileToDataUrl(file, preview.mimeType)
+    return { ...preview, dataUrl }
+  } catch {
+    return preview
+  }
+}
+
 function resolveSessionKey(sessionId: string | null | undefined): string {
   return sessionId && sessionId.trim().length > 0 ? sessionId : FALLBACK_SESSION_ID
 }
@@ -316,7 +356,7 @@ export const useAttachmentStore = create<AttachmentState>((set, get) => {
       const ipcSessionId = sessionKey === FALLBACK_SESSION_ID ? undefined : sessionKey
       try {
         const preview = await window.api.stageImagePath(file, ipcSessionId)
-        get().addImagePreview(sessionId, preview)
+        get().addImagePreview(sessionId, await withFallbackFullDataUrl(preview, file))
       } catch (err: unknown) {
         get().setError(sessionId, cleanError(err))
       }
@@ -343,7 +383,7 @@ export const useAttachmentStore = create<AttachmentState>((set, get) => {
           file.name || undefined,
           ipcSessionId
         )
-        get().addImagePreview(sessionId, preview)
+        get().addImagePreview(sessionId, await withFallbackFullDataUrl(preview, file))
       } catch (err: unknown) {
         get().setError(sessionId, cleanError(err))
       }
@@ -410,8 +450,9 @@ export const useAttachmentStore = create<AttachmentState>((set, get) => {
         imageIds: current.images.map((item) => item.id),
         images: current.images.map((item) => ({
           mimeType: item.mimeType,
-          dataUrl: item.thumbnailDataUrl,
+          dataUrl: item.dataUrl ?? item.thumbnailDataUrl,
           fileName: item.fileName,
+          ...(item.width > 0 && item.height > 0 ? { width: item.width, height: item.height } : {}),
         })),
         textFiles: [...current.textFiles],
         pastes: [...current.pastes],

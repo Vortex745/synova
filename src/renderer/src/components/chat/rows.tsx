@@ -357,7 +357,7 @@ function MessageRow({
       <div className="chat-message-row flex w-full flex-col items-end gap-1.5" data-test="message-user">
         {message.images && message.images.length > 0 && (
           <div className="max-w-[min(560px,82%)]">
-            <MessageImageGrid images={message.images} onPreview={(target) => onPreviewAttachment?.(target)} />
+            <MessageImageGrid images={message.images} />
           </div>
         )}
         {message.textFiles && message.textFiles.length > 0 && (

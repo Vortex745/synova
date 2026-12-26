@@ -39,7 +39,7 @@ const TEXT_ONLY_CAPS: ChatInputCapabilities = {
   modelName: 'deepseek-chat',
 }
 
-function makePreview(id: string, fileName = `${id}.png`): StagedImagePreview {
+function makePreview(id: string, fileName = `${id}.png`, overrides?: Partial<StagedImagePreview>): StagedImagePreview {
   return {
     id,
     fileName,
@@ -48,6 +48,7 @@ function makePreview(id: string, fileName = `${id}.png`): StagedImagePreview {
     width: 320,
     height: 240,
     thumbnailDataUrl: `data:image/png;base64,thumb-${id}`,
+    ...overrides,
   }
 }
 
@@ -224,7 +225,34 @@ describe('useAttachmentStore actions', () => {
     assert.equal(receivedMime, 'image/png')
     assert.equal(receivedName, 'clipboard.png')
     assert.equal(receivedSession, 'sess-paste')
-    assert.equal(selectSessionRichAttachments(useAttachmentStore.getState(), 'sess-paste').images.length, 1)
+    const stagedPasted = selectSessionRichAttachments(useAttachmentStore.getState(), 'sess-paste').images
+    assert.equal(stagedPasted.length, 1)
+    assert.equal(stagedPasted[0]?.dataUrl, `data:image/png;base64,${Buffer.from(raw).toString('base64')}`)
+  })
+
+  test('旧主进程未返回 dataUrl 时，拖拽与粘贴仍从本地 File 补齐高清原图 dataUrl', async () => {
+    const raw = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+    const expectedDataUrl = `data:image/jpeg;base64,${Buffer.from(raw).toString('base64')}`
+
+    stubWindow({
+      stageImagePath: async () => ({
+        id: 'legacy-drop',
+        fileName: 'diagram.jpg',
+        mimeType: 'image/jpeg',
+        byteSize: raw.byteLength,
+        width: 1920,
+        height: 1080,
+        thumbnailDataUrl: 'data:image/jpeg;base64,tiny-240px-thumb',
+      }),
+    })
+
+    const droppedFile = new File([raw], 'diagram.jpg', { type: 'image/jpeg' })
+    await useAttachmentStore.getState().stageDroppedImage('sess-legacy', droppedFile, VISION_CAPS)
+
+    const staged = selectSessionRichAttachments(useAttachmentStore.getState(), 'sess-legacy').images
+    assert.equal(staged.length, 1)
+    assert.equal(staged[0]?.thumbnailDataUrl, 'data:image/jpeg;base64,tiny-240px-thumb')
+    assert.equal(staged[0]?.dataUrl, expectedDataUrl)
   })
 
   test('addLargePaste 与 stageDroppedTextFile 暂存、超限保护与 removeImage 调用 unstageImage', async () => {
@@ -259,18 +287,37 @@ describe('useAttachmentStore actions', () => {
     assert.equal(selectSessionAttachmentError(useAttachmentStore.getState(), 'sess-1'), '单条消息最多附加 5 段折叠粘贴')
   })
 
-  test('consumeForSend 原子取出全部附件并清空会话暂存区', () => {
+  test('consumeForSend 原子取出全部附件并清空会话暂存区，优先透传原图 dataUrl 与尺寸', () => {
     const store = useAttachmentStore.getState()
-    store.addImagePreview('sess-send', makePreview('img-1', 'chart.png'))
+    store.addImagePreview(
+      'sess-send',
+      makePreview('img-1', 'chart.png', {
+        dataUrl: 'data:image/png;base64,full-img-1',
+        width: 1280,
+        height: 720,
+      })
+    )
+    store.addImagePreview('sess-send', makePreview('img-2', 'fallback.png', { width: 0, height: 0 }))
     store.addTextFile('sess-send', makeTextFile('txt-1', 'notes.md'))
     store.addLargePaste('sess-send', 'pasted long body')
 
     assert.equal(selectSessionHasRichAttachments(useAttachmentStore.getState(), 'sess-send'), true)
 
     const consumed = useAttachmentStore.getState().consumeForSend('sess-send')
-    assert.deepEqual(consumed.imageIds, ['img-1'])
+    assert.deepEqual(consumed.imageIds, ['img-1', 'img-2'])
     assert.deepEqual(consumed.images, [
-      { mimeType: 'image/png', dataUrl: 'data:image/png;base64,thumb-img-1', fileName: 'chart.png' },
+      {
+        mimeType: 'image/png',
+        dataUrl: 'data:image/png;base64,full-img-1',
+        fileName: 'chart.png',
+        width: 1280,
+        height: 720,
+      },
+      {
+        mimeType: 'image/png',
+        dataUrl: 'data:image/png;base64,thumb-img-2',
+        fileName: 'fallback.png',
+      },
     ])
     assert.equal(consumed.textFiles.length, 1)
     assert.equal(consumed.textFiles[0]?.id, 'txt-1')
