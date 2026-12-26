@@ -26,6 +26,7 @@ function resetStore(): void {
 function stubWindow(overrides: {
   pickKnowledgePdf?: (sessionId?: string) => Promise<RagImportPickResponse>
   importKnowledgePdfPath?: (file: File, sessionId?: string) => Promise<RagImportPickResponse>
+  discardTemporaryPdf?: (request: { jobId?: string; docId?: string }) => Promise<void>
 }): void {
   ;(globalThis as unknown as { window: unknown }).window = {
     setTimeout: () => 0,
@@ -33,6 +34,7 @@ function stubWindow(overrides: {
     api: {
       pickKnowledgePdf: overrides.pickKnowledgePdf ?? (async () => ({ jobId: '' })),
       importKnowledgePdfPath: overrides.importKnowledgePdfPath ?? (async () => ({ jobId: '' })),
+      discardTemporaryPdf: overrides.discardTemporaryPdf ?? (async () => {}),
     },
   }
 }
@@ -143,9 +145,13 @@ test('上传进度严格按 sessionId 隔离，单调推进到全亮，且不发
   assert.equal(selectSessionUploads(useKnowledgeUploadStore.getState(), 'sess-a').length, 0)
 })
 
-test('解析中删除卡片会立即解除发送门卫，且后续事件不会让已删除卡片复活', async () => {
+test('解析中删除卡片会通知主进程取消并立即解除发送门卫，且后续事件不会让已删除卡片复活', async () => {
+  const discarded: Array<{ jobId?: string; docId?: string }> = []
   stubWindow({
     pickKnowledgePdf: async (sessionId) => ({ jobId: 'job-cancel', fileName: 'paper.pdf', sessionId }),
+    discardTemporaryPdf: async (req) => {
+      discarded.push(req)
+    },
   })
 
   useKnowledgeUploadStore.getState().pickPdf('sess-a')
@@ -156,8 +162,9 @@ test('解析中删除卡片会立即解除发送门卫，且后续事件不会�
   useKnowledgeUploadStore.getState().removeItem('sess-a', 'job-cancel')
   assert.equal(selectSessionHasUploading(useKnowledgeUploadStore.getState(), 'sess-a'), false)
   assert.equal(selectSessionUploads(useKnowledgeUploadStore.getState(), 'sess-a').length, 0)
+  assert.deepEqual(discarded, [{ jobId: 'job-cancel' }])
 
-  // 后台晚到的进度和完成事件被忽略，卡片不复活
+  // 后台晚到的完成事件被忽略，不复活卡片，并兜底通知主进程清理已落盘的 docId
   useKnowledgeUploadStore.getState().applyImportEvent({
     jobId: 'job-cancel',
     sessionId: 'sess-a',
@@ -166,6 +173,7 @@ test('解析中删除卡片会立即解除发送门卫，且后续事件不会�
     pageCount: 10,
   })
   assert.equal(selectSessionUploads(useKnowledgeUploadStore.getState(), 'sess-a').length, 0)
+  assert.deepEqual(discarded, [{ jobId: 'job-cancel' }, { jobId: 'job-cancel', docId: 'doc-x' }])
 })
 
 test('失败卡片支持原地重试，需复核状态正确标注，且支持启动期 pending 会话迁移', async () => {

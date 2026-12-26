@@ -53,6 +53,7 @@ export function SandboxModeControl() {
         if (!confirming) setConfirmOpen(false)
       }}
       placement="center"
+      recede={false}
       ariaLabel="确认切换到完全访问模式"
       className="max-w-[min(420px,calc(100vw-2rem))]"
     >
@@ -121,11 +122,12 @@ export function SandboxModeControl() {
             type="button"
             variant="ghost"
             size="sm"
+            pressScale={1}
             className={cn(
               'h-8 gap-1.5 px-2.5 text-xs font-normal transition-colors',
               isFullAccess
-                ? 'text-amber-600 hover:bg-amber-500/10 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300'
-                : 'text-muted-foreground hover:text-foreground'
+                ? 'text-amber-600 hover:bg-amber-500/10 hover:text-amber-700 active:bg-amber-500/15 data-[state=open]:bg-amber-500/15 dark:text-amber-400 dark:hover:text-amber-300'
+                : 'text-muted-foreground hover:text-foreground active:bg-muted/80 data-[state=open]:bg-muted/80'
             )}
             aria-label={`执行权限模式 ${MODE_LABELS[sandboxMode]}`}
             data-test="sandbox-mode-trigger"

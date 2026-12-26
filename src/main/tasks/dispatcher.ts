@@ -5,6 +5,7 @@ import { SessionManager, type LoadSkillsResult } from '@earendil-works/pi-coding
 import type { AppDb } from '../db/client.ts'
 import type {
   ChatSubagentStepEvent,
+  ApprovalSource,
   ChatNoticeEvent,
   ChatTaskActivityEvent,
   ChatTaskEvent,
@@ -16,6 +17,8 @@ import type { ApprovalRequester } from '../sandbox/approval-broker.ts'
 import { ensureTasksTable, getTask, insertTask, listTasks, updateTask, type TaskRow } from './store.ts'
 import { runWorker } from './worker.ts'
 
+export const DEFAULT_IM_APPROVAL_TIMEOUT_MS = 5 * 60 * 1000
+
 // Router 需要暴露的最小面（避免与 chat 模块产生类型耦合）
 export interface RouterLike {
   send: (text: string) => Promise<string>
@@ -24,6 +27,13 @@ export interface RouterLike {
 export interface InterruptResult {
   ok: boolean
   message: string
+}
+
+export interface DispatchTaskRequest {
+  title: string
+  prompt: string
+  sessionId?: string
+  source?: ApprovalSource
 }
 
 export interface TaskDispatcherOptions {
@@ -38,6 +48,7 @@ export interface TaskDispatcherOptions {
   workerStreamDelayMs?: number
   /** Worker 模型回合预算，缺省 runWorker 的 12 */
   workerMaxTurns?: number
+  getDesktopSessionId?: () => string | undefined
   onTaskEvent: (event: ChatTaskEvent) => void
   onNotice: (event: ChatNoticeEvent) => void
   /** 任务执行活动预览（seq 由本层逐任务赋值，单调递增不密集）；缺省不订阅 */
@@ -49,18 +60,24 @@ export interface TaskDispatcherOptions {
   getSandboxMode?: () => SandboxMode
   /** 审查模式高危操作审批桥 */
   requestApproval?: ApprovalRequester
+  /** IM 来源高危审批超时毫秒数（缺省 5 分钟） */
+  getImApprovalTimeoutMs?: () => number
+  /** 按来源 sessionId 定位目标 Router；提供时按任务归属精准回注，避免跨会话串台 */
+  resolveRouter?: (sessionId: string) => Promise<RouterLike | null> | RouterLike | null
 }
 
 export interface TaskDispatcher {
   /** 同步落账（queued）并异步启动 Worker，立即返回 taskId 给 dispatch_task 工具 */
-  handleDispatch: (input: { title: string; prompt: string }) => { taskId: string }
+  handleDispatch: (input: DispatchTaskRequest) => { taskId: string }
   /** 叫停任务：taskId 缺省时取最近一个进行中的任务；等 Worker 完全停下后返回 */
   interrupt: (taskId?: string) => Promise<InterruptResult>
+  /** 叫停归属某会话的所有运行中任务（供 IM /stop 精准中止，不误杀其他会话任务） */
+  interruptSessionTasks: (sessionId: string) => Promise<number>
   /** 从断点续跑已中止或重启中断的任务：taskId 缺省时取最近一个可续跑任务 */
-  resume: (taskId?: string) => Promise<InterruptResult>
+  resume: (taskId?: string, overrides?: { source?: ApprovalSource }) => Promise<InterruptResult>
   /** 判断某任务行在磁盘上是否存在可恢复的 Worker 会话文件 */
   canResumeTask: (row: Pick<TaskRow, 'id' | 'status' | 'sessionFile'>) => boolean
-  /** Router 创建完成后挂接（任务结果要注回 Router 会话）；传 null 解除挂接 */
+  /** Router 创建完成后挂接（兼容旧调用与无 sessionId 历史任务）；传 null 解除挂接 */
   attachRouter: (router: RouterLike | null) => void
 }
 
@@ -100,12 +117,30 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
   ensureTasksTable(options.db)
   let router: RouterLike | null = null
   const finalized = new Set<string>()
-  // 进行中的 Worker：叫停句柄（AbortController）+ 完成承诺（interrupt 要等 Worker 完全停下）
-  const workers = new Map<string, { controller: AbortController; done: Promise<void> }>()
+  // 进行中的 Worker：叫停句柄（AbortController）+ 完成承诺（interrupt 要等 Worker 完全停下）+ 来源会话
+  const workers = new Map<string, { controller: AbortController; done: Promise<void>; sessionId?: string }>()
 
   function canResumeTask(row: Pick<TaskRow, 'id' | 'status' | 'sessionFile'>): boolean {
     if (row.status !== 'aborted' && row.status !== 'interrupted') return false
     return Boolean(resolveWorkerSessionFile(options.agentDir, row.id, row.sessionFile))
+  }
+
+  function injectTaskReport(
+    target: RouterLike | null | undefined,
+    title: string,
+    status: 'done' | 'failed',
+    report?: string
+  ): void {
+    if (!target) return
+    const text = `${TASK_REPORT_PREFIX} 任务「${title}」${status === 'done' ? '已完成' : '已失败'}：${report}`
+    void target.send(text).catch((err) => {
+      options.onNotice({ kind: 'router-error', message: `任务结果注入失败：${errorMessageOf(err)}` })
+    })
+  }
+
+  // Worker 运行期间桌面可能切换会话，每次推送都按当前会话判断。
+  function visibleOnDesktop(sessionId?: string | null): boolean {
+    return !sessionId || !options.getDesktopSessionId || sessionId === options.getDesktopSessionId()
   }
 
   function finalize(taskId: string, title: string, status: 'done' | 'failed' | 'aborted', report?: string): void {
@@ -120,23 +155,26 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
       finishedAt: new Date().toISOString(),
     })
     const resumable = status === 'aborted' && Boolean(sessionFile)
-    options.onTaskEvent({
-      taskId,
-      title,
-      status,
-      ...(report !== undefined ? { report } : {}),
-      ...(resumable ? { resumable: true } : {}),
-    })
-    // aborted 不注回 Router（Worker 不再有任何产出或汇报）；done/failed 汇报统一注入 Router 的攒批通道
-    //（速查表第 4 节）：空闲直接 prompt，忙碌/压缩期间进入 RouterLoop 缓冲，agent_settled 后合并为一次注入
-    //（T3 遗留的 followUp FIFO 顺序假设已删除——缓冲顺序即注入顺序）
+    if (visibleOnDesktop(row?.sessionId))
+      options.onTaskEvent({
+        taskId,
+        title,
+        status,
+        ...(report !== undefined ? { report } : {}),
+        ...(resumable ? { resumable: true } : {}),
+      })
+    // aborted 不注回 Router（Worker 不再有任何产出或汇报）；done/failed 按来源 sessionId 精准回注，
+    // 防止桌面切会话或多 IM 会话并行时任务结果串台到无关会话。
     if (status === 'done' || status === 'failed') {
-      const target = router
-      if (target) {
-        const text = `${TASK_REPORT_PREFIX} 任务「${title}」${status === 'done' ? '已完成' : '已失败'}：${report}`
-        void target.send(text).catch((err) => {
-          options.onNotice({ kind: 'router-error', message: `任务结果注入失败：${errorMessageOf(err)}` })
-        })
+      const originSessionId = row?.sessionId ?? undefined
+      if (originSessionId && options.resolveRouter) {
+        void Promise.resolve(options.resolveRouter(originSessionId))
+          .then((target) => injectTaskReport(target, title, status, report))
+          .catch((err) => {
+            options.onNotice({ kind: 'router-error', message: `定位任务来源会话失败：${errorMessageOf(err)}` })
+          })
+      } else {
+        injectTaskReport(router, title, status, report)
       }
     }
   }
@@ -145,17 +183,35 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
     taskId: string
     title: string
     prompt: string
+    sessionId?: string
+    source?: ApprovalSource
     resumeSessionFile?: string
     initialTurns?: number
   }): void {
-    const { taskId, title, prompt, resumeSessionFile, initialTurns } = params
+    const { taskId, title, prompt, sessionId, source, resumeSessionFile, initialTurns } = params
     const controller = new AbortController()
-    // seq 逐任务赋值：每任务单调递增（不密集），并行 Worker 各自独立计数
     const onActivity = options.onActivity
     const onSubagentStep = options.onSubagentStep
     let subagentSeq = 0
     let activitySeq = 0
     const sessionDir = options.agentDir ? join(options.agentDir, 'workers', taskId) : undefined
+    const taskRequestApproval: ApprovalRequester | undefined = options.requestApproval
+      ? (input) => {
+          const effectiveSource = input.source ?? source ?? 'desktop'
+          const timeoutMs =
+            input.timeoutMs ??
+            (effectiveSource !== 'desktop'
+              ? (options.getImApprovalTimeoutMs?.() ?? DEFAULT_IM_APPROVAL_TIMEOUT_MS)
+              : undefined)
+          return options.requestApproval!({
+            ...input,
+            ...(sessionId ? { sessionId } : {}),
+            source: effectiveSource,
+            ...(timeoutMs && timeoutMs > 0 ? { timeoutMs } : {}),
+          })
+        }
+      : undefined
+
     const done = (async () => {
       try {
         const outcome = await runWorker({
@@ -166,8 +222,7 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
           agentDir: options.agentDir,
           workspaceRoot: options.workspaceRoot,
           getSandboxMode: options.getSandboxMode,
-          requestApproval: options.requestApproval,
-          // 会话落盘 agentDir/workers/<taskId>/（fake 模式也落盘：会话文件小，排查有价值）
+          requestApproval: taskRequestApproval,
           sessionDir,
           resumeSessionFile,
           initialTurns,
@@ -186,20 +241,20 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
           onActivity: onActivity
             ? (activity) => {
                 activitySeq += 1
-                onActivity({ taskId, seq: activitySeq, kind: activity.kind, label: activity.label })
+                if (visibleOnDesktop(sessionId))
+                  onActivity({ taskId, seq: activitySeq, kind: activity.kind, label: activity.label })
               }
             : undefined,
           onStep: onSubagentStep
             ? (step) => {
                 subagentSeq += 1
-                onSubagentStep({ taskId, seq: subagentSeq, ...step })
+                if (visibleOnDesktop(sessionId)) onSubagentStep({ taskId, seq: subagentSeq, ...step })
               }
             : undefined,
           onStart: () => {
-            // 叫停可能先于 Worker 启动到达：已终态的任务不再翻回 running
             if (finalized.has(taskId)) return
             updateTask(options.db, taskId, { status: 'running', finishedAt: null })
-            options.onTaskEvent({ taskId, title, status: 'running' })
+            if (visibleOnDesktop(sessionId)) options.onTaskEvent({ taskId, title, status: 'running' })
           },
         })
         finalize(taskId, title, outcome.status, outcome.status === 'aborted' ? undefined : outcome.report)
@@ -209,10 +264,10 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
         workers.delete(taskId)
       }
     })()
-    workers.set(taskId, { controller, done })
+    workers.set(taskId, { controller, done, sessionId })
   }
 
-  function handleDispatch(input: { title: string; prompt: string }): { taskId: string } {
+  function handleDispatch(input: DispatchTaskRequest): { taskId: string } {
     const taskId = randomUUID()
     insertTask(options.db, {
       id: taskId,
@@ -220,8 +275,15 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
       status: 'queued',
       createdAt: new Date().toISOString(),
       prompt: input.prompt,
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     })
-    launchWorker({ taskId, title: input.title, prompt: input.prompt })
+    launchWorker({
+      taskId,
+      title: input.title,
+      prompt: input.prompt,
+      sessionId: input.sessionId,
+      source: input.source,
+    })
     return { taskId }
   }
 
@@ -243,15 +305,23 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
     const entry = workers.get(row.id)
     if (entry) {
       entry.controller.abort()
-      await entry.done // 等 Worker 完全停下（含落账），再向 Router 确认
+      await entry.done
     } else {
-      // 无 Worker 可叫停（如上一进程遗留的任务，恢复属票 06）：直接落账
       finalize(row.id, row.title, 'aborted')
     }
     return { ok: true, message: `任务「${row.title}」已中止` }
   }
 
-  async function resume(taskId?: string): Promise<InterruptResult> {
+  async function interruptSessionTasks(sessionId: string): Promise<number> {
+    const matching = [...workers.entries()].filter(([, entry]) => entry.sessionId === sessionId)
+    for (const [, entry] of matching) {
+      entry.controller.abort()
+    }
+    await Promise.all(matching.map(([, entry]) => entry.done))
+    return matching.length
+  }
+
+  async function resume(taskId?: string, overrides?: { source?: ApprovalSource }): Promise<InterruptResult> {
     let row = taskId !== undefined ? getTask(options.db, taskId) : undefined
     if (!row && taskId === undefined) {
       const resumable = listTasks(options.db).filter((t) => canResumeTask(t))
@@ -293,6 +363,8 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
       taskId: row.id,
       title: row.title,
       prompt,
+      sessionId: row.sessionId ?? undefined,
+      source: overrides?.source,
       resumeSessionFile: sessionFile,
       initialTurns: row.turnsUsed,
     })
@@ -302,6 +374,7 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
   return {
     handleDispatch,
     interrupt,
+    interruptSessionTasks,
     resume,
     canResumeTask,
     attachRouter: (target) => {

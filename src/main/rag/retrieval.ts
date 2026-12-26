@@ -18,6 +18,7 @@ export interface RetrieveOptions {
   topK?: number
   skipRerank?: boolean
   docIds?: string[]
+  sessionId?: string
   embedModel?: string
   rerankModel?: string
   embedClient?: SiliconFlowClient
@@ -30,8 +31,13 @@ export interface RetrieveWithMetaResult {
 }
 
 // RAW-RAG 的 retrieve 步：问题向量化，全库余弦取 top-K 候选；不做文档筛查、分组或 LLM 逐段打分
-async function ensureEmbeddings(db: AppDb, client: SiliconFlowClient, embedModel: string = MODEL_EMBED): Promise<void> {
-  const missing = listPassagesMissingEmbedding(db, embedModel)
+async function ensureEmbeddings(
+  db: AppDb,
+  client: SiliconFlowClient,
+  embedModel: string = MODEL_EMBED,
+  scope: 'knowledge' | 'all' = 'knowledge'
+): Promise<void> {
+  const missing = listPassagesMissingEmbedding(db, embedModel, { scope })
   for (let start = 0; start < missing.length; start += EMBED_BATCH_SIZE) {
     const batch = missing.slice(start, start + EMBED_BATCH_SIZE)
     const vectors = await client.embed({ model: embedModel, input: batch.map((passage) => passage.content) })
@@ -69,10 +75,18 @@ export async function retrieveWithMeta(
   const embedClient = opts?.embedClient ?? client
   const rerankClient = opts?.rerankClient ?? client
 
-  await ensureEmbeddings(db, embedClient, embedModel)
-  const allRows = listEmbeddedPassages(db, embedModel)
   const docIdFilter = opts?.docIds && opts.docIds.length > 0 ? new Set(opts.docIds) : null
-  const rows = docIdFilter ? allRows.filter((row) => docIdFilter.has(row.docId)) : allRows
+  const scope = docIdFilter ? 'all' : 'knowledge'
+
+  await ensureEmbeddings(db, embedClient, embedModel, scope)
+  const allRows = listEmbeddedPassages(db, embedModel, { scope })
+  const rows = docIdFilter
+    ? allRows.filter(
+        (row) =>
+          docIdFilter.has(row.docId) &&
+          (row.scope === 'knowledge' || !opts?.sessionId || row.sessionId === opts.sessionId)
+      )
+    : allRows
   if (rows.length === 0) return { passages: [], reranked: false }
 
   const [queryVector] = await embedClient.embed({ model: embedModel, input: [query] })
@@ -132,6 +146,7 @@ export async function searchKnowledgeDigest(
   query: string,
   options?: {
     docId?: string
+    sessionId?: string
     embedModel?: string
     rerankModel?: string
     embedClient?: SiliconFlowClient
@@ -141,6 +156,7 @@ export async function searchKnowledgeDigest(
   const retrieveOpts: RetrieveOptions | undefined = options
     ? {
         ...(options.docId ? { docIds: [options.docId] } : {}),
+        ...(options.sessionId ? { sessionId: options.sessionId } : {}),
         ...(options.embedModel ? { embedModel: options.embedModel } : {}),
         ...(options.rerankModel ? { rerankModel: options.rerankModel } : {}),
         ...(options.embedClient ? { embedClient: options.embedClient } : {}),

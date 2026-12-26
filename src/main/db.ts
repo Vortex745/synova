@@ -56,6 +56,8 @@ export const CHAT_SYSTEM_PROMPT_KEY = 'chat.systemPrompt'
 // Skills 启停状态（"skills.enabledMap" JSON Record<string, boolean>）：key 为 `${source}:${name}`
 export const SKILLS_ENABLED_MAP_KEY = 'skills.enabledMap'
 export const MODELS_CONFIG_KEY = 'models.config'
+export const IM_CONFIG_KEY = 'im.config'
+export const IM_WECHAT_STORAGE_KEY = 'im.wechat.storage'
 
 export function getSetting(db: AppDb, key: string): string | undefined {
   return db.select({ value: settings.value }).from(settings).where(eq(settings.key, key)).get()?.value

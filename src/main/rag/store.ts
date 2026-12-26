@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { and, desc, eq, isNull, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import type { AppDb } from '../db/client.ts'
 import { ragDocuments, ragEmbeddings, ragImports, ragPassages } from '../db/schema.ts'
 
 // rag_documents / rag_passages / rag_embeddings / rag_imports 四表唯一落账点（无 electron 依赖，测试可用 :memory:）
 // 票据词汇：document=整份导入的 PDF，passage=RAW-RAG 的原文窗口，embedding=窗口向量，judgment=导入质量判定结果
 export type RagDocStatus = 'ok' | 'needs-review' | 'unverified' | 'failed'
+export type RagDocScope = 'knowledge' | 'temporary'
 export type RagImportStatus = 'queued' | 'running' | 'done' | 'failed'
 
 export interface RagDoc {
@@ -18,11 +19,17 @@ export interface RagDoc {
   formatIssues: string | null
   chunkCount: number
   chunkVersion: string
+  scope: RagDocScope
+  sessionId: string | null
   createdAt: string
 }
 
-// 导入新文档时 chunkVersion 由 importer 写入；测试和老调用方可以不传
-export type NewRagDoc = Omit<RagDoc, 'chunkVersion'> & { chunkVersion?: string }
+// 导入新文档时 chunkVersion/scope/sessionId 由调用方按需写入；测试和老调用方默认永久知识库
+export type NewRagDoc = Omit<RagDoc, 'chunkVersion' | 'scope' | 'sessionId'> & {
+  chunkVersion?: string
+  scope?: RagDocScope
+  sessionId?: string | null
+}
 
 export interface RagPassage {
   id: string
@@ -34,6 +41,8 @@ export interface RagPassage {
 
 export interface EmbeddedPassage extends RagPassage {
   docTitle: string
+  scope: RagDocScope
+  sessionId: string | null
   dim: number
   vec: Buffer
 }
@@ -68,6 +77,8 @@ export function ensureRagTables(db: AppDb): void {
     status TEXT NOT NULL,
     format_issues TEXT,
     chunk_version TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT 'knowledge',
+    session_id TEXT,
     created_at TEXT NOT NULL
   )`)
   // 老库补列：CREATE IF NOT EXISTS 不会给已存在的表加字段
@@ -75,6 +86,13 @@ export function ensureRagTables(db: AppDb): void {
   if (!columns.some((column) => column.name === 'chunk_version')) {
     db.$client.exec("ALTER TABLE rag_documents ADD COLUMN chunk_version TEXT NOT NULL DEFAULT ''")
   }
+  if (!columns.some((column) => column.name === 'scope')) {
+    db.$client.exec("ALTER TABLE rag_documents ADD COLUMN scope TEXT NOT NULL DEFAULT 'knowledge'")
+  }
+  if (!columns.some((column) => column.name === 'session_id')) {
+    db.$client.exec('ALTER TABLE rag_documents ADD COLUMN session_id TEXT')
+  }
+  db.$client.exec('CREATE INDEX IF NOT EXISTS rag_documents_scope_session ON rag_documents(scope, session_id)')
   db.$client.exec(`CREATE TABLE IF NOT EXISTS rag_passages (
     id TEXT PRIMARY KEY,
     doc_id TEXT NOT NULL,
@@ -110,25 +128,44 @@ export function ensureRagTables(db: AppDb): void {
   }
 }
 
+function normalizeScope(value: string | null | undefined): RagDocScope {
+  return value === 'temporary' ? 'temporary' : 'knowledge'
+}
+
+function toRagDoc(row: typeof ragDocuments.$inferSelect): RagDoc {
+  return {
+    ...row,
+    status: row.status as RagDocStatus,
+    chunkVersion: row.chunkVersion ?? '',
+    scope: normalizeScope(row.scope),
+    sessionId: row.sessionId ?? null,
+  }
+}
+
 export function insertDoc(db: AppDb, doc: NewRagDoc): void {
   db.insert(ragDocuments)
-    .values({ ...doc, chunkVersion: doc.chunkVersion ?? '' })
+    .values({
+      ...doc,
+      chunkVersion: doc.chunkVersion ?? '',
+      scope: doc.scope ?? 'knowledge',
+      sessionId: doc.sessionId ?? null,
+    })
     .run()
 }
 
 export function getDoc(db: AppDb, id: string): RagDoc | undefined {
   const row = db.select().from(ragDocuments).where(eq(ragDocuments.id, id)).get()
   if (!row) return undefined
-  return { ...row, status: row.status as RagDocStatus, chunkVersion: row.chunkVersion ?? '' }
+  return toRagDoc(row)
 }
 
-export function listDocs(db: AppDb): RagDoc[] {
-  const rows = db
-    .select()
-    .from(ragDocuments)
+export function listDocs(db: AppDb, options?: { scope?: RagDocScope | 'all' }): RagDoc[] {
+  const scope = options?.scope ?? 'knowledge'
+  const query = db.select().from(ragDocuments)
+  const rows = (scope === 'all' ? query : query.where(eq(ragDocuments.scope, scope)))
     .orderBy(desc(ragDocuments.createdAt), sql`rowid DESC`)
     .all()
-  return rows.map((row) => ({ ...row, status: row.status as RagDocStatus, chunkVersion: row.chunkVersion ?? '' }))
+  return rows.map(toRagDoc)
 }
 
 export function updateDocStatus(db: AppDb, id: string, status: RagDocStatus, formatIssues: string | null): void {
@@ -141,6 +178,49 @@ export function deleteDoc(db: AppDb, id: string): void {
     tx.delete(ragPassages).where(eq(ragPassages.docId, id)).run()
     tx.delete(ragDocuments).where(eq(ragDocuments.id, id)).run()
   })
+}
+
+export function deleteTemporaryDoc(db: AppDb, id: string): boolean {
+  const row = db
+    .select({ id: ragDocuments.id, scope: ragDocuments.scope })
+    .from(ragDocuments)
+    .where(eq(ragDocuments.id, id))
+    .get()
+  if (!row || normalizeScope(row.scope) !== 'temporary') return false
+  deleteDoc(db, id)
+  return true
+}
+
+export function deleteTemporaryDocsBySession(db: AppDb, sessionId: string): number {
+  const rows = db
+    .select({ id: ragDocuments.id })
+    .from(ragDocuments)
+    .where(and(eq(ragDocuments.scope, 'temporary'), eq(ragDocuments.sessionId, sessionId)))
+    .all()
+  if (rows.length === 0) return 0
+  const ids = rows.map((row) => row.id)
+  db.transaction((tx) => {
+    tx.delete(ragEmbeddings).where(inArray(ragEmbeddings.docId, ids)).run()
+    tx.delete(ragPassages).where(inArray(ragPassages.docId, ids)).run()
+    tx.delete(ragDocuments).where(inArray(ragDocuments.id, ids)).run()
+  })
+  return ids.length
+}
+
+export function pruneOrphanTemporaryDocs(db: AppDb, activeSessionIds: ReadonlySet<string>): number {
+  const rows = db
+    .select({ id: ragDocuments.id, sessionId: ragDocuments.sessionId })
+    .from(ragDocuments)
+    .where(eq(ragDocuments.scope, 'temporary'))
+    .all()
+  const orphanIds = rows.filter((row) => !row.sessionId || !activeSessionIds.has(row.sessionId)).map((row) => row.id)
+  if (orphanIds.length === 0) return 0
+  db.transaction((tx) => {
+    tx.delete(ragEmbeddings).where(inArray(ragEmbeddings.docId, orphanIds)).run()
+    tx.delete(ragPassages).where(inArray(ragPassages.docId, orphanIds)).run()
+    tx.delete(ragDocuments).where(inArray(ragDocuments.id, orphanIds)).run()
+  })
+  return orphanIds.length
 }
 
 function passageRows(docId: string, passages: Array<{ heading: string; content: string }>) {
@@ -189,7 +269,12 @@ export function insertDocBundle(
   const rows = passageRows(doc.id, passages)
   db.transaction((tx) => {
     tx.insert(ragDocuments)
-      .values({ ...doc, chunkVersion: doc.chunkVersion ?? '' })
+      .values({
+        ...doc,
+        chunkVersion: doc.chunkVersion ?? '',
+        scope: doc.scope ?? 'knowledge',
+        sessionId: doc.sessionId ?? null,
+      })
       .run()
     if (rows.length === 0) return
     tx.insert(ragPassages).values(rows).run()
@@ -221,17 +306,32 @@ export function insertEmbeddings(db: AppDb, rows: NewRagEmbedding[]): void {
 // 回填用：当前模型下还没有向量的窗口（老文档、上次导入中途失败）
 export function listPassagesMissingEmbedding(
   db: AppDb,
-  model: string
+  model: string,
+  options?: { scope?: RagDocScope | 'all' }
 ): Array<{ id: string; docId: string; content: string }> {
-  return db
+  const scope = options?.scope ?? 'knowledge'
+  const base = db
     .select({ id: ragPassages.id, docId: ragPassages.docId, content: ragPassages.content })
     .from(ragPassages)
+    .innerJoin(ragDocuments, eq(ragPassages.docId, ragDocuments.id))
     .leftJoin(ragEmbeddings, and(eq(ragEmbeddings.passageId, ragPassages.id), eq(ragEmbeddings.model, model)))
-    .where(isNull(ragEmbeddings.passageId))
-    .all()
+  const condition =
+    scope === 'all'
+      ? isNull(ragEmbeddings.passageId)
+      : and(isNull(ragEmbeddings.passageId), eq(ragDocuments.scope, scope))
+  return base.where(condition).all()
 }
 
-export function listEmbeddedPassages(db: AppDb, model: string): EmbeddedPassage[] {
+export function listEmbeddedPassages(
+  db: AppDb,
+  model: string,
+  options?: { scope?: RagDocScope | 'all' }
+): EmbeddedPassage[] {
+  const scope = options?.scope ?? 'knowledge'
+  const condition =
+    scope === 'all'
+      ? eq(ragEmbeddings.model, model)
+      : and(eq(ragEmbeddings.model, model), eq(ragDocuments.scope, scope))
   return db
     .select({
       id: ragPassages.id,
@@ -240,15 +340,22 @@ export function listEmbeddedPassages(db: AppDb, model: string): EmbeddedPassage[
       heading: ragPassages.heading,
       content: ragPassages.content,
       docTitle: ragDocuments.title,
+      scope: ragDocuments.scope,
+      sessionId: ragDocuments.sessionId,
       dim: ragEmbeddings.dim,
       vec: ragEmbeddings.vec,
     })
     .from(ragEmbeddings)
     .innerJoin(ragPassages, eq(ragEmbeddings.passageId, ragPassages.id))
     .innerJoin(ragDocuments, eq(ragPassages.docId, ragDocuments.id))
-    .where(eq(ragEmbeddings.model, model))
+    .where(condition)
     .orderBy(ragDocuments.createdAt, ragPassages.seq)
     .all()
+    .map((row) => ({
+      ...row,
+      scope: normalizeScope(row.scope),
+      sessionId: row.sessionId ?? null,
+    }))
 }
 
 export function insertImport(db: AppDb, id: string, filePath: string, sessionId?: string): void {

@@ -1,9 +1,21 @@
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { Brain, Cpu, LoaderCircle, Plug, Puzzle, SlidersHorizontal, Sparkles, X, type LucideIcon } from 'lucide-react'
+import {
+  Brain,
+  Cpu,
+  LoaderCircle,
+  MessageSquare,
+  Plug,
+  Puzzle,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+  type LucideIcon,
+} from 'lucide-react'
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { SIDEBAR_ROW, SIDEBAR_ROW_CURRENT, SIDEBAR_ROW_IDLE } from '@/components/layout/row'
 import { MemoryCard } from '@/components/memory/memory-card'
 import { GeneralPanel } from '@/components/settings/general-panel'
+import { ImPanel } from '@/components/settings/im-panel'
 import { McpPanel } from '@/components/settings/mcp-panel'
 import { ModelsPanel } from '@/components/settings/models-panel'
 import { PersonalizationPanel } from '@/components/settings/personalization-panel'
@@ -18,7 +30,7 @@ import { useScrollLock } from '@/lib/scroll-lock'
 import { cn } from '@/lib/utils'
 import { useMemoryStore } from '@/stores/memory-store'
 
-export type SettingsTab = 'memory' | 'general' | 'models' | 'personalization' | 'mcp' | 'skills'
+export type SettingsTab = 'memory' | 'general' | 'models' | 'personalization' | 'im' | 'mcp' | 'skills'
 
 interface SettingsNavItem {
   id: SettingsTab
@@ -31,6 +43,7 @@ const SETTINGS_NAV: SettingsNavItem[] = [
   { id: 'general', label: '通用', icon: SlidersHorizontal },
   { id: 'models', label: '模型', icon: Cpu },
   { id: 'personalization', label: '个性化', icon: Sparkles },
+  { id: 'im', label: 'IM 入口', icon: MessageSquare },
   { id: 'mcp', label: 'MCP', icon: Plug },
   { id: 'skills', label: 'Skills', icon: Puzzle },
 ]
@@ -208,6 +221,8 @@ export function SettingsWindow({ open, onClose }: { open: boolean; onClose: () =
                         <ModelsPanel />
                       ) : activeItem.id === 'personalization' ? (
                         <PersonalizationPanel />
+                      ) : activeItem.id === 'im' ? (
+                        <ImPanel />
                       ) : activeItem.id === 'mcp' ? (
                         <McpPanel />
                       ) : (

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test, vi } from 'vitest'
 import {
+  RAG_DISCARD_TEMP_CHANNEL,
   RAG_IMPORT_EVENT_CHANNEL,
   RAG_IMPORT_FILE_CHANNEL,
   RAG_IMPORT_PICK_CHANNEL,
@@ -53,13 +54,14 @@ test('validateLocalPdfPath 接受真实 PDF 文件，拒绝非 PDF、目录与�
   }
 })
 
-test('registerKnowledgeUploadIpc 处理选文件、取消、拖拽校验、事件转发与反注册', async () => {
+test('registerKnowledgeUploadIpc 处理临时 PDF 选文件、取消、拖拽校验、丢弃清理、事件转发与反注册', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'synova-upload-ipc-'))
   try {
     const pdfPath = join(dir, 'report.pdf')
     writeFileSync(pdfPath, '%PDF-1.4')
 
     const enqueued: Array<{ path: string; sessionId?: string }> = []
+    const discarded: Array<{ jobId?: string; docId?: string }> = []
     const listeners = new Set<(event: RagImportEvent) => void>()
     const sent: Array<{ channel: string; payload: unknown }> = []
     const fakeWindow = {
@@ -71,27 +73,35 @@ test('registerKnowledgeUploadIpc 处理选文件、取消、拖拽校验、事�
       },
     }
 
-    const dispose = registerKnowledgeUploadIpc(() => fakeWindow as never, {
-      enqueueImport: (path: string, sessionId?: string) => {
-        enqueued.push({ path, sessionId })
-        return `job-${enqueued.length}`
-      },
-      onImportEvent: (listener: (event: RagImportEvent) => void) => {
-        listeners.add(listener)
-        return () => listeners.delete(listener)
-      },
-    } as never)
+    const dispose = registerKnowledgeUploadIpc(
+      () => fakeWindow as never,
+      {
+        enqueueTemporaryPdf: (path: string, sessionId?: string) => {
+          enqueued.push({ path, sessionId })
+          return `job-${enqueued.length}`
+        },
+        discardTemporaryPdf: (params: { jobId?: string; docId?: string }) => {
+          discarded.push(params)
+        },
+        onImportEvent: (listener: (event: RagImportEvent) => void) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+      } as never,
+      { getCurrentSessionId: () => 'sess-fallback' }
+    )
 
     const pickHandler = handlers.get(RAG_IMPORT_PICK_CHANNEL)
     const fileHandler = handlers.get(RAG_IMPORT_FILE_CHANNEL)
-    assert.ok(pickHandler && fileHandler)
+    const discardHandler = handlers.get(RAG_DISCARD_TEMP_CHANNEL)
+    assert.ok(pickHandler && fileHandler && discardHandler)
 
     // 1. 取消文件框返回空 jobId
     mockDialogResult = { canceled: true, filePaths: [] }
     assert.deepEqual(await pickHandler({}, { sessionId: 'sess-1' }), { jobId: '' })
     assert.equal(enqueued.length, 0)
 
-    // 2. 选中 PDF 入队并返回 jobId + fileName + sessionId
+    // 2. 选中 PDF 入临时队列并返回 jobId + fileName + sessionId
     mockDialogResult = { canceled: false, filePaths: [pdfPath] }
     assert.deepEqual(await pickHandler({}, { sessionId: 'sess-1' }), {
       jobId: 'job-1',
@@ -100,21 +110,30 @@ test('registerKnowledgeUploadIpc 处理选文件、取消、拖拽校验、事�
     })
     assert.deepEqual(enqueued, [{ path: pdfPath, sessionId: 'sess-1' }])
 
-    // 3. 拖拽入队校验有效与无效路径并透传 sessionId
+    // 3. 拖拽入队校验有效与无效路径，缺省 sessionId 回落当前会话
     assert.deepEqual(fileHandler({}, { filePath: pdfPath, sessionId: 'sess-2' }), {
       jobId: 'job-2',
       fileName: 'report.pdf',
       sessionId: 'sess-2',
     })
+    assert.deepEqual(fileHandler({}, { filePath: pdfPath }), {
+      jobId: 'job-3',
+      fileName: 'report.pdf',
+      sessionId: 'sess-fallback',
+    })
     assert.throws(() => fileHandler({}, { filePath: join(dir, 'nope.txt') }), /仅支持 PDF 文件/)
     assert.throws(() => fileHandler({}, {}), /invalid rag:import-file request/)
 
-    // 4. 导入事件转发到 BrowserWindow
+    // 4. 丢弃暂存临时 PDF 透传 jobId / docId
+    discardHandler({}, { jobId: 'job-1', docId: 'doc-1' })
+    assert.deepEqual(discarded, [{ jobId: 'job-1', docId: 'doc-1' }])
+
+    // 5. 导入事件转发到 BrowserWindow
     const event: RagImportEvent = { jobId: 'job-1', stage: 'extracting', pageDone: 1, pageCount: 3 }
     for (const listener of listeners) listener(event)
     assert.deepEqual(sent, [{ channel: RAG_IMPORT_EVENT_CHANNEL, payload: event }])
 
-    // 5. 清理后移除 handler 与事件订阅
+    // 6. 清理后移除 handler 与事件订阅
     dispose()
     assert.equal(handlers.size, 0)
     assert.equal(listeners.size, 0)

@@ -1,6 +1,6 @@
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { LayoutDashboard, Moon, Plus, Search, Settings, Sun, Trash2 } from 'lucide-react'
+import { LayoutDashboard, MessageCircle, MessageSquare, Moon, Plus, Search, Settings, Sun, Trash2 } from 'lucide-react'
 import { AgentDisclosure } from '@/components/agents/agent-disclosure'
 import { IconSwap } from '@/components/agents/icon-swap'
 import { Button } from '@/components/motion/button/base'
@@ -344,6 +344,19 @@ export function Sidebar({
                       data-session-id={session.id}
                       aria-current={current ? 'page' : undefined}
                     >
+                      {session.channel === 'wechat' ? (
+                        <MessageCircle
+                          aria-label="微信会话"
+                          data-test="session-im-badge-wechat"
+                          className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+                        />
+                      ) : session.channel === 'qq' ? (
+                        <MessageSquare
+                          aria-label="QQ 会话"
+                          data-test="session-im-badge-qq"
+                          className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400"
+                        />
+                      ) : null}
                       <TruncatedText className="min-w-0 flex-1" tooltipText={session.title || '（空会话）'}>
                         {session.title || '（空会话）'}
                       </TruncatedText>

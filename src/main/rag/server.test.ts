@@ -90,6 +90,9 @@ function createFakeService(overrides: Partial<AdminRagService> = {}): FakeServic
         : null,
     listImports: () => imports,
     enqueueImport: () => 'job-1',
+    enqueueTemporaryPdf: () => 'temp-job-1',
+    discardTemporaryPdf: () => {},
+    removeTemporaryDocsBySession: () => 0,
     removeDoc: (docId) => {
       removed.push(docId)
     },
