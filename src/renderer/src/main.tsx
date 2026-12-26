@@ -27,8 +27,9 @@ createRoot(document.getElementById('root')!).render(
   </StrictMode>
 )
 
-// 动效调参面板只在开发构建挂载；生产构建里 import.meta.env.DEV 为 false，整块被移除。
-if (import.meta.env.DEV) {
+// 动效与流式调参面板默认隐藏；需要时设置 VITE_SHOW_DEV_TUNERS=true 后启动开发构建。
+// 生产构建里 import.meta.env.DEV 为 false，整块被移除。
+if (import.meta.env.DEV && import.meta.env.VITE_SHOW_DEV_TUNERS === 'true') {
   void import('./components/dev/motion-tuner').then((module) => module.mountMotionTuner())
   void import('./components/dev/stream-tuner').then((module) => module.mountStreamTuner())
 }
