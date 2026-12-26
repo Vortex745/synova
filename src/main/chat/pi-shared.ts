@@ -87,7 +87,7 @@ function escapeXmlAttr(value: string): string {
     .replace(/[\r\n]+/g, ' ')
 }
 
-function escapeXmlContent(value: string): string {
+export function escapeXmlContent(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 

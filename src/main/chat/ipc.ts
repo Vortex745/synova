@@ -201,7 +201,6 @@ export function registerChatIpc(
   memoryHooks: ChatMemoryHooks = {}
 ): {
   flushToRenderer: (win: BrowserWindow) => void
-  notifyMemoryUpdated: () => void
   getMcpRuntimeStatus: () => McpRuntimeStatus
   notifyMcpUpdated: () => Promise<boolean>
   notifySkillsUpdated: () => Promise<boolean>
@@ -211,7 +210,6 @@ export function registerChatIpc(
   const pendingTaskEvents: ChatTaskEvent[] = []
   const pendingCompactions: ChatCompactionEvent[] = []
   let rendererLoaded = false
-  let memoryDirty = false
   let mcpDirty = false
   let skillsDirty = false
   let activeRouter: Router | null = null
@@ -385,8 +383,8 @@ export function registerChatIpc(
           : (getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined)
     const uiBlocksEnabled = getUiBlocksEnabledSetting(db)
     const customSystemPrompt = getSystemPromptSetting(db)
-    // 建 Router 前先清脏标记，若创建期间有新的 memory_write、mcp 或 skills 修改会重新置 true，留待下次空闲发送前重建
-    memoryDirty = false
+    // 建 Router 前先清脏标记，若创建期间有新的 mcp 或 skills 修改会重新置 true，留待下次空闲发送前重建；
+    // 长期记忆按会话冻结（仅在新建/切换会话或重启时读取新快照），避免中途重建破坏 KV 前缀缓存
     mcpDirty = false
     skillsDirty = false
     const router = await createRouter({
@@ -438,12 +436,11 @@ export function registerChatIpc(
     }
     memoryHooks.onUserMessage?.()
     let router = await getRouter()
-    // 切换开关、记忆落盘、MCP 或 Skills 配置更新时 Router 忙碌：等空闲后的下一次发送先重建以应用最新状态
+    // 切换开关、MCP 或 Skills 配置更新时 Router 忙碌：等空闲后的下一次发送先重建以应用最新状态（长期记忆会话内冻结，不触发中途重建）
     if (
       router.isIdle() &&
       (routerUiBlocksEnabled !== getUiBlocksEnabledSetting(db) ||
         routerSystemPrompt !== getSystemPromptSetting(db) ||
-        memoryDirty ||
         mcpDirty ||
         skillsDirty)
     ) {
@@ -764,10 +761,6 @@ export function registerChatIpc(
     await getRouter().catch((err) => chatLog.error('router rebuild failed:', err))
     return true
   }
-  const notifyMemoryUpdated = (): void => {
-    memoryDirty = true
-    void rebuildIdleRouter()
-  }
   const notifyMcpUpdated = async (): Promise<boolean> => {
     mcpDirty = true
     return rebuildIdleRouter()
@@ -780,7 +773,6 @@ export function registerChatIpc(
     activeRouter?.getMcpRuntimeStatus() ?? { activeToolNames: [], errors: {} }
 
   return {
-    notifyMemoryUpdated,
     getMcpRuntimeStatus,
     notifyMcpUpdated,
     notifySkillsUpdated,

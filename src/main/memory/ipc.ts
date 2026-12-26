@@ -69,11 +69,8 @@ function parsePos(raw: string | undefined): {
   }
 }
 
-export function registerMemoryIpc(options: {
-  getWindow: () => BrowserWindow | null
-  onMemoryUpdated: () => void
-}): MemoryIpcController {
-  const { getWindow, onMemoryUpdated } = options
+export function registerMemoryIpc(options: { getWindow: () => BrowserWindow | null }): MemoryIpcController {
+  const { getWindow } = options
   const db = openDb()
   // 与 chat 同款目录与模式开关：fake 只用于离线验收（3s 延迟给 UI 留出可观测的整理中窗口）
   const agentDir = join(app.getPath('userData'), 'pi-agent')
@@ -119,7 +116,6 @@ export function registerMemoryIpc(options: {
       const result = await runConsolidation({ agentDir, client, model: MODEL_LLM })
       if (result.kind === 'ok') {
         sendToWindow(result.updatedAt ? { status: 'idle', updatedAt: result.updatedAt } : { status: 'idle' })
-        onMemoryUpdated()
       } else {
         sendToWindow({ status: 'idle' })
       }
@@ -156,7 +152,6 @@ export function registerMemoryIpc(options: {
 
   const notifyExternalWrite = (): void => {
     sendToWindow({ status: running ? 'summarizing' : 'idle' })
-    onMemoryUpdated()
   }
 
   ipcMain.handle(MEMORY_STATE_CHANNEL, (): MemoryState => state())
