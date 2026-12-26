@@ -1,5 +1,6 @@
 import { test } from 'vitest'
 import assert from 'node:assert/strict'
+import { DEFAULT_CHAT_INPUT_CAPABILITIES } from '../../../shared/protocol.ts'
 import { useChatStore, selectStreamingActive, groupPositions } from './chat-store.ts'
 
 function reset(): void {
@@ -17,6 +18,7 @@ function reset(): void {
     sendShortcut: 'enter',
     thinkingTier: 'low',
     availableTiers: ['low', 'high', 'max'],
+    inputCapabilities: DEFAULT_CHAT_INPUT_CAPABILITIES,
     setupNotice: null,
     notice: null,
   })
@@ -580,4 +582,111 @@ test('hydrateStatus populates availableTiers and chat status from main process a
   } finally {
     host.window = previous
   }
+})
+
+test('hydrateStatus stores inputCapabilities when provided and preserves prior value when omitted', async () => {
+  reset()
+  const visionCapabilities = {
+    modalities: ['text' as const, 'image' as const],
+    maxImagesPerMessage: 4,
+    maxImageBytes: 5 * 1024 * 1024,
+    maxTextFilesPerMessage: 3,
+    maxTextFileBytes: 64 * 1024,
+    modelName: 'gpt-4o',
+  }
+  let includeCapabilities = true
+  const api = {
+    getChatStatus: async () => ({
+      sessionId: 'sess-vision',
+      thinkingTier: 'high' as const,
+      availableTiers: ['low', 'high'] as const,
+      context: { tokens: 0, window: 128000, acpEnabled: false },
+      uiBlocksEnabled: true,
+      sendShortcut: 'enter' as const,
+      systemPrompt: '',
+      ...(includeCapabilities ? { inputCapabilities: visionCapabilities } : {}),
+    }),
+  }
+  const host = globalThis as unknown as { window?: unknown }
+  const previous = host.window
+  host.window = { api }
+  try {
+    await useChatStore.getState().hydrateStatus()
+    assert.deepEqual(useChatStore.getState().inputCapabilities, visionCapabilities)
+
+    includeCapabilities = false
+    await useChatStore.getState().hydrateStatus()
+    assert.deepEqual(useChatStore.getState().inputCapabilities, visionCapabilities)
+  } finally {
+    host.window = previous
+  }
+})
+
+test('sendMessage stores optimistic images/textFiles and forwards rich options to window.api.sendChatMessage', async () => {
+  reset()
+  const calls: Array<{
+    text: string
+    skillIds?: string[]
+    attachments?: unknown[]
+    options?: { imageIds?: string[]; textFiles?: unknown[] }
+  }> = []
+  const api = {
+    sendChatMessage: async (
+      text: string,
+      skillIds?: string[],
+      attachments?: unknown[],
+      options?: { imageIds?: string[]; textFiles?: unknown[] }
+    ) => {
+      calls.push({ text, skillIds, attachments, options })
+      return { messageId: 'server-1' }
+    },
+  }
+  const host = globalThis as unknown as { window?: unknown }
+  const previous = host.window
+  host.window = { api }
+  try {
+    const images = [{ mimeType: 'image/png', dataUrl: 'data:image/png;base64,AA==', fileName: 'shot.png' }]
+    const textFiles = [
+      { id: 'tf-1', fileName: 'notes.ts', byteSize: 24, lineCount: 2, content: 'const a = 1\nconst b = 2' },
+    ]
+    useChatStore.getState().sendMessage('', undefined, undefined, {
+      imageIds: ['img-1'],
+      images,
+      textFiles,
+    })
+
+    const state = useChatStore.getState()
+    assert.equal(state.timelineRefs.length, 1)
+    const ref = state.timelineRefs[0]
+    assert.equal(ref.kind, 'message')
+    const msg = state.messagesById[ref.id]
+    assert.equal(msg.role, 'user')
+    assert.equal(msg.content, '')
+    assert.deepEqual(msg.images, images)
+    assert.deepEqual(msg.textFiles, textFiles)
+
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].text, '')
+    assert.equal(calls[0].attachments, undefined)
+    assert.deepEqual(calls[0].options, { imageIds: ['img-1'], textFiles })
+  } finally {
+    host.window = previous
+  }
+})
+
+test('applyChatHistory restores images and textFiles on user messages', () => {
+  reset()
+  const images = [{ mimeType: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,BB==', fileName: 'photo.jpg' }]
+  const textFiles = [{ fileName: 'README.md', byteSize: 12, lineCount: 1, content: '# Hello world' }]
+  useChatStore.getState().applyChatHistory({
+    messages: [
+      { id: 'u-rich', role: 'user', content: '看图和文件', images, textFiles },
+      { id: 'u-plain', role: 'user', content: '普通消息', images: [], textFiles: [] },
+    ],
+  })
+  const state = useChatStore.getState()
+  assert.deepEqual(state.messagesById['u-rich']?.images, images)
+  assert.deepEqual(state.messagesById['u-rich']?.textFiles, textFiles)
+  assert.equal(state.messagesById['u-plain']?.images, undefined)
+  assert.equal(state.messagesById['u-plain']?.textFiles, undefined)
 })

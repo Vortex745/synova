@@ -171,6 +171,7 @@ interface KnowledgeUploadState {
   uploadsBySessionId: Record<string, SessionUploadItem[]>
   validationErrorBySessionId: Record<string, string | null>
   pickPdf: (sessionId: string | null) => void
+  registerPickedPdf: (sessionId: string | null, jobId: string, fileName: string) => void
   dropFiles: (sessionId: string | null, files: FileList) => void
   removeItem: (sessionId: string | null, jobId: string) => void
   retryItem: (sessionId: string | null, jobId: string) => void
@@ -272,6 +273,10 @@ export const useKnowledgeUploadStore = create<KnowledgeUploadState>((set, get) =
         .catch((err: unknown) => {
           recordInvokeFailure(sessionKey, 'PDF 文档', cleanError(err), 'pick')
         })
+    },
+    registerPickedPdf: (sessionId, jobId, fileName) => {
+      const sessionKey = resolveSessionKey(sessionId)
+      registerStartedJob(sessionKey, jobId, fileName || 'PDF 文档', 'pick')
     },
     dropFiles: (sessionId, files) => {
       const sessionKey = resolveSessionKey(sessionId)

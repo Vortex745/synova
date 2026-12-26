@@ -14,20 +14,26 @@ import {
   SessionManager,
   SettingsManager,
 } from '@earendil-works/pi-coding-agent'
-import type { Api, AssistantMessageEvent, Model, UserMessage } from '@earendil-works/pi-ai'
+import type { Api, AssistantMessageEvent, ImageContent, Model, UserMessage } from '@earendil-works/pi-ai'
 import { Type } from 'typebox'
-import type {
-  ChatCheckpointEvent,
-  ChatCheckpointState,
-  ChatChunkEvent,
-  ChatCompactionEvent,
-  ChatContextStatus,
-  ChatHistoryMessage,
-  ChatNoticeEvent,
-  ChatStopReason,
-  ChatStreamEvent,
-  ChatThinkingEvent,
-  ThinkingLevel,
+import {
+  CHAT_IMAGE_DEFAULT_MAX_PER_MESSAGE,
+  CHAT_IMAGE_MAX_BYTES,
+  CHAT_TEXT_FILE_MAX_BYTES,
+  CHAT_TEXT_FILE_MAX_PER_MESSAGE,
+  type ChatCheckpointEvent,
+  type ChatCheckpointState,
+  type ChatChunkEvent,
+  type ChatCompactionEvent,
+  type ChatContextStatus,
+  type ChatHistoryMessage,
+  type ChatInputCapabilities,
+  type ChatInputModality,
+  type ChatNoticeEvent,
+  type ChatStopReason,
+  type ChatStreamEvent,
+  type ChatThinkingEvent,
+  type ThinkingLevel,
 } from '../../shared/protocol.ts'
 import {
   buildStructuredSystemPrompt,
@@ -38,6 +44,7 @@ import {
   formatResponsePersonalization,
   formatToolDisplay,
   hasModelConfig,
+  imagesOf,
   loadAppExtensions,
   MANUAL_COMPRESS_INSTRUCTION,
   MANUAL_COMPRESS_PREFIX,
@@ -109,6 +116,8 @@ export interface RouterOptions {
   /** 启动恢复：按 id 精确续接会话（db 记录的当前会话）；文件未命中（被删等）回落 continueRecent */
   resumeSessionId?: string
   fakeStreamDelayMs?: number
+  /** fake 模式：模型声明的输入模态，缺省支持 ['text', 'image']（SUPER_AGENT_FAKE_IMAGE_INPUT=0 时仅 ['text']） */
+  fakeInputModalities?: ChatInputModality[]
   /** real 模式：settings 键 router.model 的值（"provider/model-id"），缺省取第一个可用模型 */
   realModelId?: string
   /** 全局思考档位（app.db settings）；缺省 off，避免 SDK 默认的 medium 悄悄打开思考 */
@@ -150,7 +159,9 @@ export interface ThinkingStatus {
 }
 
 export interface Router {
-  send: (text: string) => Promise<string>
+  send: (text: string, images?: ImageContent[]) => Promise<string>
+  /** 当前模型声明的输入模态与富输入限制（供 UI 门控图片入口与前端提示） */
+  getInputCapabilities: () => ChatInputCapabilities
   /** 用户叫停当前 run：无活跃 run 时 no-op；被叫停的消息以 stopReason='aborted' 终结（非 error），缓冲照常泵出 */
   stopRun: () => Promise<void>
   /** 重新生成：把最后一条 user 原文经 send 路径重发一次，返回新 assistant messageId；忙碌或无可重发时抛错 */
@@ -284,17 +295,25 @@ const COMPACTION_SUMMARY_MARKER = 'The conversation history before this point wa
 interface BufferedItem {
   id: string
   text: string
+  images?: ImageContent[]
 }
 
-// 单条直投原文（保持既有行为）；多条才拼信封，一次 LLM 调用覆盖全部
-function mergeBufferItems(items: BufferedItem[]): string {
-  if (items.length === 1) return items[0]!.text
-  return items
-    .map((item) => {
-      const marker = item.text.startsWith(TASK_REPORT_PREFIX) ? TASK_EVENT_ENVELOPE_MARKER : USER_ENVELOPE_MARKER
-      return `${marker}\n${item.text}`
-    })
-    .join('\n')
+// 单条直投原文（保持既有行为）；多条才拼信封，一次 LLM 调用覆盖全部，图片按入队顺序合并
+function mergeBufferItems(items: BufferedItem[]): { text: string; images?: ImageContent[] } {
+  const images: ImageContent[] = []
+  for (const item of items) {
+    if (item.images && item.images.length > 0) images.push(...item.images)
+  }
+  const text =
+    items.length === 1
+      ? items[0]!.text
+      : items
+          .map((item) => {
+            const marker = item.text.startsWith(TASK_REPORT_PREFIX) ? TASK_EVENT_ENVELOPE_MARKER : USER_ENVELOPE_MARKER
+            return `${marker}\n${item.text}`
+          })
+          .join('\n')
+  return images.length > 0 ? { text, images } : { text }
 }
 
 // 记忆探针意图：支撑无网络离线单测与 CDP 验收（排在通用意图之前，避免写入内容/检索词撞上其他关键词）
@@ -343,8 +362,11 @@ function scriptedTurn(messages: { role: string; content: unknown }[], skillProbe
   if (last && last.role === 'toolResult') {
     return { kind: 'text', text: `已收到任务回执：${textOf(last)}` }
   }
-  const userTexts = messages.filter((m) => m.role === 'user').map(textOf)
+  const userMessages = messages.filter((m) => m.role === 'user')
+  const userTexts = userMessages.map(textOf)
+  const lastUserMsg = userMessages.at(-1)
   const lastUser = userTexts.at(-1) ?? ''
+  const imageCount = lastUserMsg ? imagesOf(lastUserMsg).length : 0
   const extractedLastUser = extractUserMetaBlocks(lastUser)
   const cleanLastUser = extractedLastUser.text
   const attachedDocId = extractedLastUser.attachments.at(-1)?.docId
@@ -449,6 +471,16 @@ function scriptedTurn(messages: { role: string; content: unknown }[], skillProbe
   if (UI_DEMO_PATTERN.test(cleanLastUser)) {
     return { kind: 'text', text: UI_DEMO_REPLY }
   }
+  if (imageCount > 0) {
+    const text = cleanLastUser ? `OK: [收到 ${imageCount} 张图片] ${lastUser}` : `OK: [收到 ${imageCount} 张图片]`
+    return { kind: 'text', text }
+  }
+  if (extractedLastUser.textFiles.length > 0 && cleanLastUser === '') {
+    return {
+      kind: 'text',
+      text: `OK: [收到 ${extractedLastUser.textFiles.length} 个文件] ${extractedLastUser.textFiles.map((f) => f.fileName).join(', ')}`,
+    }
+  }
   const hadAssistantReply = messages.some((m) => m.role === 'assistant')
   // 压缩后上下文的首条 user 是压缩摘要回执（非真实发言，且回显含压缩前全文）：
   // "首轮"已被摘要取代，不再引用，否则回复会把压缩前内容原样带回
@@ -464,7 +496,8 @@ async function createFakeModelRuntime(
   fakeStreamDelayMs: number,
   thinkingLevel: ThinkingLevel,
   onLLMCall: () => void,
-  skillProbeCommand?: string
+  skillProbeCommand?: string,
+  fakeInputModalities: ChatInputModality[] = ['text', 'image']
 ): Promise<ModelRuntime> {
   const modelRuntime = await ModelRuntime.create({ modelsPath: null })
   modelRuntime.registerProvider('fake', {
@@ -487,7 +520,7 @@ async function createFakeModelRuntime(
         context,
       })
     },
-    models: [fakeChatModelConfig('scripted-1', 'Scripted', true)],
+    models: [fakeChatModelConfig('scripted-1', 'Scripted', true, fakeInputModalities)],
   })
   return modelRuntime
 }
@@ -918,13 +951,16 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
     const skillProbeCommand = agentDir
       ? `cat ${join(agentDir, 'skills', SKILL_PROBE_DIR, 'SKILL.md').replace(/\\/g, '/')}`
       : undefined
+    const fakeInputModalities: ChatInputModality[] =
+      options.fakeInputModalities ?? (process.env.SUPER_AGENT_FAKE_IMAGE_INPUT === '0' ? ['text'] : ['text', 'image'])
     const modelRuntime = await createFakeModelRuntime(
       options.fakeStreamDelayMs ?? 0,
       thinkingLevel,
       () => {
         llmCalls++
       },
-      skillProbeCommand
+      skillProbeCommand,
+      fakeInputModalities
     )
     const model = modelRuntime.getModel('fake', 'scripted-1')
     if (!model) throw new Error('fake model scripted-1 not registered')
@@ -1177,17 +1213,34 @@ class RouterLoop implements Router {
     this.unsubscribe = deps.session.subscribe((event: AgentSessionEvent) => this.onEvent(event))
   }
 
-  async send(text: string): Promise<string> {
+  async send(text: string, images?: ImageContent[]): Promise<string> {
     if (this.disposed) throw new Error('router disposed')
     const id = randomUUID()
+    const normalizedImages = images && images.length > 0 ? images : undefined
     if (this.runActive || this.compacting || this.pendingBuffer.length > 0) {
       // 忙碌（run 进行中 / 压缩中 / 已有排队）：入攒批缓冲，等 agent_settled 后合并为一次注入。
       // 不走 followUp：它逐条开回合（多次 LLM 调用），且空闲时静默吞消息、顺序依赖队列 FIFO。
-      this.pendingBuffer.push({ id, text })
+      this.pendingBuffer.push({ id, text, ...(normalizedImages ? { images: normalizedImages } : {}) })
     } else {
-      this.startRun(text, [id])
+      this.startRun(text, [id], normalizedImages)
     }
     return id
+  }
+
+  getInputCapabilities(): ChatInputCapabilities {
+    const model = this.deps.session.model
+    const rawModalities = model?.input?.filter((m): m is ChatInputModality => m === 'text' || m === 'image')
+    const modalities: ChatInputModality[] =
+      rawModalities && rawModalities.length > 0 ? [...new Set(rawModalities)] : ['text']
+    const modelName = model?.name || model?.id
+    return {
+      modalities,
+      maxImagesPerMessage: model?.inputLimits?.images?.maxPerMessage ?? CHAT_IMAGE_DEFAULT_MAX_PER_MESSAGE,
+      maxImageBytes: CHAT_IMAGE_MAX_BYTES,
+      maxTextFilesPerMessage: CHAT_TEXT_FILE_MAX_PER_MESSAGE,
+      maxTextFileBytes: CHAT_TEXT_FILE_MAX_BYTES,
+      ...(modelName ? { modelName } : {}),
+    }
   }
 
   // 用户叫停：空闲时 no-op（不置位、不 abort，避免污染后续 run）；活跃时置位并 abort，
@@ -1218,7 +1271,8 @@ class RouterLoop implements Router {
     const branchFromId = lastUser.parentId
     if (branchFromId === null) this.deps.session.sessionManager.resetLeaf()
     else this.deps.session.sessionManager.branch(branchFromId)
-    return this.send(textOf(lastUser.message))
+    const images = imagesOf(lastUser.message)
+    return this.send(textOf(lastUser.message), images.length > 0 ? images : undefined)
   }
 
   getCheckpoint(): ChatCheckpointState | null {
@@ -1244,7 +1298,7 @@ class RouterLoop implements Router {
       if (plan.lastUserParentId === null) sm.resetLeaf()
       else sm.branch(plan.lastUserParentId)
       this.deps.session.refreshContext()
-      return this.send(plan.lastUserText)
+      return this.send(plan.lastUserText, plan.lastUserImages)
     }
     if (plan.omittedEntryIds.length > 0) {
       this.deps.session.refreshContext()
@@ -1349,7 +1403,7 @@ class RouterLoop implements Router {
     }
   }
 
-  private startRun(text: string, ids: string[]): void {
+  private startRun(text: string, ids: string[], images?: ImageContent[]): void {
     this.runActive = true
     this.currentIds = ids
     this.errorSeen = null
@@ -1359,7 +1413,10 @@ class RouterLoop implements Router {
     this.abortedPartialChars = 0
     this.deps.onCheckpoint?.({ checkpoint: null })
     try {
-      const run = this.deps.session.prompt(text, { expandPromptTemplates: false })
+      const run = this.deps.session.prompt(
+        text,
+        images && images.length > 0 ? { expandPromptTemplates: false, images } : { expandPromptTemplates: false }
+      )
       void run.then(
         () => {},
         (err: unknown) => this.failRun(err)
@@ -1635,9 +1692,11 @@ class RouterLoop implements Router {
   private pump(): void {
     if (this.disposed || this.runActive || this.compacting || this.pendingBuffer.length === 0) return
     const items = this.pendingBuffer.splice(0)
+    const merged = mergeBufferItems(items)
     this.startRun(
-      mergeBufferItems(items),
-      items.map((item) => item.id)
+      merged.text,
+      items.map((item) => item.id),
+      merged.images
     )
   }
 
@@ -1708,7 +1767,8 @@ function contentLength(content: unknown): number {
   let total = 0
   for (const part of content) {
     const block = part as { type?: string; text?: string; thinking?: string; arguments?: unknown }
-    if (typeof block.text === 'string') total += block.text.length
+    if (block.type === 'image') total += 4000
+    else if (typeof block.text === 'string') total += block.text.length
     else if (typeof block.thinking === 'string') total += block.thinking.length
     else if (block.arguments !== undefined) total += JSON.stringify(block.arguments).length
     else total += 32

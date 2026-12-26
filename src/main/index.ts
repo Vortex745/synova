@@ -120,14 +120,6 @@ void app
     // pi 只在 createAgentSession 时读 models.json，而 registerChatIpc 注册即建 Router：
     // seed 必须先于它落盘，否则 real 是唯一模式时首启会拿着空 provider 起会话
     ensurePiProviderSeed(db, join(userData, 'pi-agent'))
-    let memoryIpc: ReturnType<typeof registerMemoryIpc> | null = null
-    chatIpc = registerChatIpc(() => mainWin, {
-      onTurnSettled: () => memoryIpc?.scheduleIdle(),
-      onMemoryChanged: () => memoryIpc?.notifyExternalWrite(),
-      onSessionBoundary: () => memoryIpc?.triggerBackground(),
-      onSessionDeleted: () => memoryIpc?.cancelIdle(),
-      onUserMessage: () => memoryIpc?.cancelIdle(),
-    })
     const ragWorkRoot = join(userData, 'rag-work')
     const ragService = createRagService({
       db,
@@ -136,6 +128,20 @@ void app
       agentDir: join(userData, 'pi-agent'),
       logFilePath,
     })
+    let memoryIpc: ReturnType<typeof registerMemoryIpc> | null = null
+    chatIpc = registerChatIpc(
+      () => mainWin,
+      {
+        onTurnSettled: () => memoryIpc?.scheduleIdle(),
+        onMemoryChanged: () => memoryIpc?.notifyExternalWrite(),
+        onSessionBoundary: () => memoryIpc?.triggerBackground(),
+        onSessionDeleted: () => memoryIpc?.cancelIdle(),
+        onUserMessage: () => memoryIpc?.cancelIdle(),
+      },
+      {
+        enqueuePdfImport: (filePath, sessionId) => ragService.enqueueImport(filePath, sessionId),
+      }
+    )
     registerKnowledgeUploadIpc(() => mainWin, ragService)
     const adminPort = Number(process.env.SYNOVA_ADMIN_PORT ?? ADMIN_PORT_DEFAULT)
     startAdminServer({

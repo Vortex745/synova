@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
+import { CHAT_IMAGE_MAX_BYTES, CHAT_TEXT_FILE_MAX_BYTES } from '../shared/protocol.ts'
 import {
+  chatPickAttachmentRequestSchema,
+  chatReadTextFileRequestSchema,
   chatSendRequestSchema,
   chatSetThinkingTierRequestSchema,
+  chatStageImageRequestSchema,
+  chatUnstageImageRequestSchema,
   memoryReadTopicRequestSchema,
   memorySetPinnedRequestSchema,
   parseIpcRequest,
@@ -71,4 +76,95 @@ test('memory read topic request trims name and rejects blank or non-string paylo
   assert.throws(() => parseIpcRequest(memoryReadTopicRequestSchema, 'memory:read-topic', { name: '   ' }))
   assert.throws(() => parseIpcRequest(memoryReadTopicRequestSchema, 'memory:read-topic', {}))
   assert.throws(() => parseIpcRequest(memoryReadTopicRequestSchema, 'memory:read-topic', { name: 123 }))
+})
+
+test('chat:send allows empty text when imageIds or textFiles are provided, and rejects empty payload otherwise', () => {
+  assert.throws(() => parseIpcRequest(chatSendRequestSchema, 'chat:send', { text: '' }), /invalid chat:send request/)
+  assert.throws(
+    () => parseIpcRequest(chatSendRequestSchema, 'chat:send', { text: '', imageIds: [], textFiles: [] }),
+    /invalid chat:send request/
+  )
+
+  const withImage = parseIpcRequest(chatSendRequestSchema, 'chat:send', {
+    text: '',
+    imageIds: ['  img-1  '],
+  })
+  assert.deepEqual(withImage, { text: '', imageIds: ['img-1'] })
+
+  const textFile = {
+    id: 'tf-1',
+    fileName: 'notes.md',
+    byteSize: 12,
+    lineCount: 2,
+    content: 'hello\nworld',
+  }
+  const withTextFile = parseIpcRequest(chatSendRequestSchema, 'chat:send', {
+    text: '',
+    textFiles: [textFile],
+  })
+  assert.deepEqual(withTextFile, { text: '', textFiles: [textFile] })
+
+  assert.throws(() =>
+    parseIpcRequest(chatSendRequestSchema, 'chat:send', {
+      text: '',
+      textFiles: [{ ...textFile, byteSize: CHAT_TEXT_FILE_MAX_BYTES + 1 }],
+    })
+  )
+})
+
+test('chat:stage-image validates path and bytes discriminated union variants', () => {
+  assert.deepEqual(
+    parseIpcRequest(chatStageImageRequestSchema, 'chat:stage-image', {
+      kind: 'path',
+      filePath: '  /tmp/cat.png  ',
+      sessionId: '  s1  ',
+    }),
+    { kind: 'path', filePath: '/tmp/cat.png', sessionId: 's1' }
+  )
+  assert.throws(() =>
+    parseIpcRequest(chatStageImageRequestSchema, 'chat:stage-image', { kind: 'path', filePath: '  ' })
+  )
+
+  const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+  const parsedBytes = parseIpcRequest(chatStageImageRequestSchema, 'chat:stage-image', {
+    kind: 'bytes',
+    bytes,
+    mimeType: 'image/png',
+    fileName: 'clip.png',
+    sessionId: 's1',
+  })
+  assert.equal(parsedBytes.kind, 'bytes')
+  assert.equal(parsedBytes.bytes, bytes)
+
+  assert.throws(() =>
+    parseIpcRequest(chatStageImageRequestSchema, 'chat:stage-image', {
+      kind: 'bytes',
+      bytes: new Uint8Array(0),
+    })
+  )
+  assert.throws(() =>
+    parseIpcRequest(chatStageImageRequestSchema, 'chat:stage-image', {
+      kind: 'bytes',
+      bytes: new Uint8Array(CHAT_IMAGE_MAX_BYTES + 1),
+    })
+  )
+})
+
+test('chat:read-text-file, chat:unstage-image, and chat:pick-attachment validate boundaries', () => {
+  assert.deepEqual(
+    parseIpcRequest(chatReadTextFileRequestSchema, 'chat:read-text-file', { filePath: '  src/app.ts  ' }),
+    { filePath: 'src/app.ts' }
+  )
+  assert.throws(() => parseIpcRequest(chatReadTextFileRequestSchema, 'chat:read-text-file', { filePath: '   ' }))
+
+  assert.deepEqual(
+    parseIpcRequest(chatUnstageImageRequestSchema, 'chat:unstage-image', { id: '  img-1  ', sessionId: '  s1  ' }),
+    { id: 'img-1', sessionId: 's1' }
+  )
+  assert.deepEqual(parseIpcRequest(chatUnstageImageRequestSchema, 'chat:unstage-image', {}), {})
+
+  assert.equal(parseIpcRequest(chatPickAttachmentRequestSchema, 'chat:pick-attachment', undefined), undefined)
+  assert.deepEqual(parseIpcRequest(chatPickAttachmentRequestSchema, 'chat:pick-attachment', { sessionId: '  s1  ' }), {
+    sessionId: 's1',
+  })
 })

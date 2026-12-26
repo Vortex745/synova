@@ -9,6 +9,100 @@ export const CHAT_UI_CHANNEL = 'chat:ui'
 
 export type ChatUiEvent = UiBlockResult & { messageId: string }
 
+export const CHAT_INPUT_MODALITIES = ['text', 'image'] as const
+export type ChatInputModality = (typeof CHAT_INPUT_MODALITIES)[number]
+
+export const CHAT_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
+export type ChatImageMimeType = (typeof CHAT_IMAGE_MIME_TYPES)[number]
+
+export const CHAT_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+export const CHAT_IMAGE_DEFAULT_MAX_PER_MESSAGE = 5
+export const CHAT_TEXT_FILE_MAX_BYTES = 128 * 1024
+export const CHAT_TEXT_FILE_MAX_PER_MESSAGE = 5
+export const CHAT_LARGE_PASTE_CHAR_THRESHOLD = 2000
+export const CHAT_LARGE_PASTE_LINE_THRESHOLD = 30
+export const CHAT_LARGE_PASTE_MAX_CHARS = 100_000
+
+export const CHAT_STAGE_IMAGE_CHANNEL = 'chat:stage-image'
+export const CHAT_UNSTAGE_IMAGE_CHANNEL = 'chat:unstage-image'
+export const CHAT_READ_TEXT_FILE_CHANNEL = 'chat:read-text-file'
+export const CHAT_PICK_ATTACHMENT_CHANNEL = 'chat:pick-attachment'
+
+export interface ChatInputCapabilities {
+  modalities: ChatInputModality[]
+  maxImagesPerMessage: number
+  maxImageBytes: number
+  maxTextFilesPerMessage: number
+  maxTextFileBytes: number
+  modelName?: string
+}
+
+export const DEFAULT_CHAT_INPUT_CAPABILITIES: ChatInputCapabilities = {
+  modalities: ['text'],
+  maxImagesPerMessage: CHAT_IMAGE_DEFAULT_MAX_PER_MESSAGE,
+  maxImageBytes: CHAT_IMAGE_MAX_BYTES,
+  maxTextFilesPerMessage: CHAT_TEXT_FILE_MAX_PER_MESSAGE,
+  maxTextFileBytes: CHAT_TEXT_FILE_MAX_BYTES,
+}
+
+export interface StagedImagePreview {
+  id: string
+  fileName: string
+  mimeType: ChatImageMimeType
+  byteSize: number
+  width: number
+  height: number
+  thumbnailDataUrl: string
+}
+
+export interface ChatImageAttachment {
+  mimeType: string
+  dataUrl: string
+  fileName?: string
+}
+
+export interface ChatTextFileAttachment {
+  id: string
+  fileName: string
+  byteSize: number
+  lineCount: number
+  content: string
+}
+
+export interface ChatTextFileSummary {
+  fileName: string
+  byteSize: number
+  lineCount: number
+  content: string
+}
+
+export type ChatStageImageRequest =
+  | { kind: 'path'; filePath: string; sessionId?: string }
+  | { kind: 'bytes'; bytes: Uint8Array; mimeType?: string; fileName?: string; sessionId?: string }
+
+export interface ChatUnstageImageRequest {
+  id?: string
+  sessionId?: string
+}
+
+export interface ChatReadTextFileRequest {
+  filePath: string
+}
+
+export interface ChatPickAttachmentRequest {
+  sessionId?: string
+}
+
+export type PickedAttachmentItem =
+  | { kind: 'pdf'; jobId: string; fileName: string; sessionId?: string }
+  | { kind: 'image'; image: StagedImagePreview }
+  | { kind: 'text-file'; file: ChatTextFileAttachment }
+
+export interface ChatPickAttachmentResponse {
+  items: PickedAttachmentItem[]
+  errors?: string[]
+}
+
 export interface ChatPdfAttachment {
   docId: string
   fileName: string
@@ -20,6 +114,8 @@ export interface ChatSendRequest {
   text: string
   skillIds?: string[]
   attachments?: ChatPdfAttachment[]
+  imageIds?: string[]
+  textFiles?: ChatTextFileAttachment[]
 }
 
 export interface ChatSendResponse {
@@ -151,6 +247,9 @@ export interface ChatHistoryMessage {
   attachments?: ChatPdfAttachment[]
   // 用户消息显式引用的技能名（从 <skill name="..."> 恢复，用于在气泡内按行内胶囊还原展示）
   skills?: string[]
+  // 用户消息附带的多模态图片与纯文本/代码文件
+  images?: ChatImageAttachment[]
+  textFiles?: ChatTextFileSummary[]
 }
 
 export interface ChatHistoryEvent {
@@ -287,6 +386,7 @@ export interface ChatStatusResponse {
   sendShortcut: SendShortcut
   systemPrompt: string
   checkpoint?: ChatCheckpointState | null
+  inputCapabilities?: ChatInputCapabilities
 }
 
 export interface ChatSetSystemPromptRequest {
@@ -337,7 +437,22 @@ export interface ChatThinkingEvent {
 }
 
 export interface ChatApi {
-  sendChatMessage: (text: string, skillIds?: string[], attachments?: ChatPdfAttachment[]) => Promise<ChatSendResponse>
+  sendChatMessage: (
+    text: string,
+    skillIds?: string[],
+    attachments?: ChatPdfAttachment[],
+    options?: { imageIds?: string[]; textFiles?: ChatTextFileAttachment[] }
+  ) => Promise<ChatSendResponse>
+  stageImagePath: (file: File, sessionId?: string) => Promise<StagedImagePreview>
+  stageImageBytes: (
+    bytes: Uint8Array,
+    mimeType?: string,
+    fileName?: string,
+    sessionId?: string
+  ) => Promise<StagedImagePreview>
+  unstageImage: (request: ChatUnstageImageRequest) => Promise<void>
+  readTextFileAttachment: (file: File) => Promise<ChatTextFileAttachment>
+  pickChatAttachments: (sessionId?: string) => Promise<ChatPickAttachmentResponse>
   getChatStatus: () => Promise<ChatStatusResponse>
   setThinkingTier: (tier: ThinkingTier) => Promise<ChatSetThinkingTierResponse>
   setUiBlocksEnabled: (enabled: boolean) => Promise<ChatSetUiEnabledResponse>

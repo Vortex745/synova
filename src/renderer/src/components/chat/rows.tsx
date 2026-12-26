@@ -18,6 +18,7 @@ import { AgentProgress } from '@/components/agents/loading-states/agent-progress
 import { useChatStore, timelineKey, type GroupPos, type TaskLine } from '@/stores/chat-store'
 import type { TimelineRef } from '@/stores/chat-store'
 import { Markdown } from '@/components/chat/markdown'
+import { MessageImageGrid, MessageTextFileCard, type AttachmentPreviewTarget } from '@/components/chat/attachment-cards'
 import { MessagePdfCard } from '@/components/chat/pdf-upload-card'
 import { RoseFigure } from '@/components/chat/rose-figure'
 import { parseUserMessageSegments } from '@/components/chat/skill-slash'
@@ -189,7 +190,15 @@ export function CheckpointBar() {
   )
 }
 
-function MessageRow({ id, isLastAssistant }: { id: string; isLastAssistant: boolean }) {
+function MessageRow({
+  id,
+  isLastAssistant,
+  onPreviewAttachment,
+}: {
+  id: string
+  isLastAssistant: boolean
+  onPreviewAttachment?: (target: AttachmentPreviewTarget) => void
+}) {
   const message = useChatStore((s) => s.messagesById[id])
   const checkpoint = useChatStore((s) => (isLastAssistant ? s.checkpoint : null))
   const streamIdle = useStreamIdle(id)
@@ -345,6 +354,22 @@ function MessageRow({ id, isLastAssistant }: { id: string; isLastAssistant: bool
     const segments = parseUserMessageSegments(message.content, message.skills)
     return (
       <div className="chat-message-row flex w-full flex-col items-end gap-1.5" data-test="message-user">
+        {message.images && message.images.length > 0 && (
+          <div className="max-w-[min(560px,82%)]">
+            <MessageImageGrid images={message.images} onPreview={(target) => onPreviewAttachment?.(target)} />
+          </div>
+        )}
+        {message.textFiles && message.textFiles.length > 0 && (
+          <div className="flex max-w-[min(560px,82%)] flex-wrap justify-end gap-2" data-test="message-text-file-list">
+            {message.textFiles.map((file, index) => (
+              <MessageTextFileCard
+                key={`${index}:${file.fileName}:${file.byteSize}`}
+                file={file}
+                onPreview={(target) => onPreviewAttachment?.(target)}
+              />
+            ))}
+          </div>
+        )}
         {message.attachments && message.attachments.length > 0 && (
           <div className="flex max-w-[min(560px,82%)] flex-wrap justify-end gap-2" data-test="message-pdf-list">
             {message.attachments.map((attachment) => (
@@ -352,32 +377,34 @@ function MessageRow({ id, isLastAssistant }: { id: string; isLastAssistant: bool
             ))}
           </div>
         )}
-        <Message from="user" className="w-full" labels={{ user: '用户消息', assistant: '助手消息' }}>
-          <div ref={bubbleRef} className="flex w-full justify-end" {...pressHandlers}>
-            <MessageBubble variant="solid" align="end">
-              <MessageBubbleContent className="max-w-[min(560px,82%)] text-pretty [overflow-wrap:anywhere] whitespace-pre-wrap">
-                {segments.map((segment, index) =>
-                  segment.kind === 'skill' ? (
-                    <span
-                      key={`skill-${index}-${segment.name}`}
-                      data-skill-chip="true"
-                      data-skill-id={`name:${segment.name}`}
-                      data-skill-name={segment.name}
-                      data-test={`message-skill-chip-${segment.name}`}
-                      tabIndex={0}
-                      className="skill-chip skill-chip-on-primary"
-                    >
-                      <Puzzle className="size-3.5 shrink-0" aria-hidden="true" />
-                      <span className="skill-chip-label">{segment.name}</span>
-                    </span>
-                  ) : (
-                    <span key={`text-${index}`}>{keepPairs(segment.text)}</span>
-                  )
-                )}
-              </MessageBubbleContent>
-            </MessageBubble>
-          </div>
-        </Message>
+        {message.content.length > 0 && (
+          <Message from="user" className="w-full" labels={{ user: '用户消息', assistant: '助手消息' }}>
+            <div ref={bubbleRef} className="flex w-full justify-end" {...pressHandlers}>
+              <MessageBubble variant="solid" align="end">
+                <MessageBubbleContent className="max-w-[min(560px,82%)] text-pretty [overflow-wrap:anywhere] whitespace-pre-wrap">
+                  {segments.map((segment, index) =>
+                    segment.kind === 'skill' ? (
+                      <span
+                        key={`skill-${index}-${segment.name}`}
+                        data-skill-chip="true"
+                        data-skill-id={`name:${segment.name}`}
+                        data-skill-name={segment.name}
+                        data-test={`message-skill-chip-${segment.name}`}
+                        tabIndex={0}
+                        className="skill-chip skill-chip-on-primary"
+                      >
+                        <Puzzle className="size-3.5 shrink-0" aria-hidden="true" />
+                        <span className="skill-chip-label">{segment.name}</span>
+                      </span>
+                    ) : (
+                      <span key={`text-${index}`}>{keepPairs(segment.text)}</span>
+                    )
+                  )}
+                </MessageBubbleContent>
+              </MessageBubble>
+            </div>
+          </Message>
+        )}
       </div>
     )
   }
@@ -582,15 +609,18 @@ export const TimelineEntry = memo(function TimelineEntry({
   entry,
   groupPos,
   isLastAssistant,
+  onPreviewAttachment,
 }: {
   entry: Exclude<TimelineRef, { kind: 'task' | 'tool' }>
   groupPos: GroupPos
   isLastAssistant: boolean
+  onPreviewAttachment?: (target: AttachmentPreviewTarget) => void
 }) {
   const key = timelineKey(entry)
   let inner: ReactNode
-  if (entry.kind === 'message') inner = <MessageRow id={entry.id} isLastAssistant={isLastAssistant} />
-  else if (entry.kind === 'thinking') inner = <ThinkingBlock thinkingKey={entry.key} />
+  if (entry.kind === 'message') {
+    inner = <MessageRow id={entry.id} isLastAssistant={isLastAssistant} onPreviewAttachment={onPreviewAttachment} />
+  } else if (entry.kind === 'thinking') inner = <ThinkingBlock thinkingKey={entry.key} />
   else inner = <CompactionRow seq={entry.seq} />
   return (
     <ThreadRow rowKey={key} data-gpos={groupPos ?? undefined}>

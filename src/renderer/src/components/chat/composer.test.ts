@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { shouldSubmitComposerKey, type ComposerKeyEvent } from './composer.tsx'
+import { extractPastedImageFiles, shouldSubmitComposerKey, type ComposerKeyEvent } from './composer.tsx'
 
 function keyEvent(overrides: Partial<ComposerKeyEvent> = {}): ComposerKeyEvent {
   return {
@@ -43,4 +43,32 @@ test('shouldSubmitComposerKey blocks submit while slash menu is open across shor
     )
     assert.equal(shouldSubmitComposerKey(keyEvent({ isComposing: true, slashMenuOpen: true }), shortcut), false)
   }
+})
+
+test('extractPastedImageFiles reads image files from clipboardData.files and falls back to items', () => {
+  const png = { name: 'a.png', type: 'image/png' } as unknown as File
+  const pdf = { name: 'doc.pdf', type: 'application/pdf' } as unknown as File
+  const webp = { name: 'b.webp', type: 'image/webp' } as unknown as File
+
+  assert.deepEqual(
+    extractPastedImageFiles({
+      files: [png, pdf] as unknown as FileList,
+      items: [] as unknown as DataTransferItemList,
+    }),
+    [png]
+  )
+
+  assert.deepEqual(
+    extractPastedImageFiles({
+      files: [] as unknown as FileList,
+      items: [
+        { kind: 'string', type: 'text/plain', getAsFile: () => null },
+        { kind: 'file', type: 'application/pdf', getAsFile: () => pdf },
+        { kind: 'file', type: 'image/webp', getAsFile: () => webp },
+      ] as unknown as DataTransferItemList,
+    }),
+    [webp]
+  )
+
+  assert.deepEqual(extractPastedImageFiles(null), [])
 })
