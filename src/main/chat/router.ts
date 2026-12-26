@@ -65,7 +65,7 @@ import {
 import { isAcpExtensionPath, loadAcpExtension, type AcpGuard } from './acp-extension.ts'
 import { loadAppMcpConfig } from './mcp-config.ts'
 import type { McpRuntimeStatus } from '../mcp/service.ts'
-import { readMemoryForContext } from '../memory/consolidator.ts'
+import { formatMemorySnapshotSection, readMemoryOverview, readMemorySnapshot } from '../memory/consolidator.ts'
 import { createLogger } from '../logger.ts'
 import { listTopics, readTopic, writeTopic } from '../memory/store.ts'
 import { searchTranscripts, type TranscriptSearchHit } from '../memory/transcript-search.ts'
@@ -136,7 +136,7 @@ export interface RouterOptions {
   onCheckpoint?: (event: ChatCheckpointEvent) => void
   /** 回合结束且缓冲清空进入真正空闲时回调（用于重置 10 分钟空闲记忆整理计时器） */
   onTurnSettled?: () => void
-  /** memory_write 落盘成功后回调（用于通知记忆 IPC 刷新 UI 与标记脏记忆） */
+  /** memory_write 落盘成功后回调（用于通知记忆 IPC 刷新设置页 UI，不触发会话内 Router 重建） */
   onMemoryChanged?: () => void
   /** ACP（billion-context-pi）只在 real 模式且提供 guard 时加载；缺省不加载 */
   acp?: AcpGuard
@@ -686,10 +686,11 @@ function createMemoryReadTool(agentDir: string) {
   return defineTool({
     name: 'memory_read',
     label: '读取记忆',
-    description: '读取长期记忆：不传 name 返回顶层 MEMORY.md 与专题目录；传 name 返回对应 memory/<name>.md 专题全文。',
-    promptSnippet: '读取长期记忆总览或指定专题文件',
+    description:
+      '按需读取长期记忆：不传 name 返回顶层 MEMORY.md 全文与完整专题目录；传 name 返回对应 memory/<name>.md 专题全文。',
+    promptSnippet: '按需读取长期记忆全文或指定专题文件',
     promptGuidelines: [
-      '预加载的 MEMORY.md 是长期记忆摘要与专题目录，直接遵守；涉及专题细节或需查证未写入 MEMORY.md 的历史原话时，先调 memory_read 或 search_transcripts，不要猜测。',
+      '长期记忆快照仅作历史参考而非必遵指令；独立任务直接忽略记忆，仅在需要专题细节或未收录历史原话时按需调用 memory_read 或 search_transcripts。',
     ],
     parameters: Type.Object({
       name: Type.Optional(Type.String({ description: '专题文件名，可带或不带 memory/ 前缀与 .md 后缀' })),
@@ -697,7 +698,7 @@ function createMemoryReadTool(agentDir: string) {
     execute: async (_toolCallId, params) => {
       try {
         if (!params.name || !params.name.trim()) {
-          const core = readMemoryForContext(agentDir)?.content ?? '（尚无 MEMORY.md）'
+          const core = readMemoryOverview(agentDir) ?? '（尚无 MEMORY.md）'
           const topics = listTopics(agentDir)
           const index =
             topics.length > 0 ? topics.map((t) => `- memory/${t.name}：${t.summary || t.name}`).join('\n') : '（无）'
@@ -711,14 +712,17 @@ function createMemoryReadTool(agentDir: string) {
   })
 }
 
-// memory_write：原子写入专题文件并同步更新 MEMORY.md 文末索引
+// memory_write：仅在用户明确要求记住/更新/纠正时写入专题文件并同步更新 MEMORY.md 文末索引
 function createMemoryWriteTool(agentDir: string, onMemoryChanged: (() => void) | undefined) {
   return defineTool({
     name: 'memory_write',
     label: '写入记忆',
-    description: '写入或更新中层记忆专题 memory/<name>.md，并同步更新 MEMORY.md 文末专题目录。单文件上限 16 KB。',
-    promptSnippet: '写入或更新长期记忆专题文件并同步目录',
-    promptGuidelines: ['用户明确要求记住或出现值得跨会话留存的规则/决定时，调用 memory_write 写入对应专题文件。'],
+    description:
+      '仅在用户明确要求记住、更新或纠正长期信息时，写入或更新专题 memory/<name>.md 并同步 MEMORY.md 目录。单文件上限 16 KB。',
+    promptSnippet: '按用户明确要求写入或更新长期记忆专题文件',
+    promptGuidelines: [
+      '仅在用户明确要求记住、更新或纠正长期信息时调用 memory_write，不得在普通对话中擅自写入；写入立即可落盘，长期记忆快照在下次新建或切换会话时刷新。',
+    ],
     parameters: Type.Object({
       name: Type.String({ description: '专题文件名（仅字母、数字、-、_，可省略 .md 后缀）' }),
       content: Type.String({ description: '专题 Markdown 全文' }),
@@ -773,10 +777,14 @@ function createSearchTranscriptsTool(agentDir: string) {
 export function buildRouterSystemPrompt(options: {
   tools?: readonly PromptToolContribution[]
   uiBlocksEnabled?: boolean
+  memorySection?: string
 }): string {
   const sections: Array<{ name: string; content: string }> = []
   if (options.uiBlocksEnabled !== false) {
     sections.push({ name: 'ui_blocks', content: UI_BLOCKS_PROMPT })
+  }
+  if (options.memorySection?.trim()) {
+    sections.push({ name: 'long_term_memory', content: options.memorySection })
   }
   return buildStructuredSystemPrompt({
     preamble: ROUTER_PREAMBLE,
@@ -804,12 +812,11 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
   } = options
   // 全局档位是唯一真相源：每次建会话都传，缺省 off。SDK 默认 medium 会在未设置时悄悄打开思考。
   const thinkingLevel = options.thinkingLevel ?? 'off'
-  // 上下文文件（AGENTS.md/CLAUDE.md 记忆）：agentDir + cwd 祖先链，pi 的 loadProjectContextFiles 显式加载，
-  // 无 agentDir 时不加载（空数组 → 系统提示词与原行为一致）
+  // 上下文文件（仅人工维护的 AGENTS.md/CLAUDE.md）：长期记忆绝不混入 <project_instructions>
   const contextFiles = agentDir ? loadProjectContextFiles({ cwd: cwd ?? process.cwd(), agentDir }) : []
-  // 长期记忆（MEMORY.md，启动整理产物）随上下文文件注入，读定语义与 AGENTS.md 一致：改动要等 Router 重建
-  const memoryFile = agentDir ? readMemoryForContext(agentDir) : undefined
-  if (memoryFile) contextFiles.push(memoryFile)
+  // 长期记忆（≤2000 字全局事实 + 专题目录）以独立低权威 <long_term_memory> 节在会话启动时冻结注入，保 KV 缓存不中途突变
+  const memorySnapshot = agentDir ? readMemorySnapshot(agentDir) : undefined
+  const memorySection = memorySnapshot ? formatMemorySnapshotSection(memorySnapshot) : undefined
   // 内置 exec 四件套仍被 noTools:'builtin' 排除；bash 作为显式注册的自定义工具放行（见 router.test.ts 的工具集契约）
   const sessionCwd = cwd ?? process.cwd()
   const customTools = [
@@ -830,6 +837,7 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
   const systemPrompt = buildRouterSystemPrompt({
     tools: customTools,
     uiBlocksEnabled: options.uiBlocksEnabled,
+    memorySection,
   })
   const appendSystemPrompt = formatResponsePersonalization(options.customSystemPrompt)
   let llmCalls = 0

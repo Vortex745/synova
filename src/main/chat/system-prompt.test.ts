@@ -349,7 +349,7 @@ describe('buildStructuredSystemPrompt and buildWorkerSystemPrompt', () => {
   })
 
   it('builds Worker prompt with Pi 4-tool guidelines, report_result contract, and conditional subagent footer', async () => {
-    const { buildWorkerSystemPrompt } = await import('../tasks/worker.ts')
+    const { buildWorkerSystemPrompt, loadWorkerContextFiles } = await import('../tasks/worker.ts')
     const base = buildWorkerSystemPrompt()
     assert.ok(base.includes('<tools>') && base.includes('</tools>'))
     assert.ok(base.includes('<rules>') && base.includes('</rules>'))
@@ -363,6 +363,21 @@ describe('buildStructuredSystemPrompt and buildWorkerSystemPrompt', () => {
 
     const withSubagent = buildWorkerSystemPrompt({ hasSubagent: true })
     assert.ok(withSubagent.includes('subagent'))
+
+    // Worker 隔离：只加载项目 AGENTS.md，绝不注入聊天长期记忆 MEMORY.md
+    const workerDir = mkdtempSync(join(tmpdir(), 'worker-context-isolation-'))
+    try {
+      const { writeFileSync } = await import('node:fs')
+      writeFileSync(join(workerDir, 'AGENTS.md'), 'WORKER-PROJECT-RULE', 'utf8')
+      writeFileSync(join(workerDir, 'MEMORY.md'), 'CHAT-MEMORY-MUST-NOT-LEAK-TO-WORKER', 'utf8')
+      const files = loadWorkerContextFiles(workerDir, workerDir)
+      const combined = files.map((f) => `${f.path}\n${f.content}`).join('\n')
+      assert.ok(combined.includes('WORKER-PROJECT-RULE'))
+      assert.ok(!combined.includes('CHAT-MEMORY-MUST-NOT-LEAK-TO-WORKER'))
+      assert.ok(!combined.includes('MEMORY.md'))
+    } finally {
+      rmSync(workerDir, { recursive: true, force: true })
+    }
   })
 })
 

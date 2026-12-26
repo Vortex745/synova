@@ -146,8 +146,8 @@ void app
     })
       .then((server) => adminLog.info(`后台网页: ${server.url}`))
       .catch((err) => adminLog.error('server start failed:', err))
-    // 记忆整理完成或专题写入后通知 chat：空闲立即热重建，忙碌置脏待下次空闲发送重建
-    memoryIpc = registerMemoryIpc({ getWindow: () => mainWin, onMemoryUpdated: chatIpc.notifyMemoryUpdated })
+    // 记忆整理完成或专题写入后仅刷新设置页 UI；当前会话保持冻结快照，新建/切换会话时生效
+    memoryIpc = registerMemoryIpc({ getWindow: () => mainWin })
     registerMcpIpc({
       agentDir: join(userData, 'pi-agent'),
       getRuntimeStatus: chatIpc.getMcpRuntimeStatus,

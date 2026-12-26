@@ -43,7 +43,6 @@ import {
 } from '../chat/pi-shared.ts'
 import { resolveSubagentExtension } from '../chat/subagent-extension.ts'
 import { appendPauseCheckpoint, sanitizeResumableTail, type ResumePlan } from '../chat/checkpoint.ts'
-import { readMemoryForContext } from '../memory/consolidator.ts'
 
 type AgentSession = Awaited<ReturnType<typeof createAgentSession>>['session']
 
@@ -236,14 +235,11 @@ export function loadWorkerSkills(taskDir: string, agentDir: string): LoadSkillsR
   })
 }
 
-// 显式加载 Worker 记忆（AGENTS.md/CLAUDE.md）：agentDir 全局 + 任务目录祖先链（pi 的 loadProjectContextFiles），
-// 再追加长期记忆 MEMORY.md（每个 Worker 会话按当前磁盘内容现读，天然取到最新整理产物）；
-// agentDir 缺省返回空（与技能加载同语义：无 agentDir 不加载记忆）
+// 显式加载 Worker 项目上下文（仅人工维护的 AGENTS.md/CLAUDE.md）：
+// 隔离后台任务不注入聊天长期记忆 MEMORY.md（参考 Hermes skip_memory），所需背景由 Router 经 dispatch_task prompt 显式传入。
 export function loadWorkerContextFiles(taskDir: string, agentDir?: string): Array<{ path: string; content: string }> {
   if (!agentDir) return []
-  const files = loadProjectContextFiles({ cwd: taskDir, agentDir })
-  const memory = readMemoryForContext(agentDir)
-  return memory ? [...files, memory] : files
+  return loadProjectContextFiles({ cwd: taskDir, agentDir })
 }
 
 // status=ok 的产物校验：每个路径必须存在、可读、是文件，且落在任务目录内。

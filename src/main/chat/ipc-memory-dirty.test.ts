@@ -57,8 +57,8 @@ function untilDone(messageId: string): Promise<void> {
   })
 }
 
-describe('chat ipc memoryDirty lazy rebuild and hooks', () => {
-  it('忙碌期 memory_write 置脏不重建当前回合，空闲后下次发送懒重建并加载新 MEMORY.md', async () => {
+describe('chat ipc frozen memory snapshot and hooks', () => {
+  it('会话内记忆变更保持快照冻结不触发 Router 重建，新建会话后加载最新 <long_term_memory> 快照', async () => {
     const prevMode = process.env.SUPER_AGENT_MODE
     const prevDelay = process.env.SUPER_AGENT_FAKE_DELAY
     process.env.SUPER_AGENT_MODE = 'fake'
@@ -70,13 +70,12 @@ describe('chat ipc memoryDirty lazy rebuild and hooks', () => {
       let boundaries = 0
       let userMsgs = 0
 
-      const chatIpc = registerChatIpc(() => fakeWindow as never, {
+      registerChatIpc(() => fakeWindow as never, {
         onTurnSettled: () => {
           settled += 1
         },
         onMemoryChanged: () => {
           changed += 1
-          chatIpc.notifyMemoryUpdated()
         },
         onSessionBoundary: () => {
           boundaries += 1
@@ -90,7 +89,7 @@ describe('chat ipc memoryDirty lazy rebuild and hooks', () => {
       const newSession = handlers.get(CHAT_NEW_SESSION_CHANNEL)!
       const agentDir = join(tempUserData, 'pi-agent')
 
-      const res1 = (await send(null, { text: '记忆写入 dirty-check: # 脏记忆验证\n忙碌期写入标记' })) as {
+      const res1 = (await send(null, { text: '记忆写入 frozen-check: # 冻结快照验证\n会话内写入标记' })) as {
         messageId: string
       }
       await untilDone(res1.messageId)
@@ -99,21 +98,22 @@ describe('chat ipc memoryDirty lazy rebuild and hooks', () => {
       assert.equal(userMsgs, 1)
       assert.equal(createdRouters.length, 1, 'must not rebuild Router mid-turn while busy')
 
-      // 不再调用 notifyMemoryUpdated，直接覆盖磁盘 MEMORY.md：验证忙碌期留下的 memoryDirty 仍有效
-      writeFileSync(join(agentDir, 'MEMORY.md'), '## 校验标记\n- DIRTY-REBUILD-OK', 'utf8')
-      const res2 = (await send(null, { text: '普通消息触发懒重建' })) as { messageId: string }
+      // 覆盖磁盘 MEMORY.md 后在同会话继续发送：会话快照保持冻结以保护 KV 前缀缓存，不重建 Router
+      writeFileSync(join(agentDir, 'MEMORY.md'), '## 全局事实\n- FROZEN-NEXT-SESSION-OK', 'utf8')
+      const res2 = (await send(null, { text: '同会话继续发送保持冻结' })) as { messageId: string }
       await untilDone(res2.messageId)
       assert.equal(userMsgs, 2)
-      assert.equal(createdRouters.length, 2, 'idle send must lazily rebuild dirty Router')
-      assert.ok(createdRouters[1].getSystemPrompt().includes('DIRTY-REBUILD-OK'))
+      assert.equal(createdRouters.length, 1, 'same session must keep frozen memory snapshot without rebuilding Router')
+      assert.ok(!createdRouters[0].getSystemPrompt().includes('FROZEN-NEXT-SESSION-OK'))
 
-      const res3 = (await send(null, { text: '重建后再次发送' })) as { messageId: string }
-      await untilDone(res3.messageId)
-      assert.equal(createdRouters.length, 2, 'clean Router must not rebuild again')
-
+      // 新建会话时读取最新冻结快照，进入独立 <long_term_memory> 节而非 <project_instructions>
       await newSession(null)
       assert.equal(boundaries, 1)
-      assert.equal(createdRouters.length, 3)
+      assert.equal(createdRouters.length, 2)
+      const nextPrompt = createdRouters[1].getSystemPrompt()
+      assert.ok(nextPrompt.includes('<long_term_memory>'))
+      assert.ok(nextPrompt.includes('FROZEN-NEXT-SESSION-OK'))
+      assert.ok(!nextPrompt.includes('MEMORY.md">'), 'MEMORY.md must never be injected as <project_instructions>')
     } finally {
       if (prevMode === undefined) delete process.env.SUPER_AGENT_MODE
       else process.env.SUPER_AGENT_MODE = prevMode

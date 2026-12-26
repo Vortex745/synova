@@ -80,10 +80,16 @@ describe('router memory tools closed loop (fake mode)', () => {
       onChunk: (e) => chunks2.push(e),
       onNotice: () => {},
     })
-    assert.ok(r2.getSystemPrompt().includes('memory/release-rules.md'))
-    assert.ok(r2.getSystemPrompt().includes('memory_write'))
-    assert.ok(r2.getSystemPrompt().includes('memory_read'))
-    assert.ok(r2.getSystemPrompt().includes('search_transcripts'))
+    const prompt2 = r2.getSystemPrompt()
+    assert.ok(prompt2.includes('<long_term_memory>'))
+    assert.ok(prompt2.includes('memory/release-rules.md'))
+    assert.ok(prompt2.includes('仅作历史参考'))
+    assert.ok(prompt2.includes('仅在用户明确要求'))
+    assert.ok(!prompt2.includes('直接遵守'), 'long-term memory must never instruct the model to obey unconditionally')
+    assert.ok(!prompt2.includes('MEMORY.md">'), 'MEMORY.md must never be wrapped inside <project_instructions>')
+    assert.ok(prompt2.includes('memory_write'))
+    assert.ok(prompt2.includes('memory_read'))
+    assert.ok(prompt2.includes('search_transcripts'))
 
     const readTopicId = await r2.send('记忆读取 release-rules')
     await untilDone(chunks2, readTopicId)
