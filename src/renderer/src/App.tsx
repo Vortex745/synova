@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Alert, AlertClose, AlertContent, AlertDescription, AlertIcon } from '@/components/motion/alert'
 import { MessageScroller } from '@/components/agents/message-scroller'
+import { AttachmentPreviewModal, type AttachmentPreviewTarget } from '@/components/chat/attachment-cards'
 import { ChatInput } from '@/components/chat/chat-input'
 import { EmptyHero } from '@/components/chat/empty-hero'
 import { AwaitingRow, CheckpointBar, TaskEntry, TimelineEntry, ToolGroupEntry } from '@/components/chat/rows'
@@ -11,6 +12,7 @@ import { AppShell } from '@/components/layout/app-shell'
 import { ViewTransition } from '@/components/layout/view-transition'
 import { ToastHost } from '@/components/motion/toast'
 import { useDirection } from '@/lib/hooks/use-direction'
+import { selectSessionHasRichAttachments, useAttachmentStore } from '@/stores/attachment-store'
 import { useChatStore, groupPositions, timelineKey, selectStreamingActive, type TimelineRef } from '@/stores/chat-store'
 import { selectSessionUploads, useKnowledgeUploadStore } from '@/stores/knowledge-upload-store'
 import { useMemoryStore } from '@/stores/memory-store'
@@ -40,6 +42,8 @@ export function App() {
   })
   const currentSessionId = useChatStore((s) => s.currentSessionId)
   const hasStagedUploads = useKnowledgeUploadStore((s) => selectSessionUploads(s, currentSessionId).length > 0)
+  const hasStagedRich = useAttachmentStore((s) => selectSessionHasRichAttachments(s, currentSessionId))
+  const [timelinePreview, setTimelinePreview] = useState<AttachmentPreviewTarget | null>(null)
   const historyLoaded = useChatStore((s) => s.historyLoaded)
   const historyRevision = useChatStore((s) => s.historyRevision)
   const streamingActive = useChatStore(selectStreamingActive)
@@ -94,7 +98,10 @@ export function App() {
     void hydrateStatus()
       .then((status) => {
         if (cancelled) return
-        if (status?.sessionId) useKnowledgeUploadStore.getState().bindPendingSession(status.sessionId)
+        if (status?.sessionId) {
+          useKnowledgeUploadStore.getState().bindPendingSession(status.sessionId)
+          useAttachmentStore.getState().bindPendingSession(status.sessionId)
+        }
       })
       .finally(() => {
         if (cancelled) return
@@ -155,9 +162,10 @@ export function App() {
   }
 
   // 历史落定前不抢先挂底部输入框，避免空会话首屏闪现底部输入壳后再跳成居中英雄区；
-  // 当前会话一有 PDF 上传卡片即立刻切入对话模式，让卡片坐进输入框正上方。
-  const viewReady = historyLoaded || refs.length > 0 || hasStagedUploads || statusReady
-  const empty = (historyLoaded || statusReady) && refs.length === 0 && !hasStagedUploads
+  // 当前会话一有 PDF 或富附件暂存卡片即立刻切入对话模式，让卡片坐进输入框正上方。
+  const hasAnyStaged = hasStagedUploads || hasStagedRich
+  const viewReady = historyLoaded || refs.length > 0 || hasAnyStaged || statusReady
+  const empty = (historyLoaded || statusReady) && refs.length === 0 && !hasAnyStaged
 
   // 方向跟随模式：空会话 → 时间线向下。
   const mode = empty ? 'hero' : 'thread'
@@ -231,6 +239,7 @@ export function App() {
                         entry={entry}
                         groupPos={groupPos[i] ?? null}
                         isLastAssistant={entry.kind === 'message' && entry.id === lastAssistantId}
+                        onPreviewAttachment={setTimelinePreview}
                       />
                     )
                   })}
@@ -255,6 +264,7 @@ export function App() {
           <div className="flex min-h-0 flex-1 flex-col" />
         )}
       </div>
+      <AttachmentPreviewModal preview={timelinePreview} onClose={() => setTimelinePreview(null)} />
       <BubbleMenuHost />
       <ToastHost />
     </AppShell>

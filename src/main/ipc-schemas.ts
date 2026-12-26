@@ -1,5 +1,13 @@
 import { z } from 'zod'
-import { normalizeSystemPrompt, SEND_SHORTCUTS, SYSTEM_PROMPT_MAX_LENGTH, THINKING_TIERS } from '../shared/protocol.ts'
+import {
+  CHAT_IMAGE_MAX_BYTES,
+  CHAT_TEXT_FILE_MAX_BYTES,
+  CHAT_TEXT_FILE_MAX_PER_MESSAGE,
+  normalizeSystemPrompt,
+  SEND_SHORTCUTS,
+  SYSTEM_PROMPT_MAX_LENGTH,
+  THINKING_TIERS,
+} from '../shared/protocol.ts'
 
 // IPC 边界：渲染层是不可信输入，在这里解析一次，进入业务层就是确定类型。
 // 每个 channel 一个 schema，错误统一成「invalid <channel> request」，保持既有报错口径。
@@ -11,11 +19,61 @@ export const chatPdfAttachmentSchema = z.object({
   status: z.enum(['ok', 'needs-review', 'unverified']).optional(),
 })
 
-export const chatSendRequestSchema = z.object({
-  text: z.string().min(1),
-  skillIds: z.array(z.string().trim().min(1)).max(10).optional(),
-  attachments: z.array(chatPdfAttachmentSchema).max(10).optional(),
+export const chatTextFileAttachmentSchema = z.object({
+  id: z.string().trim().min(1),
+  fileName: z.string().trim().min(1).max(255),
+  byteSize: z.number().int().min(1).max(CHAT_TEXT_FILE_MAX_BYTES),
+  lineCount: z.number().int().min(1),
+  content: z.string().min(1).max(CHAT_TEXT_FILE_MAX_BYTES),
 })
+
+export const chatSendRequestSchema = z
+  .object({
+    text: z.string(),
+    skillIds: z.array(z.string().trim().min(1)).max(10).optional(),
+    attachments: z.array(chatPdfAttachmentSchema).max(10).optional(),
+    imageIds: z.array(z.string().trim().min(1)).max(10).optional(),
+    textFiles: z.array(chatTextFileAttachmentSchema).max(CHAT_TEXT_FILE_MAX_PER_MESSAGE).optional(),
+  })
+  .refine(
+    (v) => v.text.length > 0 || (v.imageIds?.length ?? 0) > 0 || (v.textFiles?.length ?? 0) > 0,
+    'message must contain text or attachments'
+  )
+
+export const chatStageImageRequestSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('path'),
+    filePath: z.string().trim().min(1),
+    sessionId: z.string().trim().min(1).optional(),
+  }),
+  z.object({
+    kind: z.literal('bytes'),
+    bytes: z
+      .instanceof(Uint8Array)
+      .refine(
+        (buf) => buf.byteLength >= 1 && buf.byteLength <= CHAT_IMAGE_MAX_BYTES,
+        `image bytes must be between 1 and ${CHAT_IMAGE_MAX_BYTES} bytes`
+      ),
+    mimeType: z.string().trim().min(1).optional(),
+    fileName: z.string().trim().min(1).max(255).optional(),
+    sessionId: z.string().trim().min(1).optional(),
+  }),
+])
+
+export const chatUnstageImageRequestSchema = z.object({
+  id: z.string().trim().min(1).optional(),
+  sessionId: z.string().trim().min(1).optional(),
+})
+
+export const chatReadTextFileRequestSchema = z.object({
+  filePath: z.string().trim().min(1),
+})
+
+export const chatPickAttachmentRequestSchema = z
+  .object({
+    sessionId: z.string().trim().min(1).optional(),
+  })
+  .optional()
 
 export const chatSetThinkingTierRequestSchema = z.object({
   tier: z.enum(THINKING_TIERS),

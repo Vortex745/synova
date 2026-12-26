@@ -21,6 +21,7 @@ import {
 } from '@/components/motion/dropdown-menu'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/motion/tooltip'
 import { cn } from '@/lib/utils'
+import { shouldFoldLargePaste } from '@/stores/attachment-store'
 import type { SendShortcut, SkillCardView, SkillDetailView } from '../../../../shared/protocol.ts'
 import { SkillHoverCard } from './skill-hover-card'
 import {
@@ -54,14 +55,36 @@ export function shouldSubmitComposerKey(event: ComposerKeyEvent, shortcut: SendS
   return !event.shiftKey && !event.altKey
 }
 
+export function extractPastedImageFiles(
+  clipboardData: Pick<DataTransfer, 'files' | 'items'> | null | undefined
+): File[] {
+  if (!clipboardData) return []
+  const fromFiles = Array.from(clipboardData.files ?? []).filter((f) => f.type.startsWith('image/'))
+  if (fromFiles.length > 0) return fromFiles
+  const fromItems: File[] = []
+  for (const item of Array.from(clipboardData.items ?? [])) {
+    if (item.kind === 'file' && item.type.startsWith('image/')) {
+      const file = item.getAsFile()
+      if (file) fromItems.push(file)
+    }
+  }
+  return fromItems
+}
+
 export interface ComposerTier {
   value: string
   label: string
 }
 
 export interface ComposerProps {
-  /** 收到去掉首尾空白的文本与按出现顺序去重的可选 skillIds。空串不会触发。 */
+  /** 收到去掉首尾空白的文本与按出现顺序去重的可选 skillIds。无附件时不会触发空串；hasAttachments 为 true 时允许传空串。 */
   onSubmit: (text: string, skillIds?: string[]) => void
+  /** 当前会话存在可随消息发出的附件：允许无文字草稿时直接发送。 */
+  hasAttachments?: boolean
+  /** 粘贴剪贴板图片文件时回调。 */
+  onPasteImages?: (files: File[]) => void
+  /** 粘贴超长纯文本（达到折叠阈值）时回调。 */
+  onLargePaste?: (text: string) => void
   /** 生成中：发送键换成停止键，并拦住新提交。 */
   loading?: boolean
   /** 外部提交门卫（如当前会话有 PDF 正在解析中）：禁用发送键并拦住回车提交。 */
@@ -295,6 +318,9 @@ function getAdjacentChipBeforeCaret(editor: HTMLElement): HTMLElement | null {
 // 外壳是 beUI 表面样式，底行左侧是附加动作，右侧是上下文插槽、思考档位下拉和 beUI 发/停 Button。
 export function Composer({
   onSubmit,
+  hasAttachments = false,
+  onPasteImages,
+  onLargePaste,
   loading = false,
   sendBlocked = false,
   sendBlockedLabel,
@@ -331,7 +357,7 @@ export function Composer({
   const [slash, setSlash] = useState<SlashState>(CLOSED_SLASH)
   const [hoverCloseSignal, setHoverCloseSignal] = useState(0)
 
-  const canSend = hasDraft && !loading && !sendBlocked
+  const canSend = (hasDraft || hasAttachments) && !loading && !sendBlocked
   const filteredSkills = slash.open ? filterSkillsForSlash(skills, slash.query) : []
   const activeIndex = filteredSkills.length > 0 ? Math.min(slash.activeIndex, filteredSkills.length - 1) : 0
 
@@ -469,7 +495,7 @@ export function Composer({
     const el = editorRef.current
     if (!el || loading || sendBlocked) return
     const { text, skillIds } = serializeComposerSegments(readEditorSegments(el))
-    if (!text) return
+    if (!text && !hasAttachments) return
     onSubmit(text, skillIds.length > 0 ? skillIds : undefined)
     el.innerHTML = ''
     closeSlashMenu()
@@ -514,10 +540,21 @@ export function Composer({
   }
 
   const onPaste = (event: ClipboardEvent<HTMLDivElement>) => {
+    const imageFiles = extractPastedImageFiles(event.clipboardData)
     const plain = event.clipboardData.getData('text/plain')
+    if (imageFiles.length > 0 && !plain) {
+      event.preventDefault()
+      onPasteImages?.(imageFiles)
+      return
+    }
     if (!plain && event.clipboardData.files.length > 0) return
-    event.preventDefault()
     const normalized = plain.replace(/\r\n?/g, '\n')
+    if (onLargePaste && shouldFoldLargePaste(normalized)) {
+      event.preventDefault()
+      onLargePaste(normalized)
+      return
+    }
+    event.preventDefault()
     const el = editorRef.current
     const selection = window.getSelection()
     if (!el || !selection || selection.rangeCount === 0) return

@@ -1,5 +1,6 @@
+import type { ImageContent } from '@earendil-works/pi-ai'
 import type { SessionEntry, SessionManager, SessionMessageEntry } from '@earendil-works/pi-coding-agent'
-import { isInternalUserMessage, stripUserMetaBlocks, textOf } from './pi-shared.ts'
+import { imagesOf, isInternalUserMessage, stripUserMetaBlocks, textOf } from './pi-shared.ts'
 
 export const CHECKPOINT_ENTRY_TYPE = 'synova:checkpoint'
 
@@ -38,6 +39,7 @@ export type ResumePlan =
       lastUserEntryId: string
       lastUserParentId: string | null
       lastUserText: string
+      lastUserImages?: ImageContent[]
       omittedEntryIds: string[]
     }
 
@@ -266,11 +268,13 @@ export function sanitizeResumableTail(sessionManager: SessionManager): ResumePla
     }
 
     if (tailItem && tailMsg && tailMsg.role === 'user' && isMessageEntry(tailItem.sourceEntry)) {
+      const lastUserImages = imagesOf({ role: 'user', content: tailMsg.content })
       return {
         action: 'resend_last_user',
         lastUserEntryId: tailItem.sourceEntry.id,
         lastUserParentId: tailItem.sourceEntry.parentId,
         lastUserText: textOf({ role: 'user', content: tailMsg.content }),
+        ...(lastUserImages.length > 0 ? { lastUserImages } : {}),
         omittedEntryIds,
       }
     }

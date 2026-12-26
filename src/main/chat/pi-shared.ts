@@ -16,14 +16,18 @@ import {
   type ProviderModelConfig,
   type ResourceLoader,
 } from '@earendil-works/pi-coding-agent'
-import type { Api, AssistantMessage, JsonObject, Model } from '@earendil-works/pi-ai'
+import type { Api, AssistantMessage, ImageContent, JsonObject, Model } from '@earendil-works/pi-ai'
 import { calculateCost, createAssistantMessageEventStream } from '@earendil-works/pi-ai'
 import type { AssistantMessageEventStream } from '@earendil-works/pi-ai'
 import {
   normalizeSystemPrompt,
   type AgentMode,
   type ChatHistoryMessage,
+  type ChatImageAttachment,
+  type ChatInputModality,
   type ChatPdfAttachment,
+  type ChatTextFileAttachment,
+  type ChatTextFileSummary,
 } from '../../shared/protocol.ts'
 
 // 模型模式唯一定义在协议层（shared/protocol.ts），此处转出给 main 侧各模块
@@ -78,6 +82,9 @@ const LEADING_SKILL_BLOCK_RE =
 const LEADING_ATTACHMENT_BLOCK_RE =
   /^<attached_pdf doc_id="([^"\r\n]+)" file_name="([^"\r\n]+)" page_count="(\d+)"(?: status="(ok|needs-review|unverified)")?>\r?\n[\s\S]*?\r?\n<\/attached_pdf>(?:\r?\n\r?\n|\r?\n|$)/
 
+const LEADING_TEXT_FILE_BLOCK_RE =
+  /^<attached_file file_name="([^"\r\n]+)" byte_size="(\d+)" line_count="(\d+)">\r?\n([\s\S]*?)\r?\n<\/attached_file>(?:\r?\n\r?\n|\r?\n|$)/
+
 function escapeXmlAttr(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -89,6 +96,10 @@ function escapeXmlAttr(value: string): string {
 
 export function escapeXmlContent(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+export function unescapeXmlContent(value: string): string {
+  return value.replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&')
 }
 
 // 个性化回复偏好：通过 Pi 的 getAppendSystemPrompt() 进入独立 <addendum> 分节，
@@ -132,7 +143,23 @@ export function formatAttachmentBlocks(attachments: readonly ChatPdfAttachment[]
       '</attached_pdf>',
     ].join('\n')
   })
-  return `${blocks.join('\n\n')}\n\n${text}`
+  return text.length > 0 ? `${blocks.join('\n\n')}\n\n${text}` : blocks.join('\n\n')
+}
+
+// 为随用户消息发送的纯文本/代码文件构造 XML 上下文标签块（历史/UI/记忆层统一剥离还原）
+export function formatTextFileBlocks(textFiles: readonly ChatTextFileAttachment[], text: string): string {
+  if (textFiles.length === 0) return text
+  const blocks = textFiles.map((item) => {
+    const fileName = escapeXmlAttr(item.fileName.trim())
+    const byteSize = Math.max(0, Math.floor(item.byteSize))
+    const lineCount = Math.max(0, Math.floor(item.lineCount))
+    return [
+      `<attached_file file_name="${fileName}" byte_size="${byteSize}" line_count="${lineCount}">`,
+      escapeXmlContent(item.content),
+      '</attached_file>',
+    ].join('\n')
+  })
+  return text.length > 0 ? `${blocks.join('\n\n')}\n\n${text}` : blocks.join('\n\n')
 }
 
 // 剥离宿主侧在用户消息前注入的连续 Pi <skill> 展开块，还原干净用户原话
@@ -146,13 +173,15 @@ export function stripSkillBlocks(text: string): string {
   return current
 }
 
-// 同步剥离前导 <attached_pdf> 与 <skill> 宿主展开块（不依赖两者顺序），并提取随消息附带的 PDF 与技能元数据
+// 同步剥离前导 <attached_pdf>、<attached_file> 与 <skill> 宿主展开块（不依赖三者顺序），并提取元数据
 export function extractUserMetaBlocks(text: string): {
   attachments: ChatPdfAttachment[]
+  textFiles: ChatTextFileSummary[]
   skills: string[]
   text: string
 } {
   const attachments: ChatPdfAttachment[] = []
+  const textFiles: ChatTextFileSummary[] = []
   const skills: string[] = []
   const seenSkills = new Set<string>()
   let current = text
@@ -173,6 +202,22 @@ export function extractUserMetaBlocks(text: string): {
       current = current.slice(match[0].length)
       continue
     }
+    if (current.startsWith('<attached_file ')) {
+      const match = LEADING_TEXT_FILE_BLOCK_RE.exec(current)
+      if (!match) break
+      const fileName = unescapeXmlAttr(match[1])
+      const byteSize = Number.parseInt(match[2], 10)
+      const lineCount = Number.parseInt(match[3], 10)
+      const content = unescapeXmlContent(match[4])
+      textFiles.push({
+        fileName,
+        byteSize: Number.isFinite(byteSize) ? byteSize : 0,
+        lineCount: Number.isFinite(lineCount) ? lineCount : 0,
+        content,
+      })
+      current = current.slice(match[0].length)
+      continue
+    }
     if (current.startsWith('<skill name="')) {
       const match = LEADING_SKILL_BLOCK_RE.exec(current)
       if (!match) break
@@ -186,7 +231,7 @@ export function extractUserMetaBlocks(text: string): {
     }
     break
   }
-  return { attachments, skills, text: current }
+  return { attachments, textFiles, skills, text: current }
 }
 
 export function stripUserMetaBlocks(text: string): string {
@@ -457,6 +502,27 @@ export function textOf(message: { role: string; content: unknown }): string {
   return ''
 }
 
+export function imagesOf(message: { role: string; content: unknown }): ImageContent[] {
+  if (!Array.isArray(message.content)) return []
+  const out: ImageContent[] = []
+  for (const item of message.content) {
+    if (
+      typeof item === 'object' &&
+      item !== null &&
+      (item as { type?: unknown }).type === 'image' &&
+      typeof (item as { data?: unknown }).data === 'string' &&
+      typeof (item as { mimeType?: unknown }).mimeType === 'string'
+    ) {
+      out.push({
+        type: 'image',
+        data: (item as { data: string }).data,
+        mimeType: (item as { mimeType: string }).mimeType,
+      })
+    }
+  }
+  return out
+}
+
 // 助手内容里的 thinking 块（pi 的 ThinkingContent）单独取出，供历史恢复渲染思考行。
 // 只取文本，正文仍由 textOf 负责，两者绝不混排。
 function thinkingOf(content: unknown): string | undefined {
@@ -481,14 +547,23 @@ export function toHistoryMessages(
       const extracted = message.role === 'user' ? extractUserMetaBlocks(rawContent) : null
       const content = extracted ? extracted.text : rawContent
       const attachments = extracted && extracted.attachments.length > 0 ? extracted.attachments : undefined
+      const textFiles = extracted && extracted.textFiles.length > 0 ? extracted.textFiles : undefined
       const skills = extracted && extracted.skills.length > 0 ? extracted.skills : undefined
+      const extractedImages = message.role === 'user' ? imagesOf(message as { role: string; content: unknown }) : []
+      const images: ChatImageAttachment[] | undefined =
+        extractedImages.length > 0
+          ? extractedImages.map((img) => ({
+              mimeType: img.mimeType,
+              dataUrl: `data:${img.mimeType};base64,${img.data}`,
+            }))
+          : undefined
       const thinking = message.role === 'assistant' ? thinkingOf(message.content) : undefined
       const stopReason =
         message.role === 'assistant' && (message.stopReason === 'aborted' || message.stopReason === 'error')
           ? message.stopReason
           : undefined
-      // 只有思考块、没有正文的回合也要保留，否则重启后思考记录整行消失
-      if (content.length === 0 && !thinking && !attachments) continue
+      // 只有思考块、图片或附件、没有正文的回合也要保留，否则重启后历史记录整行消失
+      if (content.length === 0 && !thinking && !attachments && !images && !textFiles) continue
       if (message.role === 'user' && (isInternalUserMessage(rawContent) || isInternalUserMessage(content))) continue
       out.push({
         id: `history-${out.length}`,
@@ -498,6 +573,8 @@ export function toHistoryMessages(
         ...(thinking ? { thinking } : {}),
         ...(attachments ? { attachments } : {}),
         ...(skills ? { skills } : {}),
+        ...(images ? { images } : {}),
+        ...(textFiles ? { textFiles } : {}),
       })
     } else if (message.role === 'compactionSummary' || message.role === 'branchSummary') {
       if (!message.summary) continue
@@ -553,14 +630,19 @@ export type ScriptedTurn =
   | { kind: 'error'; errorMessage: string }
 
 // registerProvider 的 models 条目：fake provider 只需 chat 模型的最少字段
-export function fakeChatModelConfig(id: string, name: string, reasoning = false): ProviderModelConfig {
+export function fakeChatModelConfig(
+  id: string,
+  name: string,
+  reasoning = false,
+  input: ChatInputModality[] = ['text', 'image']
+): ProviderModelConfig {
   return {
     type: 'chat',
     id,
     name,
     // reasoning=false 时 clampThinkingLevel 只返回 off，档位控件无法离线验收
     reasoning,
-    input: ['text'],
+    input,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128000,
     maxTokens: 8192,

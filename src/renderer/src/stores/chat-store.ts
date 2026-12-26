@@ -1,30 +1,41 @@
 import { create } from 'zustand'
 import { toast } from '@/components/motion/toast'
 // 相对路径 + 显式 .ts 扩展名：本文件被 node --test 直接跑（值导入要能被原生 ESM 解析）
-import type {
-  ChatCheckpointEvent,
-  ChatCheckpointState,
-  ChatChunkEvent,
-  ChatCompactionEvent,
-  ChatContextStatus,
-  ChatHistoryEvent,
-  ChatNoticeEvent,
-  ChatNoticeKind,
-  ChatPdfAttachment,
-  ChatSetSystemPromptResponse,
-  ChatStatusResponse,
-  ChatStopReason,
-  ChatStreamEvent,
-  ChatTaskActivityEvent,
-  ChatTaskEvent,
-  ChatTaskStatus,
-  ChatThinkingEvent,
-  ChatUiEvent,
-  SendShortcut,
-  ThinkingTier,
-} from '../../../shared/protocol'
+import {
+  DEFAULT_CHAT_INPUT_CAPABILITIES,
+  type ChatCheckpointEvent,
+  type ChatCheckpointState,
+  type ChatChunkEvent,
+  type ChatCompactionEvent,
+  type ChatContextStatus,
+  type ChatHistoryEvent,
+  type ChatImageAttachment,
+  type ChatInputCapabilities,
+  type ChatNoticeEvent,
+  type ChatNoticeKind,
+  type ChatPdfAttachment,
+  type ChatSetSystemPromptResponse,
+  type ChatStatusResponse,
+  type ChatStopReason,
+  type ChatStreamEvent,
+  type ChatTaskActivityEvent,
+  type ChatTaskEvent,
+  type ChatTaskStatus,
+  type ChatTextFileAttachment,
+  type ChatTextFileSummary,
+  type ChatThinkingEvent,
+  type ChatUiEvent,
+  type SendShortcut,
+  type ThinkingTier,
+} from '../../../shared/protocol.ts'
 import { uiBlockKey, type UiBlockResult, type UiJsonValue } from '../../../shared/ui-blocks.ts'
 import { skillNamesFromIds } from '../components/chat/skill-slash.ts'
+
+export interface ChatSendRichPayload {
+  imageIds?: string[]
+  images?: ChatImageAttachment[]
+  textFiles?: ChatTextFileAttachment[]
+}
 
 export interface ChatMessage {
   id: string
@@ -39,6 +50,9 @@ export interface ChatMessage {
   attachments?: ChatPdfAttachment[]
   // 用户消息显式引用的技能名（与输入框同形态渲染为行内技能标签）
   skills?: string[]
+  // 用户消息附带的多模态图片与纯文本/代码文件
+  images?: ChatImageAttachment[]
+  textFiles?: ChatTextFileSummary[]
 }
 
 // 工具生命周期行：start=正在调用，end 到达时就地替换为终态（key 由主进程指派，start/end 稳定一致）
@@ -184,6 +198,7 @@ interface ChatState {
   systemPrompt: string
   thinkingTier: ThinkingTier
   availableTiers: ThinkingTier[]
+  inputCapabilities: ChatInputCapabilities
   // 模型侧会话上下文用量；window=0 表示未知（进度条隐藏），acpEnabled=false 时压缩入口不可用
   context: ChatContextStatus
   // 模型未配置横幅：独立于普通警告，避免被扩展警告覆盖
@@ -199,7 +214,12 @@ interface ChatState {
   historyLoaded: boolean
   /** 历史恢复批次计数：时间线据此抑制整批入场动画 */
   historyRevision: number
-  sendMessage: (text: string, skillIds?: string[], attachments?: ChatPdfAttachment[]) => void
+  sendMessage: (
+    text: string,
+    skillIds?: string[],
+    attachments?: ChatPdfAttachment[],
+    rich?: ChatSendRichPayload
+  ) => void
   resumeCheckpoint: () => Promise<void>
   rollbackCheckpoint: () => Promise<void>
   resumeTask: (taskId: string) => Promise<void>
@@ -245,6 +265,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   systemPrompt: '',
   thinkingTier: 'high',
   availableTiers: [],
+  inputCapabilities: DEFAULT_CHAT_INPUT_CAPABILITIES,
   context: { tokens: 0, window: 0, acpEnabled: false },
   setupNotice: null,
   notice: null,
@@ -253,10 +274,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
   draftInjection: null,
   historyLoaded: false,
   historyRevision: 0,
-  sendMessage: (text, skillIds, attachments) => {
+  sendMessage: (text, skillIds, attachments, rich) => {
     const id = crypto.randomUUID()
     const cleanAttachments = attachments && attachments.length > 0 ? attachments : undefined
     const cleanSkills = skillNamesFromIds(skillIds)
+    const cleanImageIds = rich?.imageIds && rich.imageIds.length > 0 ? rich.imageIds : undefined
+    const cleanImages = rich?.images && rich.images.length > 0 ? rich.images : undefined
+    const cleanTextFiles = rich?.textFiles && rich.textFiles.length > 0 ? rich.textFiles : undefined
+    const sendOptions =
+      cleanImageIds || cleanTextFiles
+        ? {
+            ...(cleanImageIds ? { imageIds: cleanImageIds } : {}),
+            ...(cleanTextFiles ? { textFiles: cleanTextFiles } : {}),
+          }
+        : undefined
     set((state) => ({
       timelineRefs: [...state.timelineRefs, { kind: 'message', id }],
       messagesById: {
@@ -268,12 +299,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
           streaming: false,
           ...(cleanAttachments ? { attachments: cleanAttachments } : {}),
           ...(cleanSkills.length > 0 ? { skills: cleanSkills } : {}),
+          ...(cleanImages ? { images: cleanImages } : {}),
+          ...(cleanTextFiles ? { textFiles: cleanTextFiles } : {}),
         },
       },
       awaitingReply: true,
       checkpoint: null,
     }))
-    void window.api.sendChatMessage(text, skillIds, cleanAttachments).catch((err: unknown) => {
+    void window.api.sendChatMessage(text, skillIds, cleanAttachments, sendOptions).catch((err: unknown) => {
       const raw = err instanceof Error ? err.message : '发送失败'
       const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
       useChatStore.setState({ awaitingReply: false })
@@ -336,6 +369,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         sendShortcut: status.sendShortcut,
         systemPrompt: status.systemPrompt ?? prev.systemPrompt,
         checkpoint: status.checkpoint ?? null,
+        inputCapabilities: status.inputCapabilities ?? prev.inputCapabilities,
       }))
       return status
     } catch {
@@ -622,6 +656,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ...(m.stopReason ? { stopReason: m.stopReason } : {}),
           ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
           ...(m.skills && m.skills.length > 0 ? { skills: m.skills } : {}),
+          ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
+          ...(m.textFiles && m.textFiles.length > 0 ? { textFiles: m.textFiles } : {}),
         }
         refs.push({ kind: 'message', id: m.id })
       }

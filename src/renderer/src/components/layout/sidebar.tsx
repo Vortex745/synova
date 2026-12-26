@@ -13,6 +13,7 @@ import { skipNextThreadFlip } from '@/lib/chat-flip'
 import { EASE_ENTER, EASE_EXIT } from '@/lib/ease'
 import { effectiveMs, staggerDelayMs, useMotionReplay, useMotionTokens } from '@/lib/motion-tokens'
 import { useEdgeFade } from '@/lib/hooks/use-edge-fade'
+import { useAttachmentStore } from '@/stores/attachment-store'
 import { useChatStore } from '@/stores/chat-store'
 import { useKnowledgeUploadStore } from '@/stores/knowledge-upload-store'
 import { cn } from '@/lib/utils'
@@ -161,7 +162,10 @@ export function Sidebar({
         .deleteChatSession(session.id)
         .then((res) => {
           deletingIdsRef.current.delete(session.id)
-          if (res.deleted) useKnowledgeUploadStore.getState().clearSession(session.id)
+          if (res.deleted) {
+            useKnowledgeUploadStore.getState().clearSession(session.id)
+            useAttachmentStore.getState().clearSession(session.id)
+          }
           refresh()
           if (res.deleted) {
             if (res.undoMs > 0) {

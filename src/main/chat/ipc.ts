@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, rmSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { app, ipcMain, type BrowserWindow } from 'electron'
+import * as electron from 'electron'
+import type { BrowserWindow, FileFilter, OpenDialogOptions } from 'electron'
+import type { ImageContent } from '@earendil-works/pi-ai'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
 import {
   CHAT_CHECKPOINT_CHANNEL,
@@ -13,6 +15,8 @@ import {
   CHAT_LIST_SESSIONS_CHANNEL,
   CHAT_NEW_SESSION_CHANNEL,
   CHAT_NOTICE_CHANNEL,
+  CHAT_PICK_ATTACHMENT_CHANNEL,
+  CHAT_READ_TEXT_FILE_CHANNEL,
   CHAT_REGENERATE_CHANNEL,
   CHAT_RESUME_CHECKPOINT_CHANNEL,
   CHAT_RESUME_TASK_CHANNEL,
@@ -22,6 +26,7 @@ import {
   CHAT_SET_SYSTEM_PROMPT_CHANNEL,
   CHAT_SET_THINKING_LEVEL_CHANNEL,
   CHAT_SET_UI_ENABLED_CHANNEL,
+  CHAT_STAGE_IMAGE_CHANNEL,
   CHAT_STOP_CHANNEL,
   CHAT_STATUS_CHANNEL,
   CHAT_STREAM_CHANNEL,
@@ -31,6 +36,8 @@ import {
   CHAT_THINKING_CHANNEL,
   CHAT_UI_CHANNEL,
   CHAT_UNDO_DELETE_SESSION_CHANNEL,
+  CHAT_UNSTAGE_IMAGE_CHANNEL,
+  DEFAULT_CHAT_INPUT_CAPABILITIES,
   type AgentMode,
   type ChatCheckpointEvent,
   type ChatChunkEvent,
@@ -38,8 +45,11 @@ import {
   type ChatContextStatus,
   type ChatDeleteSessionResponse,
   type ChatHistoryMessage,
+  type ChatImageMimeType,
+  type ChatInputCapabilities,
   type ChatListSessionsResponse,
   type ChatNoticeEvent,
+  type ChatPickAttachmentResponse,
   type ChatResumeTaskResponse,
   type ChatRollbackCheckpointResponse,
   type ChatSendResponse,
@@ -51,8 +61,11 @@ import {
   type ChatStreamEvent,
   type ChatTaskActivityEvent,
   type ChatTaskEvent,
+  type ChatTextFileAttachment,
   type ChatThinkingEvent,
   type ChatUndoDeleteSessionResponse,
+  type PickedAttachmentItem,
+  type StagedImagePreview,
   SDK_LEVEL_BY_TIER,
   THINKING_TIERS,
   tierForSdkLevel,
@@ -74,13 +87,21 @@ import {
   WORKER_MODEL_KEY,
 } from '../db.ts'
 import { searchKnowledgeDigest } from '../rag/retrieval.ts'
+import { validateLocalPdfPath } from '../rag/upload-ipc.ts'
 import { createLogger } from '../logger.ts'
 import { createRagClientFromSettings } from '../rag/siliconflow.ts'
 
+const { app, ipcMain } = electron
 const chatLog = createLogger('chat')
 import { listTasks, recoverInterruptedTasks } from '../tasks/store.ts'
 import { createTaskDispatcher } from '../tasks/dispatcher.ts'
-import { formatAttachmentBlocks, stripUserMetaBlocks } from './pi-shared.ts'
+import {
+  classifyLocalFilePath,
+  createImageStageStore,
+  readAndValidateTextFile,
+  type ImageThumbnailResult,
+} from './attachments.ts'
+import { errorMessageOf, extractUserMetaBlocks, formatAttachmentBlocks, formatTextFileBlocks } from './pi-shared.ts'
 import { createRouter, type Router, type ThinkingStatus } from './router.ts'
 import { createRouterSlot } from './router-slot.ts'
 import { createAcpBreaker } from './acp-extension.ts'
@@ -96,16 +117,100 @@ import { pruneTranscriptFromIndex } from '../memory/fts-index.ts'
 import { removeMemoryMetaOffset, removeMemoryMetaOffsetSync } from '../memory/consolidator.ts'
 import {
   chatDeleteSessionRequestSchema,
+  chatPickAttachmentRequestSchema,
+  chatReadTextFileRequestSchema,
   chatResumeTaskRequestSchema,
   chatSendRequestSchema,
   chatSetSendShortcutRequestSchema,
   chatSetSystemPromptRequestSchema,
   chatSetThinkingTierRequestSchema,
   chatSetUiEnabledRequestSchema,
+  chatStageImageRequestSchema,
   chatSwitchSessionRequestSchema,
   chatUndoDeleteSessionRequestSchema,
+  chatUnstageImageRequestSchema,
   parseIpcRequest,
 } from '../ipc-schemas.ts'
+
+const PICKER_TEXT_EXTENSIONS = [
+  'txt',
+  'md',
+  'json',
+  'yaml',
+  'yml',
+  'csv',
+  'log',
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'py',
+  'go',
+  'rs',
+  'java',
+  'sql',
+  'html',
+  'css',
+  'xml',
+  'sh',
+]
+const PICKER_IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'gif']
+
+function getNativeImageApi(): typeof electron.nativeImage | undefined {
+  return 'nativeImage' in electron ? electron.nativeImage : undefined
+}
+
+function getDialogApi(): typeof electron.dialog | undefined {
+  return 'dialog' in electron ? electron.dialog : undefined
+}
+
+function createElectronThumbnail(bytes: Buffer, mimeType: ChatImageMimeType): ImageThumbnailResult {
+  const fallback = (): ImageThumbnailResult => ({
+    width: 0,
+    height: 0,
+    thumbnailDataUrl: `data:${mimeType};base64,${bytes.toString('base64')}`,
+  })
+  const nativeImageApi = getNativeImageApi()
+  if (!nativeImageApi) return fallback()
+  try {
+    const img = nativeImageApi.createFromBuffer(bytes)
+    if (img.isEmpty()) return fallback()
+    const { width, height } = img.getSize()
+    const maxEdge = Math.max(width, height)
+    const resized = maxEdge > 240 ? (width >= height ? img.resize({ width: 240 }) : img.resize({ height: 240 })) : img
+    return {
+      width,
+      height,
+      thumbnailDataUrl: resized.toDataURL(),
+    }
+  } catch {
+    return fallback()
+  }
+}
+
+function assertImageSupported(router: Router): ChatInputCapabilities {
+  const caps = router.getInputCapabilities()
+  if (!caps.modalities.includes('image')) {
+    const name = caps.modelName
+    throw new Error(
+      `当前模型${name ? `（${name}）` : ''}不支持图片输入，请在 models.json 中配置支持视觉的模型（input 包含 "image"）`
+    )
+  }
+  return caps
+}
+
+function deriveSessionTitle(session: { name?: string; firstMessage: string; messageCount: number }): string {
+  const named = session.name?.trim()
+  if (named) return named
+  const rawFirstMessage = session.firstMessage === '(no messages)' ? '' : session.firstMessage
+  const extracted = extractUserMetaBlocks(rawFirstMessage)
+  const cleaned = extracted.text.trim()
+  if (cleaned) return cleaned.slice(0, 32)
+  if (extracted.textFiles.length > 0) return `[文件] ${extracted.textFiles[0]!.fileName}`.slice(0, 32)
+  if (extracted.attachments.length > 0) return `[PDF] ${extracted.attachments[0]!.fileName}`.slice(0, 32)
+  if (session.messageCount > 0) return '图片对话'
+  return '（空会话）'
+}
 
 const DEFAULT_DELETE_UNDO_MS = 5000
 const PENDING_DELETE_DIR_NAME = '.pending-delete'
@@ -187,6 +292,10 @@ export interface ChatMemoryHooks {
   onUserMessage?: () => void
 }
 
+export interface ChatIpcExtras {
+  enqueuePdfImport?: (filePath: string, sessionId?: string) => string
+}
+
 interface PendingDeleteEntry {
   id: string
   fileName: string
@@ -198,7 +307,8 @@ interface PendingDeleteEntry {
 
 export function registerChatIpc(
   getWindow: () => BrowserWindow | null,
-  memoryHooks: ChatMemoryHooks = {}
+  memoryHooks: ChatMemoryHooks = {},
+  extras: ChatIpcExtras = {}
 ): {
   flushToRenderer: (win: BrowserWindow) => void
   getMcpRuntimeStatus: () => McpRuntimeStatus
@@ -206,6 +316,7 @@ export function registerChatIpc(
   notifySkillsUpdated: () => Promise<boolean>
   flushPendingDeletes: () => void
 } {
+  const imageStageStore = createImageStageStore({ createThumbnail: createElectronThumbnail })
   const pendingNotices: ChatNoticeEvent[] = []
   const pendingTaskEvents: ChatTaskEvent[] = []
   const pendingCompactions: ChatCompactionEvent[] = []
@@ -427,14 +538,127 @@ export function registerChatIpc(
   }
   const getRouter = (): Promise<Router> => routerSlot.ensure(createRouterPromise)
 
-  ipcMain.handle(CHAT_SEND_CHANNEL, async (_event, request: unknown): Promise<ChatSendResponse> => {
-    const { text, skillIds, attachments } = parseIpcRequest(chatSendRequestSchema, CHAT_SEND_CHANNEL, request)
-    let promptText =
-      skillIds && skillIds.length > 0 ? expandExplicitSkills(agentDir, skillIds, text, resolveGlobalSkillsDir()) : text
-    if (attachments && attachments.length > 0) {
-      promptText = formatAttachmentBlocks(attachments, promptText)
+  ipcMain.handle(CHAT_STAGE_IMAGE_CHANNEL, async (_event, request: unknown): Promise<StagedImagePreview> => {
+    const parsed = parseIpcRequest(chatStageImageRequestSchema, CHAT_STAGE_IMAGE_CHANNEL, request)
+    const router = await getRouter()
+    const caps = assertImageSupported(router)
+    const effectiveSessionId = parsed.sessionId ?? router.getSessionId()
+    if (imageStageStore.getSessionCount(effectiveSessionId) >= caps.maxImagesPerMessage) {
+      throw new Error(`单条消息最多附带 ${caps.maxImagesPerMessage} 张图片`)
     }
-    memoryHooks.onUserMessage?.()
+    if (parsed.kind === 'path') {
+      return imageStageStore.stageFromPath(parsed.filePath, effectiveSessionId)
+    }
+    return imageStageStore.stageFromBytes(parsed.bytes, {
+      fileName: parsed.fileName,
+      sessionId: effectiveSessionId,
+    })
+  })
+
+  ipcMain.handle(CHAT_UNSTAGE_IMAGE_CHANNEL, (_event, request: unknown): void => {
+    const parsed = parseIpcRequest(chatUnstageImageRequestSchema, CHAT_UNSTAGE_IMAGE_CHANNEL, request)
+    if (parsed.id) {
+      imageStageStore.remove(parsed.id)
+    } else if (parsed.sessionId) {
+      imageStageStore.clearSession(parsed.sessionId)
+    } else {
+      imageStageStore.clearAll()
+    }
+  })
+
+  ipcMain.handle(CHAT_READ_TEXT_FILE_CHANNEL, (_event, request: unknown): ChatTextFileAttachment => {
+    const { filePath } = parseIpcRequest(chatReadTextFileRequestSchema, CHAT_READ_TEXT_FILE_CHANNEL, request)
+    const kind = classifyLocalFilePath(filePath)
+    if (kind === 'pdf') {
+      throw new Error('PDF 文件请通过知识库附件导入，不支持作为文本文件直接读取')
+    }
+    if (kind === 'image') {
+      throw new Error('图片文件请通过图片附件上传，不支持作为文本文件读取')
+    }
+    if (kind !== 'text-file') {
+      throw new Error(`不支持的文本文件格式：${basename(filePath)}`)
+    }
+    return readAndValidateTextFile(filePath)
+  })
+
+  ipcMain.handle(
+    CHAT_PICK_ATTACHMENT_CHANNEL,
+    async (_event, request?: unknown): Promise<ChatPickAttachmentResponse> => {
+      const parsed = parseIpcRequest(chatPickAttachmentRequestSchema, CHAT_PICK_ATTACHMENT_CHANNEL, request)
+      const sessionId = parsed?.sessionId
+      const router = await getRouter()
+      const caps = router.getInputCapabilities()
+      const supportsImage = caps.modalities.includes('image')
+      const effectiveSessionId = sessionId ?? router.getSessionId()
+
+      const dialogApi = getDialogApi()
+      if (!dialogApi) throw new Error('文件选择对话框不可用')
+
+      const supportedExtensions = supportsImage
+        ? ['pdf', ...PICKER_TEXT_EXTENSIONS, ...PICKER_IMAGE_EXTENSIONS]
+        : ['pdf', ...PICKER_TEXT_EXTENSIONS]
+      const filters: FileFilter[] = [
+        { name: '支持的附件', extensions: supportedExtensions },
+        { name: 'PDF 文档', extensions: ['pdf'] },
+        { name: '文本与代码文件', extensions: PICKER_TEXT_EXTENSIONS },
+        ...(supportsImage ? [{ name: '图片', extensions: PICKER_IMAGE_EXTENSIONS }] : []),
+      ]
+      const options: OpenDialogOptions = {
+        title: '选择附件',
+        properties: ['openFile', 'multiSelections'],
+        filters,
+      }
+      const win = getWindow()
+      const result = win ? await dialogApi.showOpenDialog(win, options) : await dialogApi.showOpenDialog(options)
+      if (result.canceled || result.filePaths.length === 0) {
+        return { items: [] }
+      }
+
+      const items: PickedAttachmentItem[] = []
+      const errors: string[] = []
+      for (const filePath of result.filePaths) {
+        const fileName = basename(filePath)
+        const kind = classifyLocalFilePath(filePath)
+        try {
+          if (kind === 'pdf') {
+            if (!extras.enqueuePdfImport) {
+              errors.push(`当前未启用 PDF 知识库导入：${fileName}`)
+              continue
+            }
+            validateLocalPdfPath(filePath)
+            const jobId = extras.enqueuePdfImport(filePath, sessionId)
+            items.push({ kind: 'pdf', jobId, fileName, ...(sessionId ? { sessionId } : {}) })
+          } else if (kind === 'image') {
+            if (!supportsImage) {
+              errors.push(`当前模型${caps.modelName ? `（${caps.modelName}）` : ''}不支持图片输入：${fileName}`)
+              continue
+            }
+            if (imageStageStore.getSessionCount(effectiveSessionId) >= caps.maxImagesPerMessage) {
+              errors.push(`单条消息最多附带 ${caps.maxImagesPerMessage} 张图片：${fileName}`)
+              continue
+            }
+            const image = imageStageStore.stageFromPath(filePath, effectiveSessionId)
+            items.push({ kind: 'image', image })
+          } else if (kind === 'text-file') {
+            const file = readAndValidateTextFile(filePath)
+            items.push({ kind: 'text-file', file })
+          } else {
+            errors.push(`不支持的文件格式：${fileName}`)
+          }
+        } catch (err) {
+          errors.push(`${fileName}：${errorMessageOf(err)}`)
+        }
+      }
+      return { items, ...(errors.length > 0 ? { errors } : {}) }
+    }
+  )
+
+  ipcMain.handle(CHAT_SEND_CHANNEL, async (_event, request: unknown): Promise<ChatSendResponse> => {
+    const { text, skillIds, attachments, imageIds, textFiles } = parseIpcRequest(
+      chatSendRequestSchema,
+      CHAT_SEND_CHANNEL,
+      request
+    )
     let router = await getRouter()
     // 切换开关、MCP 或 Skills 配置更新时 Router 忙碌：等空闲后的下一次发送先重建以应用最新状态（长期记忆会话内冻结，不触发中途重建）
     if (
@@ -447,7 +671,25 @@ export function registerChatIpc(
       await rebuildIdleRouter()
       router = await getRouter()
     }
-    return { messageId: await router.send(promptText) }
+    let images: ImageContent[] | undefined
+    if (imageIds && imageIds.length > 0) {
+      const caps = assertImageSupported(router)
+      if (imageIds.length > caps.maxImagesPerMessage) {
+        throw new Error(`单条消息最多附带 ${caps.maxImagesPerMessage} 张图片`)
+      }
+      const taken = imageStageStore.takeImages(imageIds)
+      images = taken.images
+    }
+    let promptText =
+      skillIds && skillIds.length > 0 ? expandExplicitSkills(agentDir, skillIds, text, resolveGlobalSkillsDir()) : text
+    if (textFiles && textFiles.length > 0) {
+      promptText = formatTextFileBlocks(textFiles, promptText)
+    }
+    if (attachments && attachments.length > 0) {
+      promptText = formatAttachmentBlocks(attachments, promptText)
+    }
+    memoryHooks.onUserMessage?.()
+    return { messageId: await router.send(promptText, images) }
   })
 
   ipcMain.handle(CHAT_STATUS_CHANNEL, async (): Promise<ChatStatusResponse> => {
@@ -459,6 +701,7 @@ export function registerChatIpc(
       sendShortcut: getSendShortcutSetting(db),
       systemPrompt: getSystemPromptSetting(db),
       checkpoint: null,
+      inputCapabilities: DEFAULT_CHAT_INPUT_CAPABILITIES,
     }
     try {
       const router = await getRouter()
@@ -470,6 +713,7 @@ export function registerChatIpc(
         sendShortcut: getSendShortcutSetting(db),
         systemPrompt: getSystemPromptSetting(db),
         checkpoint: router.getCheckpoint(),
+        inputCapabilities: router.getInputCapabilities(),
       }
     } catch {
       // Router 尚未就绪或创建失败时，档位仍需可读；可用档位为空时 UI 隐藏控件
@@ -529,6 +773,8 @@ export function registerChatIpc(
     uiTracker.reset()
     const captured = routerSlot.current()
     const current = await captured?.catch(() => undefined)
+    const oldSessionId = current?.getSessionId() ?? getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined
+    if (oldSessionId) imageStageStore.clearSession(oldSessionId)
     if (current) routerSlot.release(captured, current, disposeRouter)
     const nextRouter = await getRouter()
     memoryHooks.onSessionBoundary?.()
@@ -545,7 +791,7 @@ export function registerChatIpc(
     const currentId = getSetting(db, CHAT_CURRENT_SESSION_KEY)
     const summaries = sessions.map((session) => ({
       id: session.id,
-      title: session.name?.trim() || stripUserMetaBlocks(session.firstMessage).trim().slice(0, 32) || '（空会话）',
+      title: deriveSessionTitle(session),
       messageCount: session.messageCount,
       modified: session.modified.toISOString(),
       current: session.id === currentId,
@@ -567,6 +813,8 @@ export function registerChatIpc(
     uiTracker.reset()
     const captured = routerSlot.current()
     const current = await captured?.catch(() => undefined)
+    const oldSessionId = current?.getSessionId() ?? getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined
+    if (oldSessionId) imageStageStore.clearSession(oldSessionId)
     if (current) routerSlot.release(captured, current, disposeRouter)
     const switchedRouter = await getRouter()
     memoryHooks.onSessionBoundary?.()
@@ -602,6 +850,7 @@ export function registerChatIpc(
     }
     const { filePath, fileName } = resolveSafeSessionFile(agentDir, foundPath)
     const wasCurrent = id === getSetting(db, CHAT_CURRENT_SESSION_KEY)
+    imageStageStore.clearSession(id)
 
     if (wasCurrent) {
       memoryHooks.onSessionDeleted?.()

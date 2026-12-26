@@ -10,6 +10,8 @@ import {
   CHAT_LIST_SESSIONS_CHANNEL,
   CHAT_NEW_SESSION_CHANNEL,
   CHAT_NOTICE_CHANNEL,
+  CHAT_PICK_ATTACHMENT_CHANNEL,
+  CHAT_READ_TEXT_FILE_CHANNEL,
   CHAT_REGENERATE_CHANNEL,
   CHAT_RESUME_CHECKPOINT_CHANNEL,
   CHAT_RESUME_TASK_CHANNEL,
@@ -19,6 +21,7 @@ import {
   CHAT_SET_SYSTEM_PROMPT_CHANNEL,
   CHAT_SET_THINKING_LEVEL_CHANNEL,
   CHAT_SET_UI_ENABLED_CHANNEL,
+  CHAT_STAGE_IMAGE_CHANNEL,
   CHAT_STOP_CHANNEL,
   CHAT_STATUS_CHANNEL,
   CHAT_STREAM_CHANNEL,
@@ -28,6 +31,7 @@ import {
   CHAT_THINKING_CHANNEL,
   CHAT_UI_CHANNEL,
   CHAT_UNDO_DELETE_SESSION_CHANNEL,
+  CHAT_UNSTAGE_IMAGE_CHANNEL,
   RAG_IMPORT_EVENT_CHANNEL,
   RAG_IMPORT_FILE_CHANNEL,
   RAG_IMPORT_PICK_CHANNEL,
@@ -86,12 +90,39 @@ function listen<T>(channel: string, listener: (payload: T) => void): () => void 
 }
 
 const api: ChatApi & WindowApi & MemoryApi & KnowledgeUploadApi & McpApi & SkillsApi = {
-  sendChatMessage: (text, skillIds, attachments) =>
+  sendChatMessage: (text, skillIds, attachments, options) =>
     ipcRenderer.invoke(CHAT_SEND_CHANNEL, {
       text,
       ...(skillIds && skillIds.length > 0 ? { skillIds } : {}),
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      ...(options?.imageIds && options.imageIds.length > 0 ? { imageIds: options.imageIds } : {}),
+      ...(options?.textFiles && options.textFiles.length > 0 ? { textFiles: options.textFiles } : {}),
     }),
+  stageImagePath: (file, sessionId) => {
+    const filePath = webUtils.getPathForFile(file)
+    if (!filePath) return Promise.reject(new Error('无法读取本地图片路径'))
+    return ipcRenderer.invoke(CHAT_STAGE_IMAGE_CHANNEL, {
+      kind: 'path',
+      filePath,
+      ...(sessionId ? { sessionId } : {}),
+    })
+  },
+  stageImageBytes: (bytes, mimeType, fileName, sessionId) =>
+    ipcRenderer.invoke(CHAT_STAGE_IMAGE_CHANNEL, {
+      kind: 'bytes',
+      bytes,
+      ...(mimeType ? { mimeType } : {}),
+      ...(fileName ? { fileName } : {}),
+      ...(sessionId ? { sessionId } : {}),
+    }),
+  unstageImage: (request) => ipcRenderer.invoke(CHAT_UNSTAGE_IMAGE_CHANNEL, request),
+  readTextFileAttachment: (file) => {
+    const filePath = webUtils.getPathForFile(file)
+    if (!filePath) return Promise.reject(new Error('无法读取本地文件路径'))
+    return ipcRenderer.invoke(CHAT_READ_TEXT_FILE_CHANNEL, { filePath })
+  },
+  pickChatAttachments: (sessionId) =>
+    ipcRenderer.invoke(CHAT_PICK_ATTACHMENT_CHANNEL, sessionId ? { sessionId } : undefined),
   getChatStatus: () => ipcRenderer.invoke(CHAT_STATUS_CHANNEL),
   setThinkingTier: (tier: ThinkingTier) => ipcRenderer.invoke(CHAT_SET_THINKING_LEVEL_CHANNEL, { tier }),
   setUiBlocksEnabled: (enabled: boolean) => ipcRenderer.invoke(CHAT_SET_UI_ENABLED_CHANNEL, { enabled }),
