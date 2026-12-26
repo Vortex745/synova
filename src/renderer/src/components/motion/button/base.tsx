@@ -125,7 +125,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
       <motion.button
         ref={ref}
         type="button"
-        whileTap={reduce ? undefined : { scale: pressScale }}
+        whileTap={reduce || pressScale === 1 ? undefined : { scale: pressScale }}
         transition={SPRING_PRESS}
         onPointerDown={handlePointerDown}
         onClick={handleClick}
@@ -200,7 +200,7 @@ export const ButtonLink = forwardRef<HTMLAnchorElement, ButtonLinkProps>(
     return (
       <motion.a
         ref={ref}
-        whileTap={reduce ? undefined : { scale: pressScale }}
+        whileTap={reduce || pressScale === 1 ? undefined : { scale: pressScale }}
         transition={SPRING_PRESS}
         className={cn(
           "inline-flex max-w-full shrink-0 items-center justify-center font-medium select-none",

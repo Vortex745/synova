@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { CHAT_IMAGE_MAX_BYTES, CHAT_TEXT_FILE_MAX_BYTES } from '../shared/protocol.ts'
+import {
+  CHAT_IMAGE_MAX_BYTES,
+  CHAT_TEXT_FILE_MAX_BYTES,
+  MODEL_CONTEXT_WINDOW_MAX,
+  MODEL_CONTEXT_WINDOW_MIN,
+} from '../shared/protocol.ts'
 import {
   chatPickAttachmentRequestSchema,
   chatReadTextFileRequestSchema,
@@ -10,6 +15,9 @@ import {
   chatUnstageImageRequestSchema,
   memoryReadTopicRequestSchema,
   memorySetPinnedRequestSchema,
+  modelCheckRequestSchema,
+  modelDetectRequestSchema,
+  modelSlotInputSchema,
   parseIpcRequest,
   ragImportFileRequestSchema,
   ragSearchTestRequestSchema,
@@ -167,4 +175,173 @@ test('chat:read-text-file, chat:unstage-image, and chat:pick-attachment validate
   assert.deepEqual(parseIpcRequest(chatPickAttachmentRequestSchema, 'chat:pick-attachment', { sessionId: '  s1  ' }), {
     sessionId: 's1',
   })
+})
+
+test('models IPC schemas validate URLs, strip trailing slashes, enforce contextWindow bounds, and reject blank models', () => {
+  const validSave = parseIpcRequest(modelSlotInputSchema, 'models:save', {
+    slot: 'chat',
+    protocol: 'openai-compatible',
+    baseUrl: '  https://api.example.com/v1///  ',
+    apiKey: '  ',
+    model: '  gpt-4o  ',
+    supportsVision: true,
+    contextWindow: 128000,
+  })
+  assert.deepEqual(validSave, {
+    slot: 'chat',
+    protocol: 'openai-compatible',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: '',
+    model: 'gpt-4o',
+    supportsVision: true,
+    contextWindow: 128000,
+  })
+
+  assert.throws(() =>
+    parseIpcRequest(modelSlotInputSchema, 'models:save', {
+      slot: 'chat',
+      protocol: 'openai-compatible',
+      baseUrl: 'ftp://api.example.com/v1',
+      apiKey: '',
+      model: 'gpt-4o',
+      supportsVision: false,
+      contextWindow: 8192,
+    })
+  )
+  assert.throws(() =>
+    parseIpcRequest(modelSlotInputSchema, 'models:save', {
+      slot: 'chat',
+      protocol: 'openai-compatible',
+      baseUrl: 'not-a-url',
+      apiKey: '',
+      model: 'gpt-4o',
+      supportsVision: false,
+      contextWindow: 8192,
+    })
+  )
+
+  assert.throws(() =>
+    parseIpcRequest(modelSlotInputSchema, 'models:save', {
+      slot: 'chat',
+      protocol: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-1',
+      model: '   ',
+      supportsVision: false,
+      contextWindow: 8192,
+    })
+  )
+
+  assert.equal(MODEL_CONTEXT_WINDOW_MAX, 1_048_576)
+
+  assert.equal(
+    parseIpcRequest(modelSlotInputSchema, 'models:save', {
+      slot: 'chat',
+      protocol: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-1',
+      model: 'gpt-4o',
+      supportsVision: false,
+      contextWindow: 1_000_000,
+    }).contextWindow,
+    1_000_000
+  )
+
+  assert.equal(
+    parseIpcRequest(modelSlotInputSchema, 'models:save', {
+      slot: 'chat',
+      protocol: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-1',
+      model: 'gpt-4o',
+      supportsVision: false,
+      contextWindow: 1_048_576,
+    }).contextWindow,
+    1_048_576
+  )
+
+  assert.throws(() =>
+    parseIpcRequest(modelSlotInputSchema, 'models:save', {
+      slot: 'chat',
+      protocol: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-1',
+      model: 'gpt-4o',
+      supportsVision: false,
+      contextWindow: MODEL_CONTEXT_WINDOW_MIN - 1,
+    })
+  )
+  assert.throws(() =>
+    parseIpcRequest(modelSlotInputSchema, 'models:save', {
+      slot: 'chat',
+      protocol: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-1',
+      model: 'gpt-4o',
+      supportsVision: false,
+      contextWindow: 1_048_577,
+    })
+  )
+
+  assert.equal(
+    parseIpcRequest(modelSlotInputSchema, 'models:save', {
+      slot: 'worker',
+      protocol: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: '',
+      model: 'gpt-4o',
+      supportsVision: false,
+      contextWindow: 128000,
+      followPrimary: true,
+    }).followPrimary,
+    true
+  )
+  assert.equal(
+    parseIpcRequest(modelSlotInputSchema, 'models:save', {
+      slot: 'worker',
+      protocol: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: '',
+      model: 'gpt-4o',
+      supportsVision: false,
+      contextWindow: 128000,
+      followPrimary: false,
+    }).followPrimary,
+    false
+  )
+  assert.throws(() =>
+    parseIpcRequest(modelSlotInputSchema, 'models:save', {
+      slot: 'worker',
+      protocol: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: '',
+      model: 'gpt-4o',
+      supportsVision: false,
+      contextWindow: 128000,
+      followPrimary: 'yes',
+    })
+  )
+
+  assert.deepEqual(
+    parseIpcRequest(modelDetectRequestSchema, 'models:detect', {
+      protocol: 'openai-compatible',
+      baseUrl: 'http://localhost:11434/v1/',
+      apiKey: '  sk-test  ',
+    }),
+    {
+      protocol: 'openai-compatible',
+      baseUrl: 'http://localhost:11434/v1',
+      apiKey: 'sk-test',
+    }
+  )
+  assert.throws(() =>
+    parseIpcRequest(modelDetectRequestSchema, 'models:detect', {
+      protocol: 'anthropic',
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-test',
+    })
+  )
+
+  assert.deepEqual(parseIpcRequest(modelCheckRequestSchema, 'models:check', { slot: 'ocr' }), { slot: 'ocr' })
+  assert.throws(() => parseIpcRequest(modelCheckRequestSchema, 'models:check', { slot: 'unknown' }))
 })

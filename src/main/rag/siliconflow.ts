@@ -78,7 +78,7 @@ export function createSiliconFlowClient(opts: {
   fetchImpl?: typeof fetch
   retryDelayMs?: number
 }): SiliconFlowClient {
-  const baseUrl = opts.baseUrl ?? SILICONFLOW_BASE_URL
+  const baseUrl = (opts.baseUrl ?? SILICONFLOW_BASE_URL).replace(/\/+$/, '')
   const doFetch = opts.fetchImpl ?? fetch
   const retryDelayMs = opts.retryDelayMs ?? 1000
 
@@ -91,9 +91,11 @@ export function createSiliconFlowClient(opts: {
         if (attempt >= (lastStatus === 429 ? 4 : 3)) break
         await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt * (lastStatus === 429 ? 10 : 1)))
       }
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`
       const response = await doFetch(`${baseUrl}${path}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opts.apiKey}` },
+        headers,
         body: JSON.stringify(body),
       })
       const bodyText = await response.text()

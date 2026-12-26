@@ -9,6 +9,8 @@ import { openDb } from './db.ts'
 import { createLogger, initLogger } from './logger.ts'
 import { registerMcpIpc } from './mcp/ipc.ts'
 import { registerMemoryIpc } from './memory/ipc.ts'
+import { registerModelsIpc } from './models/ipc.ts'
+import { syncConfiguredPiModels } from './models/service.ts'
 import { registerSkillsIpc } from './skills/ipc.ts'
 import { ensurePiProviderSeed } from './rag/pi-seed.ts'
 import { parsePdf } from './rag/pymupdf.ts'
@@ -117,15 +119,17 @@ void app
   .then(() => {
     const db = openDb()
     const userData = app.getPath('userData')
+    const agentDir = join(userData, 'pi-agent')
     // pi 只在 createAgentSession 时读 models.json，而 registerChatIpc 注册即建 Router：
     // seed 必须先于它落盘，否则 real 是唯一模式时首启会拿着空 provider 起会话
-    ensurePiProviderSeed(db, join(userData, 'pi-agent'))
+    ensurePiProviderSeed(db, agentDir)
+    syncConfiguredPiModels(db, agentDir)
     const ragWorkRoot = join(userData, 'rag-work')
     const ragService = createRagService({
       db,
       workRoot: ragWorkRoot,
       parsePdf: (pdfPath, outDir) => parsePdf({ pdfPath, outDir }),
-      agentDir: join(userData, 'pi-agent'),
+      agentDir,
       logFilePath,
     })
     let memoryIpc: ReturnType<typeof registerMemoryIpc> | null = null
@@ -155,15 +159,20 @@ void app
     // 记忆整理完成或专题写入后仅刷新设置页 UI；当前会话保持冻结快照，新建/切换会话时生效
     memoryIpc = registerMemoryIpc({ getWindow: () => mainWin })
     registerMcpIpc({
-      agentDir: join(userData, 'pi-agent'),
+      agentDir,
       getRuntimeStatus: chatIpc.getMcpRuntimeStatus,
       onMcpUpdated: chatIpc.notifyMcpUpdated,
     })
     registerSkillsIpc({
       getWindow: () => mainWin,
       db,
-      agentDir: join(userData, 'pi-agent'),
+      agentDir,
       onSkillsUpdated: chatIpc.notifySkillsUpdated,
+    })
+    registerModelsIpc({
+      db,
+      agentDir,
+      onChatModelUpdated: chatIpc.notifyModelUpdated,
     })
     ipcMain.handle(WIN_SET_OVERLAY_CHANNEL, (_event, request: unknown) => {
       parseIpcRequest(windowSetOverlayRequestSchema, WIN_SET_OVERLAY_CHANNEL, request)

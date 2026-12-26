@@ -52,6 +52,8 @@ export interface MorphingModalProps {
   ariaLabel?: string;
   /** Classes merged onto the dialog panel. */
   className?: string;
+  /** Whether content behind the modal scales and blurs back. Default: true */
+  recede?: boolean;
   /** Override any built-in string. */
   labels?: Partial<MorphingModalMessages>;
 }
@@ -63,6 +65,7 @@ export function MorphingModal({
   placement = "bottom",
   ariaLabel,
   className,
+  recede = true,
   labels,
 }: MorphingModalProps) {
   const t = useMessages("morphingModal", morphingModalMessages, labels);
@@ -74,7 +77,7 @@ export function MorphingModal({
   const [headingId, setHeadingId] = useState<string>();
   const [nonce, setNonce] = useState(0);
   useMotionReplay("panel", () => setNonce((value) => value + 1));
-  useRecede(open);
+  useRecede(open && recede);
 
   // Focus moves into the panel on open, Tab stays inside it, Escape closes,
   // and focus returns to the opener on close.

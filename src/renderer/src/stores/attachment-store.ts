@@ -123,7 +123,7 @@ function resolveSessionKey(sessionId: string | null | undefined): string {
 function formatUnsupportedImageError(capabilities: ChatInputCapabilities): string {
   const modelName = capabilities.modelName?.trim()
   const modelLabel = modelName ? `（${modelName}）` : ''
-  return `当前模型${modelLabel}不支持图片输入，请在 models.json 中配置支持视觉的模型`
+  return `当前模型${modelLabel}不支持图片输入，请在「设置 → 模型」中开启图片识别或更换支持视觉的模型`
 }
 
 export function shouldFoldLargePaste(text: string): boolean {

@@ -56,11 +56,15 @@ function readNoul(answer: SystemOneAnswer | undefined): number {
   return typeof value === 'number' ? value : 0
 }
 
-async function embedWindows(client: SiliconFlowClient, windows: Array<{ content: string }>): Promise<Buffer[]> {
+async function embedWindows(
+  client: SiliconFlowClient,
+  windows: Array<{ content: string }>,
+  embedModel: string = MODEL_EMBED
+): Promise<Buffer[]> {
   const vectors: Buffer[] = []
   for (let start = 0; start < windows.length; start += EMBED_BATCH_SIZE) {
     const batch = windows.slice(start, start + EMBED_BATCH_SIZE).map((window) => window.content)
-    const embedded = await client.embed({ model: MODEL_EMBED, input: batch })
+    const embedded = await client.embed({ model: embedModel, input: batch })
     vectors.push(...embedded.map((vector) => toBuffer(normalize(vector))))
   }
   return vectors
@@ -68,14 +72,21 @@ async function embedWindows(client: SiliconFlowClient, windows: Array<{ content:
 
 const ragLog = createLogger('rag')
 
+export interface ImportQueueResolvedModels {
+  ocr: { client: SiliconFlowClient; model: string }
+  embedding: { client: SiliconFlowClient; model: string }
+  decision?: { client: SiliconFlowClient; model: string }
+}
+
 export function createImportQueue(deps: {
   db: AppDb
   client: SiliconFlowClient
   parsePdf: (pdfPath: string, outDir: string) => Promise<ParseResult>
   onEvent: (event: RagImportEvent) => void
   workRoot: string
+  resolveModels?: () => ImportQueueResolvedModels
 }): { enqueue(filePath: string, sessionId?: string): string } {
-  const { db, client, parsePdf, onEvent, workRoot } = deps
+  const { db, client, parsePdf, onEvent, workRoot, resolveModels } = deps
   let chain: Promise<void> = Promise.resolve()
 
   const emit = (
@@ -101,6 +112,13 @@ export function createImportQueue(deps: {
   const runJob = async (jobId: string, filePath: string, sessionId: string | undefined): Promise<void> => {
     const fileName = basename(filePath.replace(/\\/g, '/'))
     const startedAt = Date.now()
+    const resolvedModels = resolveModels?.()
+    const ocrClient = resolvedModels?.ocr.client ?? client
+    const ocrModel = resolvedModels?.ocr.model ?? MODEL_OCR
+    const embedClient = resolvedModels?.embedding.client ?? client
+    const embedModel = resolvedModels?.embedding.model ?? MODEL_EMBED
+    const decisionClient = resolvedModels?.decision?.client ?? client
+    const decisionModel = resolvedModels?.decision?.model ?? MODEL_DECISION
     try {
       beginStage(jobId, fileName, sessionId, 'parsing')
       const parse = await parsePdf(filePath, join(workRoot, jobId))
@@ -114,8 +132,8 @@ export function createImportQueue(deps: {
           if (!page.imagePath) throw new Error(`第 ${i + 1} 页缺少 OCR 渲染图片`)
           const base64 = readFileSync(page.imagePath).toString('base64')
           text = sanitizeOcrText(
-            await client.chatComplete({
-              model: MODEL_OCR,
+            await ocrClient.chatComplete({
+              model: ocrModel,
               messages: [
                 {
                   role: 'user',
@@ -137,7 +155,7 @@ export function createImportQueue(deps: {
       if (windows.length === 0) throw new Error('文档没有可索引的文本')
 
       beginStage(jobId, fileName, sessionId, 'indexing')
-      const vectors = await embedWindows(client, windows)
+      const vectors = await embedWindows(embedClient, windows, embedModel)
       if (vectors.length !== windows.length) throw new Error('向量数量与窗口数量不一致')
 
       const combined = pageTexts.join('\n\n')
@@ -149,8 +167,8 @@ export function createImportQueue(deps: {
       let status: RagDocStatus
       let formatIssues: string | null
       try {
-        const answers = await client.systemOne({
-          model: MODEL_DECISION,
+        const answers = await decisionClient.systemOne({
+          model: decisionModel,
           state: { title, summary, excerpt: combined.slice(0, JUDGE_EXCERPT_CHARS) },
           questions: JUDGE_QUESTIONS,
         })
@@ -179,7 +197,7 @@ export function createImportQueue(deps: {
         },
         windows,
         vectors,
-        MODEL_EMBED
+        embedModel
       )
       updateImport(db, jobId, { status: 'done', stage: 'done', docId, finishedAt: new Date().toISOString() })
       ragLog.info('import done', {

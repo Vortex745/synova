@@ -11,7 +11,8 @@ export interface AnswerSource {
 export async function answerQuestion(
   client: SiliconFlowClient,
   query: string,
-  passages: RetrievedPassage[]
+  passages: RetrievedPassage[],
+  model = MODEL_LLM
 ): Promise<{ answer: string; sources: AnswerSource[] }> {
   if (passages.length === 0) {
     return { answer: '知识库中还没有可用的文档段落。', sources: [] }
@@ -21,7 +22,7 @@ export async function answerQuestion(
     passages.map((p, i) => `[${i + 1}] 《${p.docTitle}》· ${p.heading}\n${p.content}`).join('\n\n') +
     `\n\n问题：${query}`
   const content = await client.chatComplete({
-    model: MODEL_LLM,
+    model,
     temperature: 0,
     messages: [
       { role: 'system', content: system },

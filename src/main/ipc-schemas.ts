@@ -3,6 +3,10 @@ import {
   CHAT_IMAGE_MAX_BYTES,
   CHAT_TEXT_FILE_MAX_BYTES,
   CHAT_TEXT_FILE_MAX_PER_MESSAGE,
+  MODEL_CONTEXT_WINDOW_MAX,
+  MODEL_CONTEXT_WINDOW_MIN,
+  MODEL_PROTOCOLS,
+  MODEL_SLOT_IDS,
   normalizeSystemPrompt,
   SANDBOX_MODES,
   SEND_SHORTCUTS,
@@ -239,6 +243,41 @@ export const skillsImportRequestSchema = z.object({
 
 export const skillsDeleteRequestSchema = z.object({
   id: z.string().trim().min(1),
+})
+
+export const modelBaseUrlSchema = z
+  .string()
+  .trim()
+  .min(1, '请填写接口地址')
+  .refine((val) => {
+    try {
+      const parsed = new URL(val)
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+    } catch {
+      return false
+    }
+  }, '接口地址需为合法的 http 或 https URL')
+  .transform((val) => val.replace(/\/+$/, ''))
+
+export const modelSlotInputSchema = z.object({
+  slot: z.enum(MODEL_SLOT_IDS),
+  protocol: z.enum(MODEL_PROTOCOLS),
+  baseUrl: modelBaseUrlSchema,
+  apiKey: z.string().trim(),
+  model: z.string().trim().min(1, '请填写或选择模型名称'),
+  supportsVision: z.boolean(),
+  contextWindow: z.number().int().min(MODEL_CONTEXT_WINDOW_MIN).max(MODEL_CONTEXT_WINDOW_MAX),
+  followPrimary: z.boolean().optional(),
+})
+
+export const modelDetectRequestSchema = z.object({
+  protocol: z.enum(MODEL_PROTOCOLS),
+  baseUrl: modelBaseUrlSchema,
+  apiKey: z.string().trim(),
+})
+
+export const modelCheckRequestSchema = z.object({
+  slot: z.enum(MODEL_SLOT_IDS),
 })
 
 export function parseIpcRequest<T extends z.ZodType>(schema: T, channel: string, request: unknown): z.infer<T> {
