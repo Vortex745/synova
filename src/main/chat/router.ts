@@ -3,7 +3,6 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   createAgentSession,
-  createBashToolDefinition,
   defineTool,
   type AgentSessionEvent,
   loadProjectContextFiles,
@@ -74,6 +73,8 @@ import { loadAppMcpConfig } from './mcp-config.ts'
 import type { McpRuntimeStatus } from '../mcp/service.ts'
 import { formatMemorySnapshotSection, readMemoryOverview, readMemorySnapshot } from '../memory/consolidator.ts'
 import { createLogger } from '../logger.ts'
+import { createLocalSandboxBackend } from '../sandbox/backend.ts'
+import { createSandboxGuardExtension } from '../sandbox/extension.ts'
 import { listTopics, readTopic, writeTopic } from '../memory/store.ts'
 import { searchTranscripts, type TranscriptSearchHit } from '../memory/transcript-search.ts'
 
@@ -529,10 +530,14 @@ function isUnconfiguredError(message: string): boolean {
   return /api key/i.test(message)
 }
 
+export const ROUTER_IDENTITY_REPLY =
+  '我是Synova，一个能帮你完成日常任务的AI助手。我可以帮你完成问答交流与图文文件分析、PDF 与本地知识库检索、代码编写与文件处理、命令执行与后台多步任务、长期记忆与历史对话查询，以及调用自定义技能和 MCP 工具等任务，有需要可以跟我说。'
+
 const ROUTER_PREAMBLE =
-  '你是 Synova 的主会话助手（Router），常驻对话流，负责理解用户意图、直接完成轻量请求、协调后台 Worker 与维护长期记忆。'
+  '你是 Synova，一个能帮用户完成日常任务的 AI 助手，常驻对话流，负责理解用户意图、直接完成轻量请求、协调后台任务与维护长期记忆。'
 
 const ROUTER_CORE_GUIDELINES = [
+  `当用户询问「你是谁」或类似自我介绍问题时，不要提及内部架构或底层工具名，直接回复：「${ROUTER_IDENTITY_REPLY}」（如用户使用其他语言，按相同含义对应回复）。`,
   '回答简洁直接，匹配用户语言；涉及文件、命令或资料来源时明确标出路径或出处。',
   '未经工具或上下文确认的事实、文件状态或执行结果不要猜测或编造。',
 ] as const
@@ -580,11 +585,7 @@ const longRun = target - easy - tempo
 const ROUTER_THINKING_BUDGETS = { minimal: 1024, low: 2048, medium: 4096, high: 7168 }
 
 function createRouterBashTool(cwd: string) {
-  return defineTool({
-    ...createBashToolDefinition(cwd),
-    promptSnippet: '执行单步只读命令（查看状态、列目录、读取技能或文件片段）',
-    promptGuidelines: [],
-  })
+  return createLocalSandboxBackend(cwd).createRouterBashTool('执行单步只读命令（查看状态、列目录、读取技能或文件片段）')
 }
 
 // dispatch_task：把重活派给独立 Worker。taskId 由主进程生成，通过工具返回值回给模型
@@ -929,11 +930,17 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
     mode === 'real' && agentDir && options.acp
       ? await loadAcpExtension({ agentDir, cwd: sessionCwd, guard: options.acp })
       : undefined
+  // 主对话 bash 硬锁只读：无论 Worker 处于审查模式还是完全访问模式，Router 始终禁止写删与系统变更命令
+  const routerSandboxExtension = createSandboxGuardExtension({
+    profile: 'router-readonly',
+    cwd: sessionCwd,
+    agentDir,
+  })
   // MCP 扩展随 Router 注入；pi-subagents 只挂 Worker（Router 不留重叠委派路径），此处不加载子代理扩展
   const extensions = await loadAppExtensions({
     cwd: sessionCwd,
     loadConfig: () => mcpConfig,
-    ...(acpExtension ? { extraFactories: [acpExtension] } : {}),
+    extraFactories: [routerSandboxExtension, ...(acpExtension ? [acpExtension] : [])],
   })
   for (const error of extensions.errors) {
     onNotice({ kind: 'extension-warning', message: `扩展 ${error.path} 加载失败：${error.error}` })

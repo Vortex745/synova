@@ -18,6 +18,7 @@ import { AgentProgress } from '@/components/agents/loading-states/agent-progress
 import { useChatStore, timelineKey, type GroupPos, type TaskLine } from '@/stores/chat-store'
 import type { TimelineRef } from '@/stores/chat-store'
 import { Markdown } from '@/components/chat/markdown'
+import { ApprovalCard } from '@/components/chat/approval-card'
 import { MessageImageGrid, MessageTextFileCard, type AttachmentPreviewTarget } from '@/components/chat/attachment-cards'
 import { MessagePdfCard } from '@/components/chat/pdf-upload-card'
 import { RoseFigure } from '@/components/chat/rose-figure'
@@ -604,6 +605,13 @@ export function AwaitingRow({ active }: { active: boolean }) {
   )
 }
 
+function ApprovalRow({ id }: { id: string }) {
+  const approval = useChatStore((s) => s.approvalsById[id])
+  const resolveApproval = useChatStore((s) => s.resolveApproval)
+  if (!approval) return null
+  return <ApprovalCard approval={approval} onResolve={resolveApproval} />
+}
+
 // 结构分发：props 是 ref 对象 + 结构级标记（都只随 refs 变化 → 每 chunk 几乎全跳过）
 export const TimelineEntry = memo(function TimelineEntry({
   entry,
@@ -621,6 +629,7 @@ export const TimelineEntry = memo(function TimelineEntry({
   if (entry.kind === 'message') {
     inner = <MessageRow id={entry.id} isLastAssistant={isLastAssistant} onPreviewAttachment={onPreviewAttachment} />
   } else if (entry.kind === 'thinking') inner = <ThinkingBlock thinkingKey={entry.key} />
+  else if (entry.kind === 'approval') inner = <ApprovalRow id={entry.id} />
   else inner = <CompactionRow seq={entry.seq} />
   return (
     <ThreadRow rowKey={key} data-gpos={groupPos ?? undefined}>

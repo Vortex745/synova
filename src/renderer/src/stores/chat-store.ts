@@ -3,6 +3,8 @@ import { toast } from '@/components/motion/toast'
 // 相对路径 + 显式 .ts 扩展名：本文件被 node --test 直接跑（值导入要能被原生 ESM 解析）
 import {
   DEFAULT_CHAT_INPUT_CAPABILITIES,
+  DEFAULT_SANDBOX_MODE,
+  type ChatApprovalRequestEvent,
   type ChatCheckpointEvent,
   type ChatCheckpointState,
   type ChatChunkEvent,
@@ -25,6 +27,8 @@ import {
   type ChatTextFileSummary,
   type ChatThinkingEvent,
   type ChatUiEvent,
+  type SandboxApprovalDecision,
+  type SandboxMode,
   type SendShortcut,
   type ThinkingTier,
 } from '../../../shared/protocol.ts'
@@ -131,6 +135,7 @@ export type TimelineRef =
   | { kind: 'message'; id: string }
   | { kind: 'tool'; key: string }
   | { kind: 'task'; taskId: string }
+  | { kind: 'approval'; id: string }
   | { kind: 'compaction'; seq: number }
   | { kind: 'thinking'; key: string }
 
@@ -138,11 +143,35 @@ function nowTime(): string {
   return new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
 }
 
+function anchorMessageIdOf(key: string): string | null {
+  const sep = key.indexOf(':')
+  return sep > 0 ? key.slice(0, sep) : null
+}
+
+// 顺序不变量：思考行与工具行永远排在所属 assistant 消息之前（提问 → 思考 → 工具 → 回答）。
+// key 由主进程按 `${anchorMessageId}:${suffix}` 指派；消息行尚未出现时追加到末尾，
+// 若消息行已存在（如同一回合先输出中间文本再调用工具，或事件交错到达），插到它前面；
+// 思考行晚于同回合工具行到达时同时排在工具行之前，不拆散连续工具组。
+function insertBeforeAnchor(
+  refs: TimelineRef[],
+  ref: Extract<TimelineRef, { kind: 'thinking' | 'tool' }>
+): TimelineRef[] {
+  const messageId = anchorMessageIdOf(ref.key)
+  if (!messageId) return [...refs, ref]
+  const index = refs.findIndex((item) => {
+    if (item.kind === 'message' && item.id === messageId) return true
+    if (ref.kind === 'thinking' && item.kind === 'tool' && anchorMessageIdOf(item.key) === messageId) return true
+    return false
+  })
+  return index < 0 ? [...refs, ref] : [...refs.slice(0, index), ref, ...refs.slice(index)]
+}
+
 // 时间线 key：App 的 React key 与线程 FLIP 行注册共用
 export function timelineKey(entry: TimelineRef): string {
   if (entry.kind === 'message') return entry.id
   if (entry.kind === 'tool') return entry.key
   if (entry.kind === 'task') return entry.taskId
+  if (entry.kind === 'approval') return `approval-${entry.id}`
   if (entry.kind === 'thinking') return entry.key
   return `compaction-${entry.seq}`
 }
@@ -185,6 +214,7 @@ interface ChatState {
   messagesById: Record<string, ChatMessage>
   toolLinesByKey: Record<string, ToolLine>
   taskLinesById: Record<string, TaskLine>
+  approvalsById: Record<string, ChatApprovalRequestEvent>
   compactionsBySeq: Record<number, CompactionLine>
   activityByTaskId: Record<string, TaskActivity>
   thinkingByKey: Record<string, ThinkingLine>
@@ -195,6 +225,7 @@ interface ChatState {
   // 受控 UI 块开关（默认开启，侧边栏开关可关闭并持久化到主进程）
   uiBlocksEnabled: boolean
   sendShortcut: SendShortcut
+  sandboxMode: SandboxMode
   systemPrompt: string
   thinkingTier: ThinkingTier
   availableTiers: ThinkingTier[]
@@ -228,6 +259,8 @@ interface ChatState {
   changeThinkingTier: (tier: ThinkingTier) => void
   changeUiBlocksEnabled: (enabled: boolean) => void
   changeSendShortcut: (shortcut: SendShortcut) => void
+  changeSandboxMode: (mode: SandboxMode) => Promise<void>
+  resolveApproval: (id: string, decision: SandboxApprovalDecision) => Promise<void>
   saveSystemPrompt: (prompt: string) => Promise<ChatSetSystemPromptResponse>
   patchUiBlockState: (blockKey: string, patch: Record<string, UiJsonValue>) => void
   /** 手动压缩：主进程注入固定指令，由模型调用 ACP compress；失败走提示气泡 */
@@ -239,6 +272,7 @@ interface ChatState {
   applyChatTaskActivity: (event: ChatTaskActivityEvent) => void
   applyChatNotice: (event: ChatNoticeEvent) => void
   applyChatTaskEvent: (event: ChatTaskEvent) => void
+  applyChatApprovalEvent: (event: ChatApprovalRequestEvent) => void
   applyChatCompaction: (event: ChatCompactionEvent) => void
   applyChatHistory: (event: ChatHistoryEvent) => void
   applyChatContext: (status: ChatContextStatus) => void
@@ -255,6 +289,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   messagesById: {},
   toolLinesByKey: {},
   taskLinesById: {},
+  approvalsById: {},
   compactionsBySeq: {},
   activityByTaskId: {},
   thinkingByKey: {},
@@ -262,6 +297,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   uiStateByKey: {},
   uiBlocksEnabled: true,
   sendShortcut: 'enter',
+  sandboxMode: DEFAULT_SANDBOX_MODE,
   systemPrompt: '',
   thinkingTier: 'high',
   availableTiers: [],
@@ -360,20 +396,60 @@ export const useChatStore = create<ChatState>((set, get) => ({
   hydrateStatus: async () => {
     try {
       const status = await window.api.getChatStatus()
-      set((prev) => ({
-        currentSessionId: status.sessionId ?? prev.currentSessionId,
-        thinkingTier: status.thinkingTier,
-        availableTiers: status.availableTiers,
-        context: status.context,
-        uiBlocksEnabled: status.uiBlocksEnabled,
-        sendShortcut: status.sendShortcut,
-        systemPrompt: status.systemPrompt ?? prev.systemPrompt,
-        checkpoint: status.checkpoint ?? null,
-        inputCapabilities: status.inputCapabilities ?? prev.inputCapabilities,
-      }))
+      set((prev) => {
+        const nextApprovals = { ...prev.approvalsById }
+        const nextRefs = [...prev.timelineRefs]
+        for (const item of status.pendingApprovals ?? []) {
+          const exists = Boolean(nextApprovals[item.id])
+          nextApprovals[item.id] = item
+          if (!exists) nextRefs.push({ kind: 'approval', id: item.id })
+        }
+        return {
+          currentSessionId: status.sessionId ?? prev.currentSessionId,
+          thinkingTier: status.thinkingTier,
+          availableTiers: status.availableTiers,
+          context: status.context,
+          uiBlocksEnabled: status.uiBlocksEnabled,
+          sendShortcut: status.sendShortcut,
+          sandboxMode: status.sandboxMode ?? prev.sandboxMode,
+          approvalsById: nextApprovals,
+          timelineRefs: nextRefs,
+          systemPrompt: status.systemPrompt ?? prev.systemPrompt,
+          checkpoint: status.checkpoint ?? null,
+          inputCapabilities: status.inputCapabilities ?? prev.inputCapabilities,
+        }
+      })
       return status
     } catch {
       return null
+    }
+  },
+  changeSandboxMode: async (mode) => {
+    const previous = get().sandboxMode
+    set({ sandboxMode: mode })
+    try {
+      const result = await window.api.setSandboxMode(mode)
+      set({ sandboxMode: result.mode })
+      toast(result.mode === 'full-access' ? '已开启完全访问模式' : '已切换为审查模式', {
+        kind: 'status',
+        tone: result.mode === 'full-access' ? 'warning' : 'success',
+        durationMs: 2200,
+        sheen: false,
+      })
+    } catch (err: unknown) {
+      set({ sandboxMode: previous })
+      const raw = err instanceof Error ? err.message : '切换权限模式失败'
+      const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+      toast(message || '切换权限模式失败', { kind: 'status', tone: 'error', durationMs: 4000, sheen: false })
+    }
+  },
+  resolveApproval: async (id, decision) => {
+    try {
+      await window.api.resolveApproval(id, decision)
+    } catch (err: unknown) {
+      const raw = err instanceof Error ? err.message : '提交审批结果失败'
+      const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+      toast(message || '提交审批结果失败', { kind: 'status', tone: 'error', durationMs: 4000, sheen: false })
     }
   },
   // 档位切换：主进程回执是 clamp 后的真实值，用它校准 UI（要 max 但模型只到 medium 时显示 high）；
@@ -510,23 +586,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
         ...(startedAt !== undefined ? { startedAt } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
       }
-      let timelineRefs = state.timelineRefs
-      if (!prev) {
-        const messageId = event.key.slice(0, event.key.indexOf(':'))
-        const index = state.timelineRefs.findIndex((ref) => ref.kind === 'message' && ref.id === messageId)
-        const ref = { kind: 'thinking' as const, key: event.key }
-        timelineRefs =
-          index < 0
-            ? [...state.timelineRefs, ref]
-            : [...state.timelineRefs.slice(0, index), ref, ...state.timelineRefs.slice(index)]
-      }
+      const timelineRefs = prev
+        ? state.timelineRefs
+        : insertBeforeAnchor(state.timelineRefs, { kind: 'thinking', key: event.key })
       return {
         timelineRefs,
         thinkingByKey: { ...state.thinkingByKey, [event.key]: line },
         awaitingReply: false,
       }
     }),
-  // 工具事件按主进程指派的 key 懒 upsert，start 可多次刷新摘要，end 就地替换为真实终态
+  // 工具事件按主进程指派的 key 懒 upsert，start 可多次刷新摘要，end 就地替换为真实终态；
+  // 顺序不变量同思考行：即使同一回合先输出了中间正文再调用新工具，工具行仍插在所属消息之前并与前置工具连续成组。
   applyChatStream: (event) =>
     set((state) => {
       const prev = state.toolLinesByKey[event.key]
@@ -555,7 +625,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
               ...(typeof event.durationMs === 'number' ? { durationMs: event.durationMs } : {}),
             }
       return {
-        timelineRefs: prev ? state.timelineRefs : [...state.timelineRefs, { kind: 'tool', key: event.key }],
+        timelineRefs: prev
+          ? state.timelineRefs
+          : insertBeforeAnchor(state.timelineRefs, { kind: 'tool', key: event.key }),
         toolLinesByKey: { ...state.toolLinesByKey, [event.key]: line },
         awaitingReply: false,
       }
@@ -596,6 +668,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
         activityByTaskId,
       }
     }),
+  applyChatApprovalEvent: (event) =>
+    set((state) => {
+      const prev = state.approvalsById[event.id]
+      return {
+        timelineRefs: prev ? state.timelineRefs : [...state.timelineRefs, { kind: 'approval', id: event.id }],
+        approvalsById: { ...state.approvalsById, [event.id]: event },
+      }
+    }),
   // 压缩事件落时间线：同一对 start/end 共用 seq，end 到达时就地替换 start 行；未知 seq 追加到末尾
   applyChatCompaction: (event) =>
     set((state) => {
@@ -613,14 +693,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }),
   applyChatHistory: (event) =>
     set((state) => {
-      // reset=true：主进程刚重建了空会话，旧会话内容全属上一段对话，全平面清空不合并
+      // reset=true：主进程刚重建了空会话，旧会话内容全属上一段对话，全平面清空不合并；
+      // 仍在等待用户拍板的后台 Worker 审批保留在时间线里，防止切会话导致后台任务永久挂起
       if (event.reset === true) {
+        const pendingApprovals: Record<string, ChatApprovalRequestEvent> = {}
+        const pendingApprovalRefs: TimelineRef[] = []
+        for (const ref of state.timelineRefs) {
+          if (ref.kind !== 'approval') continue
+          const item = state.approvalsById[ref.id]
+          if (item && item.status === 'pending') {
+            pendingApprovals[item.id] = item
+            pendingApprovalRefs.push(ref)
+          }
+        }
         return {
           currentSessionId: event.sessionId ?? state.currentSessionId,
-          timelineRefs: [],
+          timelineRefs: pendingApprovalRefs,
           messagesById: {},
           toolLinesByKey: {},
           taskLinesById: {},
+          approvalsById: pendingApprovals,
           compactionsBySeq: {},
           activityByTaskId: {},
           thinkingByKey: {},

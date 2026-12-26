@@ -3,9 +3,10 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { SessionManager, type LoadSkillsResult } from '@earendil-works/pi-coding-agent'
 import type { AppDb } from '../db/client.ts'
-import type { ChatNoticeEvent, ChatTaskActivityEvent, ChatTaskEvent } from '../../shared/protocol.ts'
+import type { ChatNoticeEvent, ChatTaskActivityEvent, ChatTaskEvent, SandboxMode } from '../../shared/protocol.ts'
 import { extractFirstUserPrompt } from '../chat/checkpoint.ts'
 import { errorMessageOf, TASK_REPORT_PREFIX, type AgentMode } from '../chat/pi-shared.ts'
+import type { ApprovalRequester } from '../sandbox/approval-broker.ts'
 import { ensureTasksTable, getTask, insertTask, listTasks, updateTask, type TaskRow } from './store.ts'
 import { runWorker } from './worker.ts'
 
@@ -35,6 +36,10 @@ export interface TaskDispatcherOptions {
   onActivity?: (event: ChatTaskActivityEvent) => void
   /** 可选技能加载器：透传给 runWorker */
   resolveSkills?: (taskDir: string) => LoadSkillsResult
+  /** 实时读取当前沙箱权限模式 */
+  getSandboxMode?: () => SandboxMode
+  /** 审查模式高危操作审批桥 */
+  requestApproval?: ApprovalRequester
 }
 
 export interface TaskDispatcher {
@@ -144,10 +149,13 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
       try {
         const outcome = await runWorker({
           taskId,
+          taskTitle: title,
           prompt,
           mode: options.workerMode,
           agentDir: options.agentDir,
           workspaceRoot: options.workspaceRoot,
+          getSandboxMode: options.getSandboxMode,
+          requestApproval: options.requestApproval,
           // 会话落盘 agentDir/workers/<taskId>/（fake 模式也落盘：会话文件小，排查有价值）
           sessionDir,
           resumeSessionFile,

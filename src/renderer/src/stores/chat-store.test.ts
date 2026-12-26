@@ -74,6 +74,67 @@ test('history with thinking blocks restores the thinking row before the message'
   )
 })
 
+test('tool row lands before its assistant message and merges with earlier tools in a multi-step turn', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatThinking({ key: 'a1:0', phase: 'start', delta: '先规划' })
+  store.applyChatThinking({ key: 'a1:0', phase: 'end' })
+  store.applyChatStream({
+    kind: 'tool',
+    key: 'a1:call-1',
+    phase: 'start',
+    toolName: 'bash',
+    displayTitle: '执行命令',
+  })
+  store.applyChatStream({
+    kind: 'tool',
+    key: 'a1:call-1',
+    phase: 'end',
+    toolName: 'bash',
+    displayTitle: '执行命令',
+    status: 'success',
+  })
+  store.applyChatChunk({ messageId: 'a1', delta: '让我先确认一下备份文件是否存在。', done: false })
+  store.applyChatStream({
+    kind: 'tool',
+    key: 'a1:call-2',
+    phase: 'start',
+    toolName: 'bash',
+    displayTitle: '执行命令',
+  })
+  store.applyChatStream({
+    kind: 'tool',
+    key: 'a1:call-2',
+    phase: 'end',
+    toolName: 'bash',
+    displayTitle: '执行命令',
+    status: 'success',
+  })
+  store.applyChatChunk({ messageId: 'a1', delta: '已完成。', done: true, stopReason: 'stop' })
+
+  const state = useChatStore.getState()
+  assert.deepEqual(
+    state.timelineRefs.map((r) => (r.kind === 'message' ? `message:${r.id}` : `${r.kind}:${r.key}`)),
+    ['thinking:a1:0', 'tool:a1:call-1', 'tool:a1:call-2', 'message:a1']
+  )
+  assert.equal(state.messagesById['a1']!.content, '让我先确认一下备份文件是否存在。已完成。')
+})
+
+test('thinking and tool rows keep thinking -> tools -> message order regardless of arrival order', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatChunk({ messageId: 'a1', delta: '先说一句', done: false })
+  store.applyChatStream({ kind: 'tool', key: 'a1:call-1', phase: 'start', toolName: 'bash' })
+  store.applyChatThinking({ key: 'a1:0', phase: 'start', delta: '补发思考' })
+  store.applyChatStream({ kind: 'tool', key: 'a1:call-2', phase: 'start', toolName: 'read' })
+  store.applyChatStream({ kind: 'tool', key: 'orphan-tool', phase: 'start', toolName: 'bash' })
+
+  assert.deepEqual(
+    useChatStore.getState().timelineRefs.map((r) => (r.kind === 'message' ? `message:${r.id}` : `${r.kind}:${r.key}`)),
+    ['thinking:a1:0', 'tool:a1:call-1', 'tool:a1:call-2', 'message:a1', 'tool:orphan-tool']
+  )
+})
+
 test('thinking row lands before its assistant message when the chunk arrives first', () => {
   reset()
   const store = useChatStore.getState()
@@ -160,7 +221,7 @@ test('dropLastAssistantTurn removes the last assistant turn with its thinking an
   assert.equal(state.toolLinesByKey['a1:5']!.phase, 'end', 'earlier tool row kept')
   assert.deepEqual(
     state.timelineRefs.map((r) => (r.kind === 'message' ? r.id : r.key)),
-    ['u1', 'a1:history', 'a1', 'a1:5']
+    ['u1', 'a1:history', 'a1:5', 'a1']
   )
 })
 

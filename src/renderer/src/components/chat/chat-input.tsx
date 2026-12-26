@@ -12,6 +12,7 @@ import {
 } from '@/components/chat/attachment-cards'
 import { Composer } from '@/components/chat/composer'
 import { StagingPdfCard } from '@/components/chat/pdf-upload-card'
+import { SandboxModeControl } from '@/components/chat/sandbox-mode-control'
 import { useStreamActivity } from '@/components/chat/stream-text'
 import { Button } from '@/components/motion/button/base'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/motion/tooltip'
@@ -275,6 +276,13 @@ export function ChatInput({
     </Tooltip>
   )
 
+  const leadingAction = (
+    <>
+      {uploadButton}
+      <SandboxModeControl />
+    </>
+  )
+
   const hasTrayItems = stagedUploads.length > 0 || hasRichAttachments
   const hasSendableAttachments = hasRichAttachments || stagedUploads.some((item) => item.status === 'done')
 
@@ -331,7 +339,7 @@ export function ChatInput({
           tiers={tiers}
           tier={thinkingTier}
           onTierChange={(value) => changeThinkingTier(value as ThinkingTier)}
-          leadingAction={uploadButton}
+          leadingAction={leadingAction}
           topSlot={<UploadErrorStrip sessionId={currentSessionId} />}
           onDropFiles={handleDropFiles}
           contextMeter={contextMeter}

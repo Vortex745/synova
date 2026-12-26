@@ -5,6 +5,7 @@ import type { BrowserWindow, FileFilter, OpenDialogOptions } from 'electron'
 import type { ImageContent } from '@earendil-works/pi-ai'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
 import {
+  CHAT_APPROVAL_EVENT_CHANNEL,
   CHAT_CHECKPOINT_CHANNEL,
   CHAT_CHUNK_CHANNEL,
   CHAT_COMPACTION_CHANNEL,
@@ -18,10 +19,12 @@ import {
   CHAT_PICK_ATTACHMENT_CHANNEL,
   CHAT_READ_TEXT_FILE_CHANNEL,
   CHAT_REGENERATE_CHANNEL,
+  CHAT_RESOLVE_APPROVAL_CHANNEL,
   CHAT_RESUME_CHECKPOINT_CHANNEL,
   CHAT_RESUME_TASK_CHANNEL,
   CHAT_ROLLBACK_CHECKPOINT_CHANNEL,
   CHAT_SEND_CHANNEL,
+  CHAT_SET_SANDBOX_MODE_CHANNEL,
   CHAT_SET_SEND_SHORTCUT_CHANNEL,
   CHAT_SET_SYSTEM_PROMPT_CHANNEL,
   CHAT_SET_THINKING_LEVEL_CHANNEL,
@@ -39,6 +42,7 @@ import {
   CHAT_UNSTAGE_IMAGE_CHANNEL,
   DEFAULT_CHAT_INPUT_CAPABILITIES,
   type AgentMode,
+  type ChatApprovalRequestEvent,
   type ChatCheckpointEvent,
   type ChatChunkEvent,
   type ChatCompactionEvent,
@@ -50,9 +54,11 @@ import {
   type ChatListSessionsResponse,
   type ChatNoticeEvent,
   type ChatPickAttachmentResponse,
+  type ChatResolveApprovalResponse,
   type ChatResumeTaskResponse,
   type ChatRollbackCheckpointResponse,
   type ChatSendResponse,
+  type ChatSetSandboxModeResponse,
   type ChatSetSendShortcutResponse,
   type ChatSetSystemPromptResponse,
   type ChatSetThinkingTierResponse,
@@ -74,6 +80,7 @@ import {
   CHAT_CURRENT_SESSION_KEY,
   CHAT_SEND_SHORTCUT_KEY,
   CHAT_SYSTEM_PROMPT_KEY,
+  getSandboxModeSetting,
   getSendShortcutSetting,
   getSetting,
   getSystemPromptSetting,
@@ -81,6 +88,7 @@ import {
   getUiBlocksEnabledSetting,
   openDb,
   ROUTER_MODEL_KEY,
+  SANDBOX_MODE_KEY,
   setSetting,
   THINKING_TIER_KEY,
   UI_BLOCKS_ENABLED_KEY,
@@ -89,6 +97,7 @@ import {
 import { searchKnowledgeDigest } from '../rag/retrieval.ts'
 import { validateLocalPdfPath } from '../rag/upload-ipc.ts'
 import { createLogger } from '../logger.ts'
+import { createApprovalBroker } from '../sandbox/approval-broker.ts'
 import { createRagClientFromSettings } from '../rag/siliconflow.ts'
 
 const { app, ipcMain } = electron
@@ -119,8 +128,10 @@ import {
   chatDeleteSessionRequestSchema,
   chatPickAttachmentRequestSchema,
   chatReadTextFileRequestSchema,
+  chatResolveApprovalRequestSchema,
   chatResumeTaskRequestSchema,
   chatSendRequestSchema,
+  chatSetSandboxModeRequestSchema,
   chatSetSendShortcutRequestSchema,
   chatSetSystemPromptRequestSchema,
   chatSetThinkingTierRequestSchema,
@@ -320,6 +331,7 @@ export function registerChatIpc(
   const pendingNotices: ChatNoticeEvent[] = []
   const pendingTaskEvents: ChatTaskEvent[] = []
   const pendingCompactions: ChatCompactionEvent[] = []
+  const pendingApprovalEvents: ChatApprovalRequestEvent[] = []
   let rendererLoaded = false
   let mcpDirty = false
   let skillsDirty = false
@@ -460,6 +472,17 @@ export function registerChatIpc(
     }
   }
 
+  // 审批事件：就绪后直推渲染层，就绪前入缓冲等 flush 补发
+  const onApprovalEvent = (event: ChatApprovalRequestEvent): void => {
+    if (rendererLoaded) {
+      sendToWindow(getWindow, CHAT_APPROVAL_EVENT_CHANNEL, event)
+      return
+    }
+    pendingApprovalEvents.push(event)
+  }
+
+  const approvalBroker = createApprovalBroker(onApprovalEvent)
+
   // 任务派发器：dispatch_task 工具的落点，负责任务落账、Worker 生命周期与结果回注
   const dispatcher = createTaskDispatcher({
     db,
@@ -469,6 +492,8 @@ export function registerChatIpc(
     workerModel: getSetting(db, WORKER_MODEL_KEY),
     workerStreamDelayMs: Number(process.env.SUPER_AGENT_WORKER_DELAY ?? process.env.SUPER_AGENT_FAKE_DELAY ?? 0),
     resolveSkills: (taskDir) => loadWorkerEffectiveSkills(db, taskDir, agentDir, resolveGlobalSkillsDir()),
+    getSandboxMode: () => getSandboxModeSetting(db),
+    requestApproval: approvalBroker.requestApproval,
     onTaskEvent,
     onNotice,
     onActivity: onTaskActivity,
@@ -699,6 +724,8 @@ export function registerChatIpc(
       context: EMPTY_CONTEXT,
       uiBlocksEnabled: getUiBlocksEnabledSetting(db),
       sendShortcut: getSendShortcutSetting(db),
+      sandboxMode: getSandboxModeSetting(db),
+      pendingApprovals: approvalBroker.listPending(),
       systemPrompt: getSystemPromptSetting(db),
       checkpoint: null,
       inputCapabilities: DEFAULT_CHAT_INPUT_CAPABILITIES,
@@ -711,6 +738,8 @@ export function registerChatIpc(
         context: router.getContextStatus(),
         uiBlocksEnabled: getUiBlocksEnabledSetting(db),
         sendShortcut: getSendShortcutSetting(db),
+        sandboxMode: getSandboxModeSetting(db),
+        pendingApprovals: approvalBroker.listPending(),
         systemPrompt: getSystemPromptSetting(db),
         checkpoint: router.getCheckpoint(),
         inputCapabilities: router.getInputCapabilities(),
@@ -754,6 +783,27 @@ export function registerChatIpc(
       const { shortcut } = parseIpcRequest(chatSetSendShortcutRequestSchema, CHAT_SET_SEND_SHORTCUT_CHANNEL, request)
       setSetting(db, CHAT_SEND_SHORTCUT_KEY, shortcut)
       return { shortcut }
+    }
+  )
+
+  // Worker 权限模式切换：review=审查模式（默认，高危需审批），full-access=完全访问模式（高危直接放行并自动放行当前挂起审批）
+  ipcMain.handle(
+    CHAT_SET_SANDBOX_MODE_CHANNEL,
+    async (_event, request: unknown): Promise<ChatSetSandboxModeResponse> => {
+      const { mode } = parseIpcRequest(chatSetSandboxModeRequestSchema, CHAT_SET_SANDBOX_MODE_CHANNEL, request)
+      setSetting(db, SANDBOX_MODE_KEY, mode)
+      if (mode === 'full-access') {
+        approvalBroker.approveAllPending()
+      }
+      return { mode }
+    }
+  )
+
+  ipcMain.handle(
+    CHAT_RESOLVE_APPROVAL_CHANNEL,
+    async (_event, request: unknown): Promise<ChatResolveApprovalResponse> => {
+      const { id, decision } = parseIpcRequest(chatResolveApprovalRequestSchema, CHAT_RESOLVE_APPROVAL_CHANNEL, request)
+      return { resolved: approvalBroker.resolveApproval(id, decision) }
     }
   )
 
@@ -1038,6 +1088,9 @@ export function registerChatIpc(
       }
       for (const event of pendingCompactions.splice(0)) {
         if (!win.isDestroyed()) win.webContents.send(CHAT_COMPACTION_CHANNEL, event)
+      }
+      for (const event of pendingApprovalEvents.splice(0)) {
+        if (!win.isDestroyed()) win.webContents.send(CHAT_APPROVAL_EVENT_CHANNEL, event)
       }
       // 历史恢复：渲染层就绪后把恢复会话的消息一次性推给渲染层，此后新消息仍走 chat:chunk
       void getRouter()
