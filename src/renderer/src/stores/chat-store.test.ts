@@ -1,0 +1,514 @@
+import { test } from 'vitest'
+import assert from 'node:assert/strict'
+import { useChatStore, selectStreamingActive, groupPositions } from './chat-store.ts'
+
+function reset(): void {
+  useChatStore.setState({
+    timelineRefs: [],
+    messagesById: {},
+    toolLinesByKey: {},
+    taskLinesById: {},
+    compactionsBySeq: {},
+    activityByTaskId: {},
+    thinkingByKey: {},
+    uiBlocksByKey: {},
+    uiStateByKey: {},
+    uiBlocksEnabled: true,
+    sendShortcut: 'enter',
+    thinkingTier: 'low',
+    availableTiers: ['low', 'high', 'max'],
+    setupNotice: null,
+    notice: null,
+  })
+}
+
+test('thinking deltas append to one line without touching message content', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatThinking({ key: 'm1:0', phase: 'start' })
+  store.applyChatThinking({ key: 'm1:0', phase: 'delta', delta: '先拆解' })
+  store.applyChatThinking({ key: 'm1:0', phase: 'delta', delta: '，再作答' })
+  store.applyChatThinking({ key: 'm1:0', phase: 'end' })
+
+  const state = useChatStore.getState()
+  assert.equal(state.thinkingByKey['m1:0']!.text, '先拆解，再作答')
+  assert.equal(state.thinkingByKey['m1:0']!.phase, 'end')
+  assert.equal(state.timelineRefs.filter((r) => r.kind === 'thinking').length, 1, 'one ref per thinking key')
+  assert.equal(Object.keys(state.messagesById).length, 0, 'thinking never writes into messagesById')
+})
+
+test('history with thinking blocks restores the thinking row before the message', () => {
+  reset()
+  useChatStore.getState().applyChatHistory({
+    messages: [
+      { id: 'u', role: 'user', content: '问' },
+      { id: 'a', role: 'assistant', content: '答', thinking: '推理文本' },
+    ],
+  })
+  const state = useChatStore.getState()
+  assert.equal(state.messagesById['a']!.content, '答')
+  assert.equal(state.thinkingByKey['a:history']!.text, '推理文本')
+  assert.equal(state.thinkingByKey['a:history']!.phase, 'end')
+  assert.deepEqual(
+    state.timelineRefs.map((r) => r.kind),
+    ['message', 'thinking', 'message']
+  )
+})
+
+test('thinking row lands before its assistant message when the chunk arrives first', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatChunk({ messageId: 'a1', delta: '答', done: false })
+  store.applyChatThinking({ key: 'a1:0', phase: 'start', delta: '推理' })
+  assert.deepEqual(
+    useChatStore.getState().timelineRefs.map((r) => r.kind),
+    ['thinking', 'message']
+  )
+})
+
+test('reset:true clears the thinking plane', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatThinking({ key: 'm1:0', phase: 'delta', delta: '文本' })
+  assert.equal(Object.keys(useChatStore.getState().thinkingByKey).length, 1)
+  useChatStore.getState().applyChatHistory({ messages: [], reset: true })
+  assert.equal(Object.keys(useChatStore.getState().thinkingByKey).length, 0)
+  assert.equal(useChatStore.getState().timelineRefs.length, 0)
+})
+
+test('selectStreamingActive: live assistant stream until done', () => {
+  reset()
+  assert.equal(selectStreamingActive(useChatStore.getState()), false)
+  useChatStore.getState().applyChatChunk({ messageId: 'm1', delta: '你', done: false })
+  assert.equal(selectStreamingActive(useChatStore.getState()), true)
+  useChatStore.getState().applyChatChunk({ messageId: 'm1', delta: '好', done: true, stopReason: 'stop' })
+  assert.equal(selectStreamingActive(useChatStore.getState()), false)
+})
+
+test('selectStreamingActive: tool start/end flips the signal', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatStream({ kind: 'tool', key: 'm1:0', phase: 'start', toolName: 'write' })
+  assert.equal(selectStreamingActive(useChatStore.getState()), true)
+  store.applyChatStream({ kind: 'tool', key: 'm1:0', phase: 'end', summary: 'write' })
+  assert.equal(selectStreamingActive(useChatStore.getState()), false)
+})
+
+test('selectStreamingActive: thinking start/end flips the signal', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatThinking({ key: 'm1:0', phase: 'start' })
+  assert.equal(selectStreamingActive(useChatStore.getState()), true)
+  store.applyChatThinking({ key: 'm1:0', phase: 'end' })
+  assert.equal(selectStreamingActive(useChatStore.getState()), false)
+})
+
+test('selectStreamingActive: restored history without stopReason is not live', () => {
+  reset()
+  useChatStore.getState().applyChatHistory({
+    messages: [
+      { id: 'u', role: 'user', content: '问' },
+      { id: 'a', role: 'assistant', content: '答' },
+    ],
+  })
+  assert.equal(selectStreamingActive(useChatStore.getState()), false)
+})
+
+test('dropLastAssistantTurn removes the last assistant turn with its thinking and tool rows', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatHistory({
+    messages: [
+      { id: 'u1', role: 'user', content: '第一问' },
+      { id: 'a1', role: 'assistant', content: '第一答', thinking: '第一推理' },
+    ],
+  })
+  store.applyChatStream({ kind: 'tool', key: 'a1:5', phase: 'end', toolName: 'write', summary: 'write' })
+  store.applyChatChunk({ messageId: 'a2', delta: '第二', done: false })
+  store.applyChatChunk({ messageId: 'a2', delta: '答', done: true, stopReason: 'stop' })
+  store.applyChatThinking({ key: 'a2:0', phase: 'delta', delta: '第二推理' })
+  store.applyChatStream({ kind: 'tool', key: 'a2:1', phase: 'end', toolName: 'read', summary: 'read' })
+
+  useChatStore.getState().dropLastAssistantTurn()
+
+  const state = useChatStore.getState()
+  assert.equal(state.messagesById['a2'], undefined)
+  assert.equal(state.thinkingByKey['a2:0'], undefined)
+  assert.equal(state.toolLinesByKey['a2:1'], undefined)
+  assert.equal(state.messagesById['u1']!.content, '第一问', 'user message kept')
+  assert.equal(state.messagesById['a1']!.content, '第一答', 'earlier assistant turn kept')
+  assert.equal(state.thinkingByKey['a1:history']!.text, '第一推理', 'earlier thinking row kept')
+  assert.equal(state.toolLinesByKey['a1:5']!.phase, 'end', 'earlier tool row kept')
+  assert.deepEqual(
+    state.timelineRefs.map((r) => (r.kind === 'message' ? r.id : r.key)),
+    ['u1', 'a1:history', 'a1', 'a1:5']
+  )
+})
+
+test('dropLastAssistantTurn no-ops on an empty timeline', () => {
+  reset()
+  useChatStore.getState().dropLastAssistantTurn()
+  const state = useChatStore.getState()
+  assert.equal(state.timelineRefs.length, 0)
+  assert.deepEqual(Object.keys(state.messagesById), [])
+})
+
+test('dropLastAssistantTurn no-ops without an assistant message and keeps summaries', () => {
+  reset()
+  useChatStore.getState().applyChatHistory({
+    messages: [
+      { id: 'u1', role: 'user', content: '问' },
+      { id: 's1', role: 'assistant', content: '压缩摘要', summary: true },
+    ],
+  })
+  useChatStore.getState().dropLastAssistantTurn()
+  const state = useChatStore.getState()
+  assert.equal(state.messagesById['s1']!.summary, true, 'summary entry is not a regenerable turn')
+  assert.equal(state.messagesById['u1']!.content, '问')
+  assert.equal(state.timelineRefs.length, 2)
+})
+
+test('awaitingReply flips on chunk/notice and deleteMessage removes the message with its rows', () => {
+  reset()
+  const store = useChatStore.getState()
+  useChatStore.setState({ awaitingReply: true })
+  store.applyChatChunk({ messageId: 'a1', delta: '第一段', done: false })
+  let state = useChatStore.getState()
+  assert.equal(state.awaitingReply, false, 'any chunk ends the waiting state')
+  store.applyChatThinking({ key: 'a1:0', phase: 'start' })
+  store.applyChatStream({ key: 'a1:tool', phase: 'start', toolName: 'write' })
+  store.deleteMessage('a1')
+  state = useChatStore.getState()
+  assert.equal(state.messagesById['a1'], undefined)
+  assert.equal(state.thinkingByKey['a1:0'], undefined, 'thinking rows of the deleted message go with it')
+  assert.equal(state.toolLinesByKey['a1:tool'], undefined, 'tool rows of the deleted message go with it')
+  assert.equal(state.timelineRefs.length, 0)
+})
+
+test('thinking and tool start end the waiting state before answer text arrives', () => {
+  reset()
+  useChatStore.setState({ awaitingReply: true })
+  useChatStore.getState().applyChatThinking({ key: 'a1:0', phase: 'start' })
+  assert.equal(useChatStore.getState().awaitingReply, false, 'thinking start dismisses the wait row')
+  useChatStore.setState({ awaitingReply: true })
+  useChatStore.getState().applyChatStream({ key: 'a1:tool', phase: 'start', toolName: 'write' })
+  assert.equal(useChatStore.getState().awaitingReply, false, 'tool start dismisses the wait row')
+})
+
+test('dropLastAssistantTurn enters the waiting state for the regenerated turn', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatChunk({ messageId: 'a1', delta: '旧答', done: true, stopReason: 'stop' })
+  useChatStore.setState({ awaitingReply: false })
+  store.dropLastAssistantTurn()
+  assert.equal(useChatStore.getState().awaitingReply, true, 'regenerate shows the dots until the new turn starts')
+})
+
+test('notice clears the waiting state', () => {
+  reset()
+  useChatStore.setState({ awaitingReply: true })
+  useChatStore.getState().applyChatNotice({ kind: 'model-not-configured', message: '未配置模型' })
+  assert.equal(useChatStore.getState().awaitingReply, false)
+})
+
+test('applyChatContext stores the model-side context status', () => {
+  reset()
+  useChatStore.getState().applyChatContext({ tokens: 32768, window: 131072, acpEnabled: true })
+  const context = useChatStore.getState().context
+  assert.equal(context.tokens, 32768)
+  assert.equal(context.window, 131072)
+  assert.equal(context.acpEnabled, true)
+})
+
+test('applyChatUi upserts by messageId:blockIndex without touching messages or refs', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatUi({
+    messageId: 'a1',
+    blockIndex: 0,
+    status: 'ready',
+    tree: { type: 'Text', props: { text: 'hi' } },
+  })
+  let state = useChatStore.getState()
+  assert.deepEqual(state.uiBlocksByKey['a1:0'], {
+    blockIndex: 0,
+    status: 'ready',
+    tree: { type: 'Text', props: { text: 'hi' } },
+  })
+  assert.equal(state.timelineRefs.length, 0)
+  assert.deepEqual(state.messagesById, {})
+  store.applyChatUi({ messageId: 'a1', blockIndex: 0, status: 'error', error: 'bad' })
+  state = useChatStore.getState()
+  assert.deepEqual(state.uiBlocksByKey['a1:0'], { blockIndex: 0, status: 'error', error: 'bad' })
+  assert.equal(state.timelineRefs.length, 0)
+})
+
+test('history restores uiBlocks and deleteMessage/reset clear them', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatHistory({
+    messages: [
+      { id: 'u1', role: 'user', content: '问' },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: '答',
+        uiBlocks: [{ blockIndex: 0, status: 'ready', tree: { type: 'Text', props: { text: 'x' } } }],
+      },
+    ],
+  })
+  assert.equal(useChatStore.getState().uiBlocksByKey['a1:0']!.status, 'ready')
+  store.deleteMessage('a1')
+  assert.equal(useChatStore.getState().uiBlocksByKey['a1:0'], undefined)
+  store.applyChatUi({
+    messageId: 'a2',
+    blockIndex: 0,
+    status: 'ready',
+    tree: { type: 'Text', props: { text: 'y' } },
+  })
+  store.applyChatHistory({ messages: [], reset: true })
+  assert.deepEqual(useChatStore.getState().uiBlocksByKey, {})
+})
+
+test('dropLastAssistantTurn removes ui blocks of the dropped turn only', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatChunk({ messageId: 'a1', delta: '旧答', done: true, stopReason: 'stop' })
+  store.applyChatUi({
+    messageId: 'a1',
+    blockIndex: 0,
+    status: 'ready',
+    tree: { type: 'Text', props: { text: '旧' } },
+  })
+  store.applyChatChunk({ messageId: 'a2', delta: '新答', done: true, stopReason: 'stop' })
+  store.applyChatUi({
+    messageId: 'a2',
+    blockIndex: 0,
+    status: 'ready',
+    tree: { type: 'Text', props: { text: '新' } },
+  })
+  store.dropLastAssistantTurn()
+  const state = useChatStore.getState()
+  assert.equal(state.uiBlocksByKey['a2:0'], undefined)
+  assert.ok(state.uiBlocksByKey['a1:0'], 'earlier turn ui block kept')
+})
+
+test('changeUiBlocksEnabled sets state optimistically and calibrates from the main process', async () => {
+  reset()
+  let fail = false
+  const api = {
+    setUiBlocksEnabled: async (enabled: boolean) => {
+      if (fail) throw new Error('boom')
+      return { enabled }
+    },
+    getChatStatus: async () => ({
+      thinkingTier: 'high' as const,
+      availableTiers: [],
+      context: { tokens: 0, window: 0, acpEnabled: false },
+      uiBlocksEnabled: true,
+      sendShortcut: 'enter' as const,
+    }),
+  }
+  const host = globalThis as unknown as { window?: unknown }
+  const previous = host.window
+  host.window = { api }
+  try {
+    useChatStore.getState().changeUiBlocksEnabled(false)
+    assert.equal(useChatStore.getState().uiBlocksEnabled, false, 'optimistic update')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(useChatStore.getState().uiBlocksEnabled, false, 'calibrated by response')
+    fail = true
+    useChatStore.getState().changeUiBlocksEnabled(false)
+    assert.equal(useChatStore.getState().uiBlocksEnabled, false, 'optimistic update before failure')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(useChatStore.getState().uiBlocksEnabled, true, 'recovered from getChatStatus on failure')
+  } finally {
+    host.window = previous
+  }
+})
+
+test('changeSendShortcut updates optimistically, calibrates from response, and falls back on error', async () => {
+  reset()
+  let fail = false
+  const api = {
+    setSendShortcut: async (shortcut: 'enter' | 'ctrl-enter') => {
+      if (fail) throw new Error('boom')
+      return { shortcut }
+    },
+    getChatStatus: async () => ({
+      thinkingTier: 'high' as const,
+      availableTiers: [],
+      context: { tokens: 0, window: 0, acpEnabled: false },
+      uiBlocksEnabled: true,
+      sendShortcut: 'enter' as const,
+    }),
+  }
+  const host = globalThis as unknown as { window?: unknown }
+  const previous = host.window
+  host.window = { api }
+  try {
+    useChatStore.getState().changeSendShortcut('ctrl-enter')
+    assert.equal(useChatStore.getState().sendShortcut, 'ctrl-enter', 'optimistic update')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(useChatStore.getState().sendShortcut, 'ctrl-enter', 'calibrated by response')
+    fail = true
+    useChatStore.getState().changeSendShortcut('ctrl-enter')
+    assert.equal(useChatStore.getState().sendShortcut, 'ctrl-enter', 'optimistic update before failure')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(useChatStore.getState().sendShortcut, 'enter', 'recovered from getChatStatus on failure')
+  } finally {
+    host.window = previous
+  }
+})
+
+test('groupPositions marks adjacent same-role bubbles first/mid/last and singles', () => {
+  const messages = {
+    u1: { id: 'u1', role: 'user', content: '1', streaming: false },
+    u2: { id: 'u2', role: 'user', content: '2', streaming: false },
+    u3: { id: 'u3', role: 'user', content: '3', streaming: false },
+    a1: { id: 'a1', role: 'assistant', content: 'A', streaming: false },
+    s1: { id: 's1', role: 'assistant', content: '摘要', streaming: false, summary: true },
+  } as Record<string, import('./chat-store.ts').ChatMessage>
+  const refs = [
+    { kind: 'message', id: 'u1' },
+    { kind: 'message', id: 'u2' },
+    { kind: 'message', id: 'u3' },
+    { kind: 'message', id: 'a1' },
+    { kind: 'message', id: 's1' },
+  ] as import('./chat-store.ts').TimelineRef[]
+  assert.deepEqual(groupPositions(refs, messages), ['first', 'mid', 'last', 'single', null])
+  // 中间插入思考/工具行即断组
+  const broken = [
+    { kind: 'message', id: 'u1' },
+    { kind: 'thinking', key: 't' },
+    { kind: 'message', id: 'u2' },
+  ] as import('./chat-store.ts').TimelineRef[]
+  assert.deepEqual(groupPositions(broken, messages), ['single', null, 'single'])
+})
+
+test('setupNotice stays isolated from extension-warning and clears on normal reply; turn error clears duplicate router-error notice', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatNotice({ kind: 'model-not-configured', message: '未配置模型' })
+  store.applyChatNotice({ kind: 'extension-warning', message: 'MCP 警告' })
+  assert.equal(useChatStore.getState().setupNotice, '未配置模型')
+  assert.equal(useChatStore.getState().notice?.message, 'MCP 警告')
+
+  store.dismissNotice()
+  assert.equal(useChatStore.getState().notice, null)
+  assert.equal(useChatStore.getState().setupNotice, '未配置模型', 'dismissing warning keeps setup banner')
+
+  store.applyChatNotice({ kind: 'router-error', message: '上游报错' })
+  store.applyChatChunk({ messageId: 'a1', delta: '模型调用失败：上游报错', done: true, stopReason: 'error' })
+  assert.equal(useChatStore.getState().notice, null, 'turn error chunk clears duplicate top router-error notice')
+
+  store.applyChatChunk({ messageId: 'a2', delta: '正常回复', done: true, stopReason: 'stop' })
+  assert.equal(useChatStore.getState().setupNotice, null, 'normal reply clears setup banner')
+})
+
+test('deleteMessage returns snapshot and restoreDeletedMessage puts message and attached rows back in order', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatHistory({
+    messages: [
+      { id: 'u1', role: 'user', content: '问' },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: '答',
+        thinking: '推理',
+        uiBlocks: [{ blockIndex: 0, status: 'ready', tree: { type: 'Text', props: { text: '块' } } }],
+      },
+      { id: 'u2', role: 'user', content: '追问' },
+    ],
+  })
+  store.applyChatStream({ kind: 'tool', key: 'a1:tool', phase: 'end', toolName: 'read', summary: 'read' })
+
+  const beforeRefs = useChatStore.getState().timelineRefs
+  const snapshot = store.deleteMessage('a1')
+  assert.ok(snapshot)
+  assert.equal(useChatStore.getState().messagesById['a1'], undefined)
+  assert.equal(useChatStore.getState().thinkingByKey['a1:history'], undefined)
+  assert.equal(useChatStore.getState().toolLinesByKey['a1:tool'], undefined)
+  assert.equal(useChatStore.getState().uiBlocksByKey['a1:0'], undefined)
+
+  const restored = store.restoreDeletedMessage(snapshot)
+  assert.equal(restored, true)
+  const after = useChatStore.getState()
+  assert.deepEqual(after.timelineRefs, beforeRefs)
+  assert.equal(after.messagesById['a1']?.content, '答')
+  assert.equal(after.thinkingByKey['a1:history']?.text, '推理')
+  assert.equal(after.toolLinesByKey['a1:tool']?.phase, 'end')
+  assert.equal(after.uiBlocksByKey['a1:0']?.status, 'ready')
+})
+
+test('applyChatUi preserves uiStateByKey across streaming to ready updates and keeps state/derived', () => {
+  reset()
+  const store = useChatStore.getState()
+  const stateDecls = [{ name: 'rate', initial: 5 }]
+  const derivedDecls = [
+    {
+      name: 'doubled',
+      expr: {
+        kind: 'binary' as const,
+        op: '*' as const,
+        left: { kind: 'var' as const, name: 'rate' },
+        right: { kind: 'lit' as const, value: 2 },
+      },
+    },
+  ]
+
+  store.applyChatUi({
+    messageId: 'a1',
+    blockIndex: 0,
+    status: 'streaming',
+    tree: { type: 'Text', props: { text: 'v1' } },
+    state: stateDecls,
+    derived: derivedDecls,
+  })
+  assert.equal(useChatStore.getState().uiBlocksByKey['a1:0']?.status, 'streaming')
+
+  store.patchUiBlockState('a1:0', { rate: 12 })
+  const beforeEmpty = useChatStore.getState().uiStateByKey
+  store.patchUiBlockState('a1:0', {})
+  assert.equal(useChatStore.getState().uiStateByKey, beforeEmpty, 'empty patch leaves state reference unchanged')
+
+  store.applyChatUi({
+    messageId: 'a1',
+    blockIndex: 0,
+    status: 'ready',
+    tree: { type: 'Text', props: { text: 'v2' } },
+    state: stateDecls,
+    derived: derivedDecls,
+  })
+  const after = useChatStore.getState()
+  const block = after.uiBlocksByKey['a1:0']
+  assert.ok(block && block.status === 'ready')
+  assert.deepEqual(block.state, stateDecls)
+  assert.deepEqual(block.derived, derivedDecls)
+  assert.deepEqual(after.uiStateByKey['a1:0'], { rate: 12 }, 'user edits survive streaming -> ready update')
+})
+
+test('uiStateByKey lifecycle: reset, dropLastAssistantTurn, and deleteMessage/restoreDeletedMessage', () => {
+  reset()
+  const store = useChatStore.getState()
+  store.applyChatChunk({ messageId: 'a1', delta: '一', done: true, stopReason: 'stop' })
+  store.patchUiBlockState('a1:0', { count: 3 })
+  store.applyChatChunk({ messageId: 'a2', delta: '二', done: true, stopReason: 'stop' })
+  store.patchUiBlockState('a2:0', { count: 9 })
+
+  store.dropLastAssistantTurn()
+  assert.equal(useChatStore.getState().uiStateByKey['a2:0'], undefined)
+  assert.deepEqual(useChatStore.getState().uiStateByKey['a1:0'], { count: 3 })
+
+  const snapshot = store.deleteMessage('a1')
+  assert.ok(snapshot)
+  assert.equal(useChatStore.getState().uiStateByKey['a1:0'], undefined)
+  assert.deepEqual(snapshot.uiStateByKey, { 'a1:0': { count: 3 } })
+
+  assert.equal(store.restoreDeletedMessage(snapshot), true)
+  assert.deepEqual(useChatStore.getState().uiStateByKey['a1:0'], { count: 3 })
+
+  store.applyChatHistory({ messages: [], reset: true })
+  assert.deepEqual(useChatStore.getState().uiStateByKey, {})
+})

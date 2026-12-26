@@ -1,0 +1,171 @@
+import { z } from 'zod'
+import { SEND_SHORTCUTS, THINKING_TIERS } from '../shared/protocol.ts'
+
+// IPC 边界：渲染层是不可信输入，在这里解析一次，进入业务层就是确定类型。
+// 每个 channel 一个 schema，错误统一成「invalid <channel> request」，保持既有报错口径。
+
+export const chatPdfAttachmentSchema = z.object({
+  docId: z.string().trim().min(1),
+  fileName: z.string().trim().min(1),
+  pageCount: z.number().int().min(0),
+  status: z.enum(['ok', 'needs-review', 'unverified']).optional(),
+})
+
+export const chatSendRequestSchema = z.object({
+  text: z.string().min(1),
+  skillIds: z.array(z.string().trim().min(1)).max(10).optional(),
+  attachments: z.array(chatPdfAttachmentSchema).max(10).optional(),
+})
+
+export const chatSetThinkingTierRequestSchema = z.object({
+  tier: z.enum(THINKING_TIERS),
+})
+
+export const chatSetUiEnabledRequestSchema = z.object({
+  enabled: z.boolean(),
+})
+
+export const chatSetSendShortcutRequestSchema = z.object({
+  shortcut: z.enum(SEND_SHORTCUTS),
+})
+
+export const chatSwitchSessionRequestSchema = z.object({
+  id: z.string().min(1),
+})
+
+export const chatDeleteSessionRequestSchema = z.object({
+  id: z.string().trim().min(1),
+})
+
+export const chatUndoDeleteSessionRequestSchema = z.object({
+  id: z.string().trim().min(1),
+})
+
+export const chatResumeTaskRequestSchema = z.object({
+  taskId: z.string().trim().min(1),
+})
+
+export const ragImportPickRequestSchema = z
+  .object({
+    sessionId: z.string().trim().min(1).optional(),
+  })
+  .optional()
+
+export const ragImportFileRequestSchema = z.object({
+  filePath: z.string().trim().min(1),
+  sessionId: z.string().trim().min(1).optional(),
+})
+
+export const ragRemoveDocRequestSchema = z.object({
+  docId: z.string().min(1),
+})
+
+export const ragSearchTestRequestSchema = z.object({
+  query: z.string().trim().min(1),
+  topK: z.number().int().min(1).max(50).optional(),
+  skipRerank: z.boolean().optional(),
+  generateAnswer: z.boolean().optional(),
+})
+
+export const windowSetOverlayRequestSchema = z.object({
+  theme: z.enum(['light', 'dark']),
+})
+
+export const memoryPinnedPosSchema = z.object({
+  x: z.number().finite(),
+  y: z.number().finite(),
+  w: z.number().finite().positive().optional(),
+  h: z.number().finite().positive().optional(),
+})
+
+export const memorySetPinnedRequestSchema = z.object({
+  pinned: z.boolean(),
+  x: z.number().finite().optional(),
+  y: z.number().finite().optional(),
+  w: z.number().finite().positive().optional(),
+  h: z.number().finite().positive().optional(),
+})
+
+export const memoryReadTopicRequestSchema = z.object({
+  name: z.string().trim().min(1),
+})
+
+export const mcpServerNameSchema = z
+  .string()
+  .trim()
+  .regex(/^[A-Za-z0-9_-]+$/, '服务名仅支持字母、数字、下划线和连字符')
+
+const mcpServerBaseShape = {
+  name: mcpServerNameSchema,
+  description: z.string().optional(),
+  timeout: z.number().positive().finite().optional(),
+  enabled: z.boolean().optional(),
+}
+
+const mcpStdioServerInputSchema = z.object({
+  ...mcpServerBaseShape,
+  type: z.literal('stdio'),
+  command: z.string().trim().min(1, '请填写启动命令'),
+  args: z.array(z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  cwd: z.string().optional(),
+})
+
+const mcpHttpServerInputSchema = z.object({
+  ...mcpServerBaseShape,
+  type: z.literal('http'),
+  url: z.string().trim().min(1, '请填写服务地址'),
+  headers: z.record(z.string(), z.string()).optional(),
+})
+
+export const mcpServerInputSchema = z.discriminatedUnion('type', [mcpStdioServerInputSchema, mcpHttpServerInputSchema])
+
+export const mcpSaveRequestSchema = z.object({
+  originalName: z.string().trim().min(1).optional(),
+  server: mcpServerInputSchema,
+})
+
+export const mcpToggleRequestSchema = z.object({
+  name: z.string().trim().min(1),
+  enabled: z.boolean(),
+})
+
+export const mcpDeleteRequestSchema = z.object({
+  name: z.string().trim().min(1),
+})
+
+export const mcpImportJsonRequestSchema = z.object({
+  jsonText: z.string().trim().min(1, '请粘贴 JSON 配置'),
+  overwrite: z.boolean().optional(),
+})
+
+export const skillsToggleRequestSchema = z.object({
+  id: z.string().trim().min(1),
+  enabled: z.boolean(),
+})
+
+export const skillsReadDetailRequestSchema = z.object({
+  id: z.string().trim().min(1),
+})
+
+export const skillsPickImportRequestSchema = z.object({
+  mode: z.enum(['folder', 'file']),
+})
+
+export const skillsImportRequestSchema = z.object({
+  sourcePath: z.string().trim().min(1),
+  overwrite: z.boolean().optional(),
+})
+
+export const skillsDeleteRequestSchema = z.object({
+  id: z.string().trim().min(1),
+})
+
+export function parseIpcRequest<T extends z.ZodType>(schema: T, channel: string, request: unknown): z.infer<T> {
+  const parsed = schema.safeParse(request)
+  if (!parsed.success) {
+    const detail = parsed.error.issues[0]
+    throw new Error(`invalid ${channel} request${detail ? `: ${detail.path.join('.')} ${detail.message}` : ''}`)
+  }
+  return parsed.data
+}

@@ -1,0 +1,725 @@
+import { create } from 'zustand'
+import { toast } from '@/components/motion/toast'
+// 相对路径 + 显式 .ts 扩展名：本文件被 node --test 直接跑（值导入要能被原生 ESM 解析）
+import type {
+  ChatCheckpointEvent,
+  ChatCheckpointState,
+  ChatChunkEvent,
+  ChatCompactionEvent,
+  ChatContextStatus,
+  ChatHistoryEvent,
+  ChatNoticeEvent,
+  ChatNoticeKind,
+  ChatPdfAttachment,
+  ChatStopReason,
+  ChatStreamEvent,
+  ChatTaskActivityEvent,
+  ChatTaskEvent,
+  ChatTaskStatus,
+  ChatThinkingEvent,
+  ChatUiEvent,
+  SendShortcut,
+  ThinkingTier,
+} from '../../../shared/protocol'
+import { uiBlockKey, type UiBlockResult, type UiJsonValue } from '../../../shared/ui-blocks.ts'
+
+export interface ChatMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  streaming: boolean
+  // 压缩/分支摘要条目（重启恢复时来自 pi 会话），非逐字原文
+  summary?: boolean
+  // 终态语义随 done chunk 到达；缺省渲染层视为 'stop'
+  stopReason?: ChatStopReason
+  // 用户消息附带的已导入 PDF（静态展示，与正文同源持久化）
+  attachments?: ChatPdfAttachment[]
+}
+
+// 工具生命周期行：start=正在调用，end 到达时就地替换为终态（key 由主进程指派，start/end 稳定一致）
+export type ToolLine =
+  | {
+      key: string
+      phase: 'start'
+      toolName?: string
+      displayTitle?: string
+      detail?: string
+      summary?: string
+    }
+  | {
+      key: string
+      phase: 'end'
+      toolName?: string
+      displayTitle?: string
+      detail?: string
+      summary?: string
+      status: 'success' | 'error'
+      durationMs?: number
+    }
+
+// 任务事件行：一个任务一行，状态就地更新（不逐 token）
+export interface TaskLine {
+  taskId: string
+  title: string
+  status: ChatTaskStatus
+  time: string
+  resumable?: boolean
+}
+
+// Worker 活动预览：每任务一条有界单行（非转录），seq 单调递增
+export interface TaskActivity {
+  seq: number
+  kind: 'tool' | 'text'
+  label: string
+}
+
+// 上下文压缩行：start=进行中，end 到达时按 seq 就地替换为终态
+export interface CompactionLine {
+  seq: number
+  phase: 'start' | 'end'
+  tokensBefore?: number
+  error?: string
+}
+
+// 思考行：start=流式进行中，delta 只追加单行文本，end=终态。
+// 与正文分平面，绝不写进 messagesById（思考不是回答）。
+export interface ThinkingLine {
+  key: string
+  phase: 'start' | 'end'
+  text: string
+}
+
+// 任一平面说「有运行中的流」：流式 assistant、进行中的工具、进行中的思考。
+// 判活用 streaming 布尔而非 stopReason 缺省——历史恢复的 assistant 消息无 stopReason 但不在流式，
+// done chunk 也可能不带 stopReason；两者都不能算活。
+export function selectStreamingActive(state: ChatState): boolean {
+  for (const message of Object.values(state.messagesById)) {
+    if (message.role === 'assistant' && message.streaming) return true
+  }
+  for (const line of Object.values(state.toolLinesByKey)) {
+    if (line.phase === 'start') return true
+  }
+  for (const line of Object.values(state.thinkingByKey)) {
+    if (line.phase === 'start') return true
+  }
+  return false
+}
+
+// 时间线结构 ref：内容分平面存放（高频 chunk 只写单条内容，结构 ref 引用稳定）
+export type TimelineRef =
+  | { kind: 'message'; id: string }
+  | { kind: 'tool'; key: string }
+  | { kind: 'task'; taskId: string }
+  | { kind: 'compaction'; seq: number }
+  | { kind: 'thinking'; key: string }
+
+function nowTime(): string {
+  return new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+}
+
+// 时间线 key：App 的 React key 与线程 FLIP 行注册共用
+export function timelineKey(entry: TimelineRef): string {
+  if (entry.kind === 'message') return entry.id
+  if (entry.kind === 'tool') return entry.key
+  if (entry.kind === 'task') return entry.taskId
+  if (entry.kind === 'thinking') return entry.key
+  return `compaction-${entry.seq}`
+}
+
+// 消息分组（第 1 节）：相邻同角色气泡成组，驱动组角收紧与 4/16px 节奏。
+// 纯函数：同一角色的相邻消息 first→mid→last，孤行为 single；摘要行与非消息行不参与
+export type GroupPos = 'single' | 'first' | 'mid' | 'last' | null
+
+export function groupPositions(refs: TimelineRef[], messagesById: Record<string, ChatMessage>): GroupPos[] {
+  const roleOf = (ref: TimelineRef): 'user' | 'assistant' | null => {
+    if (ref.kind !== 'message') return null
+    const message = messagesById[ref.id]
+    return message && !message.summary ? message.role : null
+  }
+  return refs.map((ref, i) => {
+    const role = roleOf(ref)
+    if (!role) return null
+    const prevSame = i > 0 && roleOf(refs[i - 1]!) === role
+    const nextSame = i < refs.length - 1 && roleOf(refs[i + 1]!) === role
+    if (prevSame && nextSame) return 'mid'
+    if (nextSame) return 'first'
+    if (prevSame) return 'last'
+    return 'single'
+  })
+}
+
+export interface DeletedMessageSnapshot {
+  id: string
+  message: ChatMessage
+  removedRefs: Array<{ index: number; ref: TimelineRef }>
+  thinkingByKey: Record<string, ThinkingLine>
+  toolLinesByKey: Record<string, ToolLine>
+  uiBlocksByKey: Record<string, UiBlockResult>
+  uiStateByKey: Record<string, Record<string, UiJsonValue>>
+}
+
+interface ChatState {
+  currentSessionId: string | null
+  timelineRefs: TimelineRef[]
+  messagesById: Record<string, ChatMessage>
+  toolLinesByKey: Record<string, ToolLine>
+  taskLinesById: Record<string, TaskLine>
+  compactionsBySeq: Record<number, CompactionLine>
+  activityByTaskId: Record<string, TaskActivity>
+  thinkingByKey: Record<string, ThinkingLine>
+  // 受控 UI 块：按 `${messageId}:${blockIndex}` 存放编译结果，与消息/时间线 refs 分平面
+  uiBlocksByKey: Record<string, UiBlockResult>
+  // 受控 UI 块交互状态：独立于编译结果，跨 streaming→ready 更新与 Markdown 模式切换保留用户操作
+  uiStateByKey: Record<string, Record<string, UiJsonValue>>
+  // 受控 UI 块开关（默认开启，侧边栏开关可关闭并持久化到主进程）
+  uiBlocksEnabled: boolean
+  sendShortcut: SendShortcut
+  thinkingTier: ThinkingTier
+  availableTiers: ThinkingTier[]
+  // 模型侧会话上下文用量；window=0 表示未知（进度条隐藏），acpEnabled=false 时压缩入口不可用
+  context: ChatContextStatus
+  // 模型未配置横幅：独立于普通警告，避免被扩展警告覆盖
+  setupNotice: string | null
+  notice: { kind: Exclude<ChatNoticeKind, 'model-not-configured'>; message: string } | null
+  // 等待回复中（发送/重新生成后、首个 chunk 前）：水纹点阵挂时间线末尾
+  awaitingReply: boolean
+  // 暂停存档点：主对话中止且空闲时有值，新发送/续写/回退/切会话时清零
+  checkpoint: ChatCheckpointState | null
+  // 回退草稿注入：由 rollbackCheckpoint 写入，Composer 消费后清零
+  draftInjection: { seq: number; text: string } | null
+  // 首次 chat:history 到达前为 false：空会话首屏要等历史落定再显示，避免启动闪一下英雄区
+  historyLoaded: boolean
+  /** 历史恢复批次计数：时间线据此抑制整批入场动画 */
+  historyRevision: number
+  sendMessage: (text: string, skillIds?: string[], attachments?: ChatPdfAttachment[]) => void
+  resumeCheckpoint: () => Promise<void>
+  rollbackCheckpoint: () => Promise<void>
+  resumeTask: (taskId: string) => Promise<void>
+  consumeDraftInjection: (seq: number) => void
+  changeThinkingTier: (tier: ThinkingTier) => void
+  changeUiBlocksEnabled: (enabled: boolean) => void
+  changeSendShortcut: (shortcut: SendShortcut) => void
+  patchUiBlockState: (blockKey: string, patch: Record<string, UiJsonValue>) => void
+  /** 手动压缩：主进程注入固定指令，由模型调用 ACP compress；失败走提示气泡 */
+  requestCompression: () => void
+  dismissNotice: () => void
+  applyChatChunk: (event: ChatChunkEvent) => void
+  applyChatThinking: (event: ChatThinkingEvent) => void
+  applyChatStream: (event: ChatStreamEvent) => void
+  applyChatTaskActivity: (event: ChatTaskActivityEvent) => void
+  applyChatNotice: (event: ChatNoticeEvent) => void
+  applyChatTaskEvent: (event: ChatTaskEvent) => void
+  applyChatCompaction: (event: ChatCompactionEvent) => void
+  applyChatHistory: (event: ChatHistoryEvent) => void
+  applyChatContext: (status: ChatContextStatus) => void
+  applyChatUi: (event: ChatUiEvent) => void
+  applyChatCheckpoint: (event: ChatCheckpointEvent) => void
+  dropLastAssistantTurn: () => void
+  deleteMessage: (id: string) => DeletedMessageSnapshot | null
+  restoreDeletedMessage: (snapshot: DeletedMessageSnapshot) => boolean
+}
+
+export const useChatStore = create<ChatState>((set, get) => ({
+  currentSessionId: null,
+  timelineRefs: [],
+  messagesById: {},
+  toolLinesByKey: {},
+  taskLinesById: {},
+  compactionsBySeq: {},
+  activityByTaskId: {},
+  thinkingByKey: {},
+  uiBlocksByKey: {},
+  uiStateByKey: {},
+  uiBlocksEnabled: true,
+  sendShortcut: 'enter',
+  thinkingTier: 'high',
+  availableTiers: [],
+  context: { tokens: 0, window: 0, acpEnabled: false },
+  setupNotice: null,
+  notice: null,
+  awaitingReply: false,
+  checkpoint: null,
+  draftInjection: null,
+  historyLoaded: false,
+  historyRevision: 0,
+  sendMessage: (text, skillIds, attachments) => {
+    const id = crypto.randomUUID()
+    const cleanAttachments = attachments && attachments.length > 0 ? attachments : undefined
+    set((state) => ({
+      timelineRefs: [...state.timelineRefs, { kind: 'message', id }],
+      messagesById: {
+        ...state.messagesById,
+        [id]: {
+          id,
+          role: 'user',
+          content: text,
+          streaming: false,
+          ...(cleanAttachments ? { attachments: cleanAttachments } : {}),
+        },
+      },
+      awaitingReply: true,
+      checkpoint: null,
+    }))
+    void window.api.sendChatMessage(text, skillIds, cleanAttachments).catch((err: unknown) => {
+      const raw = err instanceof Error ? err.message : '发送失败'
+      const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+      useChatStore.setState({ awaitingReply: false })
+      toast(`发送失败：${message}`, { kind: 'status', tone: 'error', durationMs: 4500, sheen: false })
+    })
+  },
+  resumeCheckpoint: async () => {
+    set({ awaitingReply: true, checkpoint: null })
+    try {
+      await window.api.resumeChatCheckpoint()
+    } catch (err: unknown) {
+      const raw = err instanceof Error ? err.message : '继续失败'
+      const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+      useChatStore.setState({ awaitingReply: false })
+      toast(message || '继续失败', { kind: 'status', tone: 'error', durationMs: 4000, sheen: false })
+    }
+  },
+  rollbackCheckpoint: async () => {
+    try {
+      const { restoredDraft } = await window.api.rollbackChatCheckpoint()
+      if (restoredDraft) {
+        set((state) => ({
+          checkpoint: null,
+          draftInjection: { seq: (state.draftInjection?.seq ?? 0) + 1, text: restoredDraft },
+        }))
+      } else {
+        set({ checkpoint: null })
+      }
+      toast('已回退到暂停前', { kind: 'status', tone: 'success', durationMs: 2000, sheen: true })
+    } catch (err: unknown) {
+      const raw = err instanceof Error ? err.message : '回退失败'
+      const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+      toast(message || '回退失败', { kind: 'status', tone: 'error', durationMs: 4000, sheen: false })
+    }
+  },
+  resumeTask: async (taskId) => {
+    try {
+      const result = await window.api.resumeTask(taskId)
+      if (!result.ok) {
+        toast(result.message || '续跑任务失败', { kind: 'status', tone: 'error', durationMs: 4000, sheen: false })
+      }
+    } catch (err: unknown) {
+      const raw = err instanceof Error ? err.message : '续跑任务失败'
+      const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+      toast(message || '续跑任务失败', { kind: 'status', tone: 'error', durationMs: 4000, sheen: false })
+    }
+  },
+  consumeDraftInjection: (seq) =>
+    set((state) => (state.draftInjection?.seq === seq ? { draftInjection: null } : state)),
+  // 档位切换：主进程回执是 clamp 后的真实值，用它校准 UI（要 max 但模型只到 medium 时显示 high）；
+  // 失败回落 getChatStatus 重取真实状态
+  changeThinkingTier: (tier) => {
+    set({ thinkingTier: tier })
+    window.api
+      .setThinkingTier(tier)
+      .then((r) => useChatStore.setState({ thinkingTier: r.thinkingTier, availableTiers: r.availableTiers }))
+      .catch(() => {
+        window.api
+          .getChatStatus()
+          .then((s) => {
+            useChatStore.setState({ thinkingTier: s.thinkingTier, availableTiers: s.availableTiers })
+          })
+          .catch(() => {})
+      })
+  },
+  requestCompression: () => {
+    window.api.compressContext().catch((err: unknown) => {
+      const raw = err instanceof Error ? err.message : '压缩请求失败'
+      const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+      toast(message, { kind: 'status', tone: 'error', durationMs: 4500, sheen: false })
+    })
+  },
+  dismissNotice: () => set({ notice: null }),
+  // UI 块开关：乐观写入，主进程回执校准；失败回落 getChatStatus 恢复真实值
+  changeUiBlocksEnabled: (enabled) => {
+    set({ uiBlocksEnabled: enabled })
+    window.api
+      .setUiBlocksEnabled(enabled)
+      .then((r) => useChatStore.setState({ uiBlocksEnabled: r.enabled }))
+      .catch(() => {
+        window.api
+          .getChatStatus()
+          .then((s) => useChatStore.setState({ uiBlocksEnabled: s.uiBlocksEnabled }))
+          .catch(() => {})
+      })
+  },
+  // 发送快捷键：乐观写入，主进程回执校准；失败回落 getChatStatus 恢复真实值
+  changeSendShortcut: (shortcut) => {
+    set({ sendShortcut: shortcut })
+    window.api
+      .setSendShortcut(shortcut)
+      .then((r) => useChatStore.setState({ sendShortcut: r.shortcut }))
+      .catch(() => {
+        window.api
+          .getChatStatus()
+          .then((s) => useChatStore.setState({ sendShortcut: s.sendShortcut }))
+          .catch(() => {})
+      })
+  },
+  patchUiBlockState: (blockKey, patch) => {
+    if (Object.keys(patch).length === 0) return
+    set((state) => ({
+      uiStateByKey: {
+        ...state.uiStateByKey,
+        [blockKey]: { ...state.uiStateByKey[blockKey], ...patch },
+      },
+    }))
+  },
+  applyChatContext: (status) => set({ context: status }),
+  applyChatCheckpoint: (event) => set({ checkpoint: event.checkpoint }),
+  // UI 块结果按 `${messageId}:${blockIndex}` 写入独立平面，不触碰 messagesById/timelineRefs/uiStateByKey
+  applyChatUi: (event) => {
+    const result: UiBlockResult =
+      event.status === 'error'
+        ? { blockIndex: event.blockIndex, status: 'error', error: event.error }
+        : {
+            blockIndex: event.blockIndex,
+            status: event.status,
+            tree: event.tree,
+            ...(event.state ? { state: event.state } : {}),
+            ...(event.derived ? { derived: event.derived } : {}),
+          }
+    set((state) => ({
+      uiBlocksByKey: { ...state.uiBlocksByKey, [uiBlockKey(event.messageId, event.blockIndex)]: result },
+    }))
+  },
+  // chunk 高频路径只写 messagesById 单 entry，不触碰 timelineRefs；未知 id 才追加 ref（懒 upsert，
+  // 流式推送与 invoke 回复顺序不保证）。任何 chunk（含 done）都终结等待态
+  applyChatChunk: (event) => {
+    set((state) => {
+      const prev = state.messagesById[event.messageId]
+      const entry: ChatMessage = prev
+        ? {
+            ...prev,
+            content: prev.content + event.delta,
+            streaming: !event.done,
+            stopReason: event.done ? event.stopReason : prev.stopReason,
+          }
+        : {
+            id: event.messageId,
+            role: 'assistant',
+            content: event.delta,
+            streaming: !event.done,
+            stopReason: event.done ? event.stopReason : undefined,
+          }
+      // 回合错误已直接落在助手消息行上，同步清掉同回合的 router-error 顶部横幅避免重复；
+      // 收到正常回复块时清掉模型未配置横幅
+      const clearTurnErrorNotice = event.done && event.stopReason === 'error' && state.notice?.kind === 'router-error'
+      const clearSetupNotice = (!event.done || event.stopReason !== 'error') && state.setupNotice !== null
+      return {
+        timelineRefs: prev ? state.timelineRefs : [...state.timelineRefs, { kind: 'message', id: event.messageId }],
+        messagesById: { ...state.messagesById, [event.messageId]: entry },
+        awaitingReply: false,
+        ...(clearTurnErrorNotice ? { notice: null } : {}),
+        ...(clearSetupNotice ? { setupNotice: null } : {}),
+      }
+    })
+  },
+  // 思考 delta 与 chunk 同为高频：只写 thinkingByKey 的单条 entry，不触碰 timelineRefs（懒 upsert）。
+  // start/end 就地替换同一 key，终态行仍保留完整文本供回看。
+  // 顺序不变量：思考行永远排在它所属 assistant 消息之前（提问 → 思考 → 回答）。正常流式下
+  // thinking 事件先到、消息 ref 还不存在，直接追加即可；若消息行先到（事件交错），插到它前面。
+  applyChatThinking: (event) =>
+    set((state) => {
+      const prev = state.thinkingByKey[event.key]
+      const line: ThinkingLine = {
+        key: event.key,
+        phase: event.phase === 'end' ? 'end' : 'start',
+        text: (prev?.text ?? '') + (event.delta ?? ''),
+      }
+      let timelineRefs = state.timelineRefs
+      if (!prev) {
+        const messageId = event.key.slice(0, event.key.indexOf(':'))
+        const index = state.timelineRefs.findIndex((ref) => ref.kind === 'message' && ref.id === messageId)
+        const ref = { kind: 'thinking' as const, key: event.key }
+        timelineRefs =
+          index < 0
+            ? [...state.timelineRefs, ref]
+            : [...state.timelineRefs.slice(0, index), ref, ...state.timelineRefs.slice(index)]
+      }
+      return {
+        timelineRefs,
+        thinkingByKey: { ...state.thinkingByKey, [event.key]: line },
+        awaitingReply: false,
+      }
+    }),
+  // 工具事件按主进程指派的 key 懒 upsert，start 可多次刷新摘要，end 就地替换为真实终态
+  applyChatStream: (event) =>
+    set((state) => {
+      const prev = state.toolLinesByKey[event.key]
+      const toolName = event.toolName ?? prev?.toolName
+      const displayTitle = event.displayTitle ?? prev?.displayTitle
+      const detail = event.detail ?? prev?.detail
+      const summary = event.summary ?? prev?.summary
+      const line: ToolLine =
+        event.phase === 'start'
+          ? {
+              key: event.key,
+              phase: 'start',
+              ...(toolName ? { toolName } : {}),
+              ...(displayTitle ? { displayTitle } : {}),
+              ...(detail ? { detail } : {}),
+              ...(summary ? { summary } : {}),
+            }
+          : {
+              key: event.key,
+              phase: 'end',
+              ...(toolName ? { toolName } : {}),
+              ...(displayTitle ? { displayTitle } : {}),
+              ...(detail ? { detail } : {}),
+              ...(summary ? { summary } : {}),
+              status: event.status ?? 'success',
+              ...(typeof event.durationMs === 'number' ? { durationMs: event.durationMs } : {}),
+            }
+      return {
+        timelineRefs: prev ? state.timelineRefs : [...state.timelineRefs, { kind: 'tool', key: event.key }],
+        toolLinesByKey: { ...state.toolLinesByKey, [event.key]: line },
+        awaitingReply: false,
+      }
+    }),
+  // 活动预览 seq 门卫：seq <= 已见值丢弃（seq 单调不密集，按比较去重）
+  applyChatTaskActivity: (event) =>
+    set((state) => {
+      const seen = state.activityByTaskId[event.taskId]
+      if (seen && event.seq <= seen.seq) return state
+      return {
+        activityByTaskId: {
+          ...state.activityByTaskId,
+          [event.taskId]: { seq: event.seq, kind: event.kind, label: event.label },
+        },
+      }
+    }),
+  applyChatNotice: (event) => {
+    if (event.kind === 'model-not-configured') {
+      set({ setupNotice: event.message, awaitingReply: false })
+      return
+    }
+    set({ notice: { kind: event.kind, message: event.message }, awaitingReply: false })
+  },
+  // 任务事件落时间线：一任务一行就地更新，未知 taskId 追加到末尾（到达顺序）；
+  // 任务终态时清空该任务的活动预览
+  applyChatTaskEvent: (event) =>
+    set((state) => {
+      const prev = state.taskLinesById[event.taskId]
+      const resumable = event.status === 'running' ? false : Boolean(event.resumable)
+      const line: TaskLine = prev
+        ? { ...prev, status: event.status, time: nowTime(), resumable }
+        : { taskId: event.taskId, title: event.title, status: event.status, time: nowTime(), resumable }
+      const activityByTaskId = { ...state.activityByTaskId }
+      if (event.status !== 'running') delete activityByTaskId[event.taskId]
+      return {
+        timelineRefs: prev ? state.timelineRefs : [...state.timelineRefs, { kind: 'task', taskId: event.taskId }],
+        taskLinesById: { ...state.taskLinesById, [event.taskId]: line },
+        activityByTaskId,
+      }
+    }),
+  // 压缩事件落时间线：同一对 start/end 共用 seq，end 到达时就地替换 start 行；未知 seq 追加到末尾
+  applyChatCompaction: (event) =>
+    set((state) => {
+      const prev = state.compactionsBySeq[event.seq]
+      const line: CompactionLine = {
+        seq: event.seq,
+        phase: event.phase,
+        tokensBefore: event.tokensBefore,
+        error: event.error,
+      }
+      return {
+        timelineRefs: prev ? state.timelineRefs : [...state.timelineRefs, { kind: 'compaction', seq: event.seq }],
+        compactionsBySeq: { ...state.compactionsBySeq, [event.seq]: line },
+      }
+    }),
+  applyChatHistory: (event) =>
+    set((state) => {
+      // reset=true：主进程刚重建了空会话，旧会话内容全属上一段对话，全平面清空不合并
+      if (event.reset === true) {
+        return {
+          currentSessionId: event.sessionId ?? state.currentSessionId,
+          timelineRefs: [],
+          messagesById: {},
+          toolLinesByKey: {},
+          taskLinesById: {},
+          compactionsBySeq: {},
+          activityByTaskId: {},
+          thinkingByKey: {},
+          uiBlocksByKey: {},
+          uiStateByKey: {},
+          awaitingReply: false,
+          checkpoint: null,
+          historyLoaded: true,
+        }
+      }
+      // 历史早于一切在线内容，整体前置；历史到达前已产生的条目（按 id 去重）保留在其后。
+      // 带思考块的历史消息额外生成一条终态思考行，排在消息之前（提问 → 思考 → 回答）
+      const known = new Set(event.messages.map((m) => m.id))
+      const history: Record<string, ChatMessage> = {}
+      const restoredThinking: Record<string, ThinkingLine> = {}
+      const restoredUiBlocks: Record<string, UiBlockResult> = {}
+      const refs: TimelineRef[] = []
+      for (const m of event.messages) {
+        if (m.thinking) {
+          const key = `${m.id}:history`
+          restoredThinking[key] = { key, phase: 'end', text: m.thinking }
+          refs.push({ kind: 'thinking', key })
+        }
+        if (m.uiBlocks) {
+          for (const block of m.uiBlocks) restoredUiBlocks[uiBlockKey(m.id, block.blockIndex)] = block
+        }
+        history[m.id] = {
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          streaming: false,
+          summary: m.summary,
+          ...(m.stopReason ? { stopReason: m.stopReason } : {}),
+          ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
+        }
+        refs.push({ kind: 'message', id: m.id })
+      }
+      return {
+        currentSessionId: event.sessionId ?? state.currentSessionId,
+        timelineRefs: [...refs, ...state.timelineRefs.filter((ref) => ref.kind !== 'message' || !known.has(ref.id))],
+        messagesById: { ...state.messagesById, ...history },
+        thinkingByKey: { ...state.thinkingByKey, ...restoredThinking },
+        uiBlocksByKey: { ...state.uiBlocksByKey, ...restoredUiBlocks },
+        historyLoaded: true,
+        historyRevision: state.historyRevision + 1,
+      }
+    }),
+  // 重新生成成功后的回撤：丢弃最后一个 assistant 回合（消息 + 其思考/工具行），
+  // 让 regenerateChat 新回合的 chunk 懒 upsert 到原位置之后。任务/压缩行按 taskId/seq
+  // 归属不到消息，原样保留；无 assistant 消息时 no-op。回撤即进入等待态（点阵）。
+  dropLastAssistantTurn: () =>
+    set((state) => {
+      let lastId: string | null = null
+      for (let i = state.timelineRefs.length - 1; i >= 0; i--) {
+        const ref = state.timelineRefs[i]
+        if (ref.kind !== 'message') continue
+        const message = state.messagesById[ref.id]
+        if (message && message.role === 'assistant' && !message.summary) {
+          lastId = ref.id
+          break
+        }
+      }
+      if (!lastId) return state
+      const droppedId = lastId
+      const belongsToTurn = (key: string) => key.startsWith(`${droppedId}:`)
+      const messagesById = { ...state.messagesById }
+      delete messagesById[droppedId]
+      const thinkingByKey = { ...state.thinkingByKey }
+      for (const key of Object.keys(thinkingByKey)) if (belongsToTurn(key)) delete thinkingByKey[key]
+      const toolLinesByKey = { ...state.toolLinesByKey }
+      for (const key of Object.keys(toolLinesByKey)) if (belongsToTurn(key)) delete toolLinesByKey[key]
+      const uiBlocksByKey = { ...state.uiBlocksByKey }
+      for (const key of Object.keys(uiBlocksByKey)) if (belongsToTurn(key)) delete uiBlocksByKey[key]
+      const uiStateByKey = { ...state.uiStateByKey }
+      for (const key of Object.keys(uiStateByKey)) if (belongsToTurn(key)) delete uiStateByKey[key]
+      return {
+        timelineRefs: state.timelineRefs.filter(
+          (ref) =>
+            !(ref.kind === 'message' && ref.id === droppedId) &&
+            !(ref.kind === 'thinking' && belongsToTurn(ref.key)) &&
+            !(ref.kind === 'tool' && belongsToTurn(ref.key))
+        ),
+        messagesById,
+        thinkingByKey,
+        toolLinesByKey,
+        uiBlocksByKey,
+        uiStateByKey,
+        awaitingReply: true,
+      }
+    }),
+  // UI 删除（用户裁决的语义：pi 会话上下文保留该消息）：移除消息与其思考/工具行并返回快照供撤销恢复，
+  // 任务/压缩行归属不到消息，原样保留；无此消息时返回 null
+  deleteMessage: (id) => {
+    const state = get()
+    const message = state.messagesById[id]
+    if (!message) return null
+    const belongsTo = (key: string) => key.startsWith(`${id}:`)
+    const removedRefs: Array<{ index: number; ref: TimelineRef }> = []
+    const nextRefs: TimelineRef[] = []
+    state.timelineRefs.forEach((ref, index) => {
+      const match =
+        (ref.kind === 'message' && ref.id === id) ||
+        (ref.kind === 'thinking' && belongsTo(ref.key)) ||
+        (ref.kind === 'tool' && belongsTo(ref.key))
+      if (match) removedRefs.push({ index, ref })
+      else nextRefs.push(ref)
+    })
+
+    const messagesById = { ...state.messagesById }
+    delete messagesById[id]
+    const thinkingByKey = { ...state.thinkingByKey }
+    const removedThinking: Record<string, ThinkingLine> = {}
+    for (const key of Object.keys(thinkingByKey)) {
+      if (belongsTo(key)) {
+        removedThinking[key] = thinkingByKey[key]!
+        delete thinkingByKey[key]
+      }
+    }
+    const toolLinesByKey = { ...state.toolLinesByKey }
+    const removedTools: Record<string, ToolLine> = {}
+    for (const key of Object.keys(toolLinesByKey)) {
+      if (belongsTo(key)) {
+        removedTools[key] = toolLinesByKey[key]!
+        delete toolLinesByKey[key]
+      }
+    }
+    const uiBlocksByKey = { ...state.uiBlocksByKey }
+    const removedUiBlocks: Record<string, UiBlockResult> = {}
+    for (const key of Object.keys(uiBlocksByKey)) {
+      if (belongsTo(key)) {
+        removedUiBlocks[key] = uiBlocksByKey[key]!
+        delete uiBlocksByKey[key]
+      }
+    }
+    const uiStateByKey = { ...state.uiStateByKey }
+    const removedUiState: Record<string, Record<string, UiJsonValue>> = {}
+    for (const key of Object.keys(uiStateByKey)) {
+      if (belongsTo(key)) {
+        removedUiState[key] = uiStateByKey[key]!
+        delete uiStateByKey[key]
+      }
+    }
+
+    set({
+      timelineRefs: nextRefs,
+      messagesById,
+      thinkingByKey,
+      toolLinesByKey,
+      uiBlocksByKey,
+      uiStateByKey,
+    })
+
+    return {
+      id,
+      message,
+      removedRefs,
+      thinkingByKey: removedThinking,
+      toolLinesByKey: removedTools,
+      uiBlocksByKey: removedUiBlocks,
+      uiStateByKey: removedUiState,
+    }
+  },
+  restoreDeletedMessage: (snapshot) => {
+    const state = get()
+    if (state.messagesById[snapshot.id]) return false
+    const nextRefs = [...state.timelineRefs]
+    for (const { index, ref } of snapshot.removedRefs) {
+      const targetIndex = Math.min(Math.max(0, index), nextRefs.length)
+      nextRefs.splice(targetIndex, 0, ref)
+    }
+    set({
+      timelineRefs: nextRefs,
+      messagesById: { ...state.messagesById, [snapshot.id]: snapshot.message },
+      thinkingByKey: { ...state.thinkingByKey, ...snapshot.thinkingByKey },
+      toolLinesByKey: { ...state.toolLinesByKey, ...snapshot.toolLinesByKey },
+      uiBlocksByKey: { ...state.uiBlocksByKey, ...snapshot.uiBlocksByKey },
+      uiStateByKey: { ...state.uiStateByKey, ...snapshot.uiStateByKey },
+    })
+    return true
+  },
+}))

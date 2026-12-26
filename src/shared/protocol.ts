@@ -1,0 +1,780 @@
+import type { UiBlockResult } from './ui-blocks.ts'
+
+export const CHAT_SEND_CHANNEL = 'chat:send'
+export const CHAT_CHUNK_CHANNEL = 'chat:chunk'
+export const CHAT_NOTICE_CHANNEL = 'chat:notice'
+
+// 受控 UI 块：流式期间围栏闭合后立即推 ready/error 事件，渲染层按 messageId:blockIndex 查表渲染
+export const CHAT_UI_CHANNEL = 'chat:ui'
+
+export type ChatUiEvent = UiBlockResult & { messageId: string }
+
+export interface ChatPdfAttachment {
+  docId: string
+  fileName: string
+  pageCount: number
+  status?: 'ok' | 'needs-review' | 'unverified'
+}
+
+export interface ChatSendRequest {
+  text: string
+  skillIds?: string[]
+  attachments?: ChatPdfAttachment[]
+}
+
+export interface ChatSendResponse {
+  messageId: string
+}
+
+// 终态语义：done=true 时携带；缺省视为 'stop'。'aborted' 仅用于用户叫停（chat:stop），不是模型错误
+export type ChatStopReason = 'stop' | 'error' | 'aborted'
+
+export interface ChatChunkEvent {
+  messageId: string
+  delta: string
+  done: boolean
+  stopReason?: ChatStopReason
+}
+
+// 低频结构化流事件（工具生命周期），与 chat:chunk 分离——delta 绝不双发，两通道节奏不同。
+// key 由主进程指派且对同一工具调用的 start/end 稳定一致（取 `${messageId}:${toolCall id}`，
+// id 在 start 的 partial item 与 end 的 toolCall 上同值），渲染层只按 key 懒 upsert 就地更新，不做 key 猜测
+export const CHAT_STREAM_CHANNEL = 'chat:stream'
+
+export interface ChatToolStreamEvent {
+  kind: 'tool'
+  key: string
+  phase: 'start' | 'end'
+  toolName?: string
+  callId?: string
+  // 人可读的工具名称与简洁参数预览（不重复工具名、不暴露原始 JSON 数组）
+  displayTitle?: string
+  detail?: string
+  // 单行摘要（保留向后兼容）
+  summary?: string
+  // 真实执行结果（来自 tool_execution_end）与耗时
+  status?: 'success' | 'error'
+  durationMs?: number
+}
+
+export type ChatStreamEvent = ChatToolStreamEvent
+
+// Worker 执行活动预览：每任务一行有界单行（≤120 字符），非转录。
+// seq 每任务单调递增（不密集），渲染层丢弃 seq <= 已见值；主进程在渲染层就绪前直接丢弃不缓冲；
+// 任务终态事件到达时渲染层清空对应条目
+export const CHAT_TASK_ACTIVITY_CHANNEL = 'chat:task-activity'
+
+export interface ChatTaskActivityEvent {
+  taskId: string
+  seq: number
+  kind: 'tool' | 'text'
+  label: string
+}
+
+// extension-warning：MCP 配置/连接与 skills 校验的诊断（Router 启动期或扩展运行期），不中断会话
+export type ChatNoticeKind = 'model-not-configured' | 'router-error' | 'extension-warning'
+
+export interface ChatNoticeEvent {
+  kind: ChatNoticeKind
+  message: string
+}
+
+export const CHAT_TASK_EVENT_CHANNEL = 'chat:task-event'
+
+// 任务事件行：running=开始，done/failed/aborted/interrupted=终态（report 为 Worker 汇报文本；aborted=被叫停，interrupted=重启时仍运行/排队被标记中断）
+export type ChatTaskStatus = 'running' | 'done' | 'failed' | 'aborted' | 'interrupted'
+
+export interface ChatTaskEvent {
+  taskId: string
+  title: string
+  status: ChatTaskStatus
+  report?: string
+  /** 任务中断或叫停且磁盘存在可恢复会话文件时为 true */
+  resumable?: boolean
+}
+
+export const CHAT_CHECKPOINT_CHANNEL = 'chat:checkpoint'
+export const CHAT_RESUME_CHECKPOINT_CHANNEL = 'chat:resume-checkpoint'
+export const CHAT_ROLLBACK_CHECKPOINT_CHANNEL = 'chat:rollback-checkpoint'
+export const CHAT_RESUME_TASK_CHANNEL = 'chat:resume-task'
+
+export interface ChatCheckpointState {
+  entryId: string
+  stoppedDuring: 'stream' | 'tool' | 'crash'
+  partialChars: number
+  createdAt: string
+}
+
+export interface ChatCheckpointEvent {
+  checkpoint: ChatCheckpointState | null
+}
+
+export interface ChatRollbackCheckpointResponse {
+  restoredDraft?: string
+}
+
+export interface ChatResumeTaskRequest {
+  taskId: string
+}
+
+export interface ChatResumeTaskResponse {
+  ok: boolean
+  message: string
+}
+
+export const CHAT_COMPACTION_CHANNEL = 'chat:compaction'
+
+// 上下文压缩事件行：start=开始压缩，end=压缩终态（tokensBefore=压缩前上下文 token 估算；error=失败/中止原因）
+// 同一对 start/end 共用一个 seq，渲染层按 seq 就地替换
+export interface ChatCompactionEvent {
+  seq: number
+  phase: 'start' | 'end'
+  tokensBefore?: number
+  error?: string
+}
+
+export const CHAT_HISTORY_CHANNEL = 'chat:history'
+
+// 恢复的历史消息（主进程在渲染层就绪后一次性推送）；summary=true 表示压缩/分支摘要条目，非逐字原文
+export interface ChatHistoryMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  summary?: boolean
+  // 助手消息终态（历史恢复时保留 aborted/error 语义，正常结束缺省视为 stop）
+  stopReason?: ChatStopReason
+  // 恢复的助手消息里若含 thinking 块，作为独立的思考行展示（内容不与正文混排）
+  thinking?: string
+  // 助手消息里的 ```ui 围栏编译结果（主进程预编译；无 ui 块时不带该字段）
+  uiBlocks?: UiBlockResult[]
+  // 用户消息附带的已导入 PDF（与正文同源持久化，历史恢复时还原卡片）
+  attachments?: ChatPdfAttachment[]
+}
+
+export interface ChatHistoryEvent {
+  sessionId?: string
+  messages: ChatHistoryMessage[]
+  // reset=true 表示主进程刚重建了空会话，渲染层应清空时间线而不是合并
+  reset?: boolean
+}
+
+export const CHAT_NEW_SESSION_CHANNEL = 'chat:new-session'
+export const CHAT_STOP_CHANNEL = 'chat:stop'
+
+// 会话列表与切换：modified 是 ISO 字符串（Date 不进协议）；current 标记打在每个 summary 上，不另发 currentId
+export const CHAT_LIST_SESSIONS_CHANNEL = 'chat:list-sessions'
+
+export interface ChatSessionSummary {
+  id: string
+  title: string
+  messageCount: number
+  modified: string
+  current: boolean
+}
+
+export interface ChatListSessionsResponse {
+  sessions: ChatSessionSummary[]
+}
+
+// 切换会话：切到当前会话 no-op；未命中（会话文件被删等）走 invoke reject，不重建 Router
+export const CHAT_SWITCH_SESSION_CHANNEL = 'chat:switch-session'
+
+export interface ChatSwitchSessionRequest {
+  id: string
+}
+
+// 删除会话（延迟真删 + 限时撤销）：主进程将 .jsonl 原子移入暂存区并立即清理 FTS5 索引，超时/退出时彻底删除
+export const CHAT_DELETE_SESSION_CHANNEL = 'chat:delete-session'
+export const CHAT_UNDO_DELETE_SESSION_CHANNEL = 'chat:undo-delete-session'
+
+export interface ChatDeleteSessionRequest {
+  id: string
+}
+
+export interface ChatDeleteSessionResponse {
+  deleted: boolean
+  wasCurrent: boolean
+  undoMs: number
+}
+
+export interface ChatUndoDeleteSessionRequest {
+  id: string
+}
+
+export interface ChatUndoDeleteSessionResponse {
+  restored: boolean
+  switched: boolean
+}
+
+// 重新生成：无请求体，resolve 值为新 assistant messageId；忙碌/无可重发时 invoke reject
+export const CHAT_REGENERATE_CHANNEL = 'chat:regenerate'
+
+// Router 模型模式（fake=脚本化假模型，real=OpenAI 兼容 provider）：协议层为唯一定义点
+export type AgentMode = 'fake' | 'real'
+
+// SDK 边界档位：与 pi-agent-core 的 ThinkingLevel 同名同值，协议层为唯一定义点。
+// 产品档位见下方 THINKING_TIERS；SDK 会按模型能力 clamp 到 availableLevels 内。
+export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number]
+
+// 产品档位：UI 与 app.db 的唯一真相源。SDK 的 max/xhigh 需要模型声明 thinkingLevelMap 才可用，
+// 且预算会被 clampThinkingLevel/clampReasoning 折回 high，所以三档落在 SDK 的 low/medium/high 上，
+// 由 Router 的自定义 thinkingBudgets 拉开实际预算。
+export const THINKING_TIERS = ['low', 'high', 'max'] as const
+export type ThinkingTier = (typeof THINKING_TIERS)[number]
+export const DEFAULT_THINKING_TIER: ThinkingTier = 'high'
+
+export const SEND_SHORTCUTS = ['enter', 'ctrl-enter'] as const
+export type SendShortcut = (typeof SEND_SHORTCUTS)[number]
+export const DEFAULT_SEND_SHORTCUT: SendShortcut = 'enter'
+export const CHAT_SET_SEND_SHORTCUT_CHANNEL = 'chat:set-send-shortcut'
+export const SDK_LEVEL_BY_TIER: Record<ThinkingTier, ThinkingLevel> = {
+  low: 'low',
+  high: 'medium',
+  max: 'high',
+}
+// SDK 档位 → 产品档位（状态回报与会话恢复用）：off/minimal 归 low，medium 归 high，high/xhigh/max 归 max
+export function tierForSdkLevel(level: ThinkingLevel): ThinkingTier {
+  if (level === 'off' || level === 'minimal' || level === 'low') return 'low'
+  if (level === 'medium') return 'high'
+  return 'max'
+}
+// settings 存产品档位名；只有三档，非法值回落默认 high
+export function parseThinkingTier(value: string | undefined): ThinkingTier {
+  return THINKING_TIERS.find((tier) => tier === value) ?? DEFAULT_THINKING_TIER
+}
+
+// 旧键（thinking.level）里的 SDK 档位 → 产品档位：off/minimal/low→low、medium→high、high/xhigh/max→max。
+// high 同时是新档位名，旧值迁移只能走这个函数，不能混进 parseThinkingTier（否则旧 high 会被误读成新 high）。
+export function tierForLegacyLevel(value: string | undefined): ThinkingTier | undefined {
+  const legacy = THINKING_LEVELS.find((level) => level === value)
+  return legacy ? tierForSdkLevel(legacy) : undefined
+}
+
+export const CHAT_STATUS_CHANNEL = 'chat:get-status'
+export const CHAT_SET_THINKING_LEVEL_CHANNEL = 'chat:set-thinking-level'
+
+// 会话上下文用量（模型侧，不含本地历史）：tokens ≈ 最近一次请求的 input+cache+output；
+// 恢复会话尚无真实用量时用会话内容估算。window=模型上下文窗口，0 表示未知（UI 隐藏进度条）。
+// acpEnabled=false 表示当前会话未加载 ACP（fake 模式、熔断打开或扩展加载失败），此时压缩按钮不可用。
+export interface ChatContextStatus {
+  tokens: number
+  window: number
+  acpEnabled: boolean
+}
+
+export const CHAT_CONTEXT_CHANNEL = 'chat:context'
+
+// 手动压缩：主进程向 Router 注入固定指令，由模型调用 ACP 的 compress 工具；返回该回合的 messageId
+export const CHAT_COMPRESS_CHANNEL = 'chat:compress'
+
+export interface ChatStatusResponse {
+  sessionId?: string
+  thinkingTier: ThinkingTier
+  // 当前模型实际可用、且被产品三档覆盖的档位；少于两个时 UI 隐藏控件
+  availableTiers: ThinkingTier[]
+  context: ChatContextStatus
+  uiBlocksEnabled: boolean
+  sendShortcut: SendShortcut
+  checkpoint?: ChatCheckpointState | null
+}
+
+export interface ChatSetSendShortcutRequest {
+  shortcut: SendShortcut
+}
+
+export interface ChatSetSendShortcutResponse {
+  shortcut: SendShortcut
+}
+
+// 受控 UI 块开关（侧边栏开关，持久化到 app.db settings；默认开启）
+export const CHAT_SET_UI_ENABLED_CHANNEL = 'chat:set-ui-enabled'
+
+export interface ChatSetUiEnabledRequest {
+  enabled: boolean
+}
+
+export interface ChatSetUiEnabledResponse {
+  enabled: boolean
+}
+
+export interface ChatSetThinkingTierRequest {
+  tier: ThinkingTier
+}
+
+export interface ChatSetThinkingTierResponse {
+  thinkingTier: ThinkingTier
+  availableTiers: ThinkingTier[]
+}
+
+// 思考内容流：与 chat:chunk 同样高频，但独立通道独立合批，delta 绝不双发。
+// key 由主进程指派 = `${anchorMessageId}:${contentIndex}`，渲染层按 key 懒 upsert 就地追加。
+export const CHAT_THINKING_CHANNEL = 'chat:thinking'
+
+export interface ChatThinkingEvent {
+  key: string
+  phase: 'start' | 'delta' | 'end'
+  delta?: string
+}
+
+export interface ChatApi {
+  sendChatMessage: (text: string, skillIds?: string[], attachments?: ChatPdfAttachment[]) => Promise<ChatSendResponse>
+  getChatStatus: () => Promise<ChatStatusResponse>
+  setThinkingTier: (tier: ThinkingTier) => Promise<ChatSetThinkingTierResponse>
+  setUiBlocksEnabled: (enabled: boolean) => Promise<ChatSetUiEnabledResponse>
+  setSendShortcut: (shortcut: SendShortcut) => Promise<ChatSetSendShortcutResponse>
+  newChatSession: () => Promise<void>
+  stopChat: () => Promise<void>
+  listChatSessions: () => Promise<ChatListSessionsResponse>
+  switchChatSession: (id: string) => Promise<void>
+  deleteChatSession: (id: string) => Promise<ChatDeleteSessionResponse>
+  undoDeleteChatSession: (id: string) => Promise<ChatUndoDeleteSessionResponse>
+  /** 重新生成最后一条回复：重发最后一条 user 原文，返回新 assistant messageId */
+  regenerateChat: () => Promise<string>
+  /** 从当前暂停存档点继续生成 */
+  resumeChatCheckpoint: () => Promise<ChatSendResponse>
+  /** 回退到当前暂停存档点对应回合之前，返回被撤回的用户原话供填回草稿 */
+  rollbackChatCheckpoint: () => Promise<ChatRollbackCheckpointResponse>
+  /** 续跑一个已中止或重启中断的后台 Worker 任务 */
+  resumeTask: (taskId: string) => Promise<ChatResumeTaskResponse>
+  /** 手动压缩：向模型注入一次固定压缩指令，返回该回合的 messageId；ACP 未启用时 reject */
+  compressContext: () => Promise<string>
+  onChatChunk: (listener: (event: ChatChunkEvent) => void) => () => void
+  onChatThinking: (listener: (event: ChatThinkingEvent) => void) => () => void
+  onChatStream: (listener: (event: ChatStreamEvent) => void) => () => void
+  onChatTaskActivity: (listener: (event: ChatTaskActivityEvent) => void) => () => void
+  onChatNotice: (listener: (event: ChatNoticeEvent) => void) => () => void
+  onChatTaskEvent: (listener: (event: ChatTaskEvent) => void) => () => void
+  onChatCompaction: (listener: (event: ChatCompactionEvent) => void) => () => void
+  onChatHistory: (listener: (event: ChatHistoryEvent) => void) => () => void
+  onChatContext: (listener: (event: ChatContextStatus) => void) => () => void
+  onChatUi: (listener: (event: ChatUiEvent) => void) => () => void
+  onChatCheckpoint: (listener: (event: ChatCheckpointEvent) => void) => () => void
+}
+
+// ---- 前台知识库 PDF 上传（Electron 桌面端薄 IPC，直接复用主进程 RagService 导入流水线）----
+
+export const RAG_IMPORT_PICK_CHANNEL = 'rag:import-pick'
+export const RAG_IMPORT_FILE_CHANNEL = 'rag:import-file'
+export const RAG_IMPORT_EVENT_CHANNEL = 'rag:import-event'
+
+export interface RagImportPickRequest {
+  sessionId?: string
+}
+
+// jobId '' 表示文件对话框被取消
+export interface RagImportPickResponse {
+  jobId: string
+  fileName?: string
+  sessionId?: string
+}
+
+export interface RagImportFileRequest {
+  filePath: string
+  sessionId?: string
+}
+
+// 导入流水线事件：parsing → extracting → chunking → indexing → judging → done|failed
+export interface RagImportEvent {
+  jobId: string
+  sessionId?: string
+  fileName?: string
+  docId?: string
+  stage: string
+  pageDone?: number
+  pageCount?: number
+  message?: string
+  status?: string
+}
+
+export interface KnowledgeUploadApi {
+  pickKnowledgePdf: (sessionId?: string) => Promise<RagImportPickResponse>
+  importKnowledgePdfPath: (file: File, sessionId?: string) => Promise<RagImportPickResponse>
+  onKnowledgeImportEvent: (listener: (event: RagImportEvent) => void) => () => void
+}
+
+// ---- 独立网页后台（本机 127.0.0.1 免登治理与观测台；页面见 src/renderer/admin.html）----
+
+export interface RagDocInfo {
+  id: string
+  title: string
+  summary: string
+  pageCount: number
+  chunkCount: number
+  status: 'ok' | 'needs-review' | 'unverified' | 'failed'
+  formatIssues: string[]
+  createdAt: string
+}
+
+export interface RagGetDocsResponse {
+  docs: RagDocInfo[]
+}
+
+export interface RagPassageInfo {
+  id: string
+  docId: string
+  seq: number
+  heading: string
+  content: string
+}
+
+export interface RagGetPassagesResponse {
+  doc: RagDocInfo
+  passages: RagPassageInfo[]
+}
+
+export interface RagImportRecord {
+  id: string
+  fileName: string
+  filePath: string
+  status: 'queued' | 'running' | 'done' | 'failed'
+  stage: string
+  message: string | null
+  createdAt: string
+  finishedAt: string | null
+}
+
+export interface RagGetImportsResponse {
+  imports: RagImportRecord[]
+}
+
+export interface RagScoredPassage {
+  docId: string
+  docTitle: string
+  heading: string
+  content: string
+  score: number
+}
+
+export interface RagSearchTestOptions {
+  topK?: number
+  skipRerank?: boolean
+  generateAnswer?: boolean
+}
+
+export interface RagSearchTestResponse {
+  passages: RagScoredPassage[]
+  answer: string | null
+  elapsedMs: number
+  reranked: boolean
+}
+
+export interface AdminTaskRecord {
+  id: string
+  title: string
+  status: string
+  report: string | null
+  created: string
+  finished: string | null
+}
+
+export interface AdminTasksResponse {
+  tasks: AdminTaskRecord[]
+}
+
+export interface AdminLogEntry {
+  timestamp: string
+  level: string
+  scope: string
+  message: string
+  raw: string
+}
+
+export interface AdminLogsResponse {
+  entries: AdminLogEntry[]
+  scopes: string[]
+  logFilePath: string
+}
+
+export interface AdminMemoryStats {
+  memoryBytes: number
+  topicCount: number
+  indexBytes: number
+  indexExists: boolean
+  logFilePath: string
+}
+
+export interface AdminRagConfigSnapshot {
+  embedModel: string
+  rerankModel: string
+  ocrModel: string
+  llmModel: string
+  windowChars: number
+  windowOverlap: number
+  denseCandidates: number
+  topR: number
+}
+
+export interface AdminOverviewResponse {
+  docsCount: number
+  needsReviewCount: number
+  passagesCount: number
+  importsFailedCount: number
+  tasksCount: number
+  memory: AdminMemoryStats
+  ragConfig: AdminRagConfigSnapshot
+}
+
+export interface RagApi {
+  getOverview: () => Promise<AdminOverviewResponse>
+  ragGetDocs: () => Promise<RagGetDocsResponse>
+  ragGetPassages: (docId: string) => Promise<RagGetPassagesResponse>
+  ragRemoveDoc: (docId: string) => Promise<void>
+  ragGetImports: () => Promise<RagGetImportsResponse>
+  ragSearchTest: (query: string, options?: RagSearchTestOptions) => Promise<RagSearchTestResponse>
+  getTasks: () => Promise<AdminTasksResponse>
+  getLogs: (params?: { scope?: string; level?: string; limit?: number }) => Promise<AdminLogsResponse>
+  onRagImportEvent: (listener: (event: RagImportEvent) => void) => () => void
+}
+
+// ---- 窗口 chrome（titleBarOverlay 主题）----
+
+export const WIN_SET_OVERLAY_CHANNEL = 'win:set-overlay'
+
+// 渲染层只传主题名：overlay 颜色表跟随主进程，不进协议
+export type WindowOverlayTheme = 'light' | 'dark'
+
+export interface WindowSetOverlayThemeRequest {
+  theme: WindowOverlayTheme
+}
+
+export interface WindowApi {
+  setOverlayTheme: (theme: WindowOverlayTheme) => Promise<void>
+}
+
+// ---- 长期记忆（MEMORY.md）----
+
+export const MEMORY_STATE_CHANNEL = 'memory:get-state'
+export const MEMORY_RUN_CHANNEL = 'memory:run'
+export const MEMORY_SET_PINNED_CHANNEL = 'memory:set-pinned'
+export const MEMORY_READ_TOPIC_CHANNEL = 'memory:read-topic'
+export const MEMORY_EVENT_CHANNEL = 'memory:event'
+
+// 整理状态：idle=空闲（无新内容或整理完成），summarizing=整理中，error=上次整理失败（下次成功或重试前保持）
+export type MemoryStatus = 'idle' | 'summarizing' | 'error'
+
+export interface MemoryTopicSummary {
+  name: string
+  summary: string
+}
+
+export interface MemoryTopicContent {
+  name: string
+  content: string
+}
+
+export interface MemoryState {
+  status: MemoryStatus
+  // MEMORY.md 全文（未生成时为空串）
+  content: string
+  updatedAt: string | null
+  topics: MemoryTopicSummary[]
+  // 浮动卡片钉住态与位置（viewport 坐标），位置随钉住一起持久化
+  pinned: boolean
+  pos?: { x: number; y: number }
+  // 卡片尺寸随钉住一起持久化
+  size?: { w: number; h: number }
+  error?: string
+}
+
+export interface MemorySetPinnedRequest {
+  pinned: boolean
+  // 同时携带位置时一并持久化（拖动结束时上报）
+  x?: number
+  y?: number
+  w?: number
+  h?: number
+}
+
+// 事件只推状态迁移：summarizing（开始整理）、idle（完成或无新增）、error（失败）
+export interface MemoryEvent {
+  status: MemoryStatus
+  updatedAt?: string
+  error?: string
+}
+
+export interface MemoryApi {
+  getMemoryState: () => Promise<MemoryState>
+  /** 手动重新整理：整理中调用 reject */
+  runMemory: () => Promise<MemoryState>
+  readMemoryTopic: (name: string) => Promise<MemoryTopicContent>
+  setMemoryPinned: (pinned: boolean, x?: number, y?: number, w?: number, h?: number) => Promise<void>
+  onMemoryEvent: (listener: (event: MemoryEvent) => void) => () => void
+}
+
+// ---- MCP 服务管理（单一真相源：userData/pi-agent/mcp.json）----
+
+export const MCP_LIST_CHANNEL = 'mcp:list'
+export const MCP_SAVE_CHANNEL = 'mcp:save'
+export const MCP_TOGGLE_CHANNEL = 'mcp:toggle'
+export const MCP_DELETE_CHANNEL = 'mcp:delete'
+export const MCP_IMPORT_JSON_CHANNEL = 'mcp:import-json'
+
+export type McpTransportType = 'stdio' | 'http'
+export type McpServerStatus = 'connected' | 'disabled' | 'error' | 'pending'
+
+export interface McpServerBase {
+  name: string
+  description?: string
+  timeout?: number
+  enabled?: boolean
+}
+
+export interface McpStdioServerInput extends McpServerBase {
+  type: 'stdio'
+  command: string
+  args?: string[]
+  env?: Record<string, string>
+  cwd?: string
+}
+
+export interface McpHttpServerInput extends McpServerBase {
+  type: 'http'
+  url: string
+  headers?: Record<string, string>
+}
+
+export type McpServerInput = McpStdioServerInput | McpHttpServerInput
+
+export type McpServerView = McpServerInput & {
+  status: McpServerStatus
+  toolCount: number
+  error?: string
+}
+
+export interface McpListResponse {
+  servers: McpServerView[]
+  configPath: string
+  fileError?: string
+}
+
+export interface McpSaveRequest {
+  originalName?: string
+  server: McpServerInput
+}
+
+export interface McpToggleRequest {
+  name: string
+  enabled: boolean
+}
+
+export interface McpDeleteRequest {
+  name: string
+}
+
+export interface McpImportJsonRequest {
+  jsonText: string
+  overwrite?: boolean
+}
+
+export interface McpMutationResponse {
+  servers: McpServerView[]
+  appliedImmediately: boolean
+}
+
+export interface McpImportJsonResponse {
+  imported: string[]
+  conflicts?: string[]
+  servers: McpServerView[]
+  appliedImmediately: boolean
+}
+
+export interface McpApi {
+  listMcpServers: () => Promise<McpListResponse>
+  saveMcpServer: (request: McpSaveRequest) => Promise<McpMutationResponse>
+  toggleMcpServer: (request: McpToggleRequest) => Promise<McpMutationResponse>
+  deleteMcpServer: (request: McpDeleteRequest) => Promise<McpMutationResponse>
+  importMcpJson: (request: McpImportJsonRequest) => Promise<McpImportJsonResponse>
+}
+
+// ---- Skills 管理（只读全局 ~/.agents/skills + 本地导入 userData/pi-agent/skills）----
+
+export const SKILLS_LIST_CHANNEL = 'skills:list'
+export const SKILLS_TOGGLE_CHANNEL = 'skills:toggle'
+export const SKILLS_READ_DETAIL_CHANNEL = 'skills:read-detail'
+export const SKILLS_PICK_IMPORT_CHANNEL = 'skills:pick-import'
+export const SKILLS_IMPORT_CHANNEL = 'skills:import'
+export const SKILLS_DELETE_CHANNEL = 'skills:delete'
+
+export type SkillSource = 'global' | 'imported'
+
+export interface SkillCardView {
+  id: string
+  name: string
+  description: string
+  source: SkillSource
+  enabled: boolean
+  filePath: string
+  baseDir: string
+}
+
+export interface SkillDetailView {
+  id: string
+  name: string
+  source: SkillSource
+  filePath: string
+  content: string
+  companionFiles: string[]
+}
+
+export interface SkillsListResponse {
+  skills: SkillCardView[]
+  globalDir: string
+  globalDirExists: boolean
+  importedDir: string
+  diagnostics: string[]
+}
+
+export interface SkillsToggleRequest {
+  id: string
+  enabled: boolean
+}
+
+export interface SkillsToggleResponse {
+  skills: SkillCardView[]
+  appliedImmediately: boolean
+}
+
+export interface SkillsReadDetailRequest {
+  id: string
+}
+
+export interface SkillsPickImportRequest {
+  mode: 'folder' | 'file'
+}
+
+export interface SkillsPickImportResponse {
+  canceled: boolean
+  sourcePath?: string
+}
+
+export interface SkillsImportRequest {
+  sourcePath: string
+  overwrite?: boolean
+}
+
+export interface SkillsImportResponse {
+  status: 'imported' | 'conflict'
+  name: string
+  skills?: SkillCardView[]
+  appliedImmediately?: boolean
+}
+
+export interface SkillsDeleteRequest {
+  id: string
+}
+
+export interface SkillsDeleteResponse {
+  skills: SkillCardView[]
+  appliedImmediately: boolean
+}
+
+export interface SkillsApi {
+  listSkills: () => Promise<SkillsListResponse>
+  toggleSkill: (request: SkillsToggleRequest) => Promise<SkillsToggleResponse>
+  readSkillDetail: (id: string) => Promise<SkillDetailView>
+  pickSkillImport: (mode: 'folder' | 'file') => Promise<SkillsPickImportResponse>
+  importSkill: (request: SkillsImportRequest) => Promise<SkillsImportResponse>
+  deleteSkill: (id: string) => Promise<SkillsDeleteResponse>
+  resolveSkillDropPath: (file: File) => string
+}
