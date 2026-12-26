@@ -2,10 +2,10 @@ name: CI
 
 on:
   pull_request:
-
+  merge_group:
   push:
     branches: [main, master]
-
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -52,4 +52,4 @@ jobs:
         run: |
           # The router skill test needs Git Bash to read Windows paths.
           $env:PATH = "$env:ProgramFiles\Git\bin;$env:PATH"
-          npm run format:check && npm run lint && npm run build && npm test && npm run tlc && npm run tlc:lifecycle
+          npm run ci

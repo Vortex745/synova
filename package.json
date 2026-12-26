@@ -6,6 +6,7 @@
   "description": "Synova desktop app",
   "main": "./out/main/index.mjs",
   "scripts": {
+    "ci": "npm run format:check && npm run lint && npm run build && npm test && npm run tlc && npm run tlc:lifecycle",
     "dev": "electron-vite dev",
     "build": "npm run typecheck && electron-vite build",
     "start": "electron-vite preview",
