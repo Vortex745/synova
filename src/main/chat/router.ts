@@ -1,0 +1,1680 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import {
+  createAgentSession,
+  createBashToolDefinition,
+  defineTool,
+  type AgentSessionEvent,
+  loadProjectContextFiles,
+  loadSkills,
+  type LoadSkillsResult,
+  ModelRuntime,
+  type SessionMessageEntry,
+  SessionManager,
+  SettingsManager,
+} from '@earendil-works/pi-coding-agent'
+import type { Api, AssistantMessageEvent, Model, UserMessage } from '@earendil-works/pi-ai'
+import { Type } from 'typebox'
+import type {
+  ChatCheckpointEvent,
+  ChatCheckpointState,
+  ChatChunkEvent,
+  ChatCompactionEvent,
+  ChatContextStatus,
+  ChatHistoryMessage,
+  ChatNoticeEvent,
+  ChatStopReason,
+  ChatStreamEvent,
+  ChatThinkingEvent,
+  ThinkingLevel,
+} from '../../shared/protocol.ts'
+import {
+  driveFakeAssistantStream,
+  errorMessageOf,
+  extractUserMetaBlocks,
+  fakeChatModelConfig,
+  formatToolDisplay,
+  hasModelConfig,
+  loadAppExtensions,
+  MANUAL_COMPRESS_INSTRUCTION,
+  MANUAL_COMPRESS_PREFIX,
+  minimalResourceLoader,
+  parseEnvelope,
+  resolveRealModel,
+  RESUME_CHECKPOINT_PREFIX,
+  stripUserMetaBlocks,
+  TASK_EVENT_ENVELOPE_MARKER,
+  TASK_REPORT_PREFIX,
+  textOf,
+  toHistoryMessages,
+  USER_ENVELOPE_MARKER,
+  type AgentMode,
+  type ScriptedTurn,
+} from './pi-shared.ts'
+import {
+  appendPauseCheckpoint,
+  extractTurnUserPrompt,
+  readActivePauseCheckpoint,
+  rollbackToEntry,
+  sanitizeResumableTail,
+} from './checkpoint.ts'
+import { isAcpExtensionPath, loadAcpExtension, type AcpGuard } from './acp-extension.ts'
+import { loadAppMcpConfig } from './mcp-config.ts'
+import type { McpRuntimeStatus } from '../mcp/service.ts'
+import { readMemoryForContext } from '../memory/consolidator.ts'
+import { createLogger } from '../logger.ts'
+import { listTopics, readTopic, writeTopic } from '../memory/store.ts'
+import { searchTranscripts, type TranscriptSearchHit } from '../memory/transcript-search.ts'
+
+const routerLog = createLogger('router')
+
+type AgentSession = Awaited<ReturnType<typeof createAgentSession>>['session']
+
+export interface DispatchInput {
+  title: string
+  prompt: string
+}
+
+export type OnDispatchTask = (input: DispatchInput) => { taskId: string } | Promise<{ taskId: string }>
+
+// task_status 工具需要的任务行最小面（store.TaskRow 结构兼容即可，避免 chat → tasks 类型耦合）
+export interface TaskStatusRow {
+  id: string
+  title: string
+  status: string
+  created: string
+  finished: string | null
+}
+
+export type OnTaskStatus = (taskId?: string) => TaskStatusRow[] | Promise<TaskStatusRow[]>
+
+export type OnSearchKnowledge = (query: string, docId?: string) => Promise<string>
+
+export type OnInterruptTask = (taskId?: string) => Promise<{ ok: boolean; message: string }>
+
+export type OnResumeTask = (taskId?: string) => Promise<{ ok: boolean; message: string }>
+
+export interface RouterOptions {
+  mode: AgentMode
+  cwd?: string
+  agentDir?: string
+  /** 提供时启用持久会话（continueRecent：有则继续最近会话、无则新建，文件直接落在该目录）；缺省 inMemory */
+  sessionDir?: string
+  /** true 时强制新建会话（"新会话"功能）；缺省 false=continueRecent 续最近会话 */
+  newSession?: boolean
+  /** 启动恢复：按 id 精确续接会话（db 记录的当前会话）；文件未命中（被删等）回落 continueRecent */
+  resumeSessionId?: string
+  fakeStreamDelayMs?: number
+  /** real 模式：settings 键 router.model 的值（"provider/model-id"），缺省取第一个可用模型 */
+  realModelId?: string
+  /** 全局思考档位（app.db settings）；缺省 off，避免 SDK 默认的 medium 悄悄打开思考 */
+  thinkingLevel?: ThinkingLevel
+  /** 受控 UI 块开关（app.db settings）；缺省 true，false 时系统提示不含 UI 说明 */
+  uiBlocksEnabled?: boolean
+  onDispatchTask?: OnDispatchTask
+  onInterruptTask?: OnInterruptTask
+  onResumeTask?: OnResumeTask
+  onTaskStatus?: OnTaskStatus
+  onSearchKnowledge?: OnSearchKnowledge
+  onChunk: (event: ChatChunkEvent) => void
+  onNotice: (event: ChatNoticeEvent) => void
+  /** 低频结构化流事件（工具生命周期 start/end）透传；缺省不订阅。与 onChunk 分通道：delta 绝不双发 */
+  onStreamEvent?: (event: ChatStreamEvent) => void
+  /** 思考内容流透传；与 onChunk 分通道独立合批，delta 绝不双发 */
+  onThinking?: (event: ChatThinkingEvent) => void
+  /** 上下文压缩事件透传（pi 的 compaction_start/end）；缺省不订阅 */
+  onCompaction?: (event: ChatCompactionEvent) => void
+  /** 会话上下文用量变化（每回合结束后推送；恢复会话尚无真实用量时由状态查询估算） */
+  onContext?: (status: ChatContextStatus) => void
+  /** 暂停存档点状态变化（暂停落盘时推送激活态，新发送/续写/回退时推送 null） */
+  onCheckpoint?: (event: ChatCheckpointEvent) => void
+  /** 回合结束且缓冲清空进入真正空闲时回调（用于重置 10 分钟空闲记忆整理计时器） */
+  onTurnSettled?: () => void
+  /** memory_write 落盘成功后回调（用于通知记忆 IPC 刷新 UI 与标记脏记忆） */
+  onMemoryChanged?: () => void
+  /** ACP（billion-context-pi）只在 real 模式且提供 guard 时加载；缺省不加载 */
+  acp?: AcpGuard
+  /** 可选技能加载器：提供时覆盖默认的 agentDir/skills 全量扫描 */
+  resolveSkills?: () => LoadSkillsResult
+}
+
+export interface ThinkingStatus {
+  thinkingLevel: ThinkingLevel
+  availableLevels: ThinkingLevel[]
+}
+
+export interface Router {
+  send: (text: string) => Promise<string>
+  /** 用户叫停当前 run：无活跃 run 时 no-op；被叫停的消息以 stopReason='aborted' 终结（非 error），缓冲照常泵出 */
+  stopRun: () => Promise<void>
+  /** 重新生成：把最后一条 user 原文经 send 路径重发一次，返回新 assistant messageId；忙碌或无可重发时抛错 */
+  regenerate: () => Promise<string>
+  /** 当前会话尾部是否停在有效的暂停存档点（忙碌时返回 null） */
+  getCheckpoint: () => ChatCheckpointState | null
+  /** 从当前暂停存档点续写（清洗残缺尾部后继续生成），返回新 assistant messageId */
+  resumeCheckpoint: () => Promise<string>
+  /** 回退到当前暂停存档点对应回合之前并落盘固化，返回被撤回的用户原话供前端填回草稿 */
+  rollbackCheckpoint: () => { restoredDraft?: string }
+  /** 恢复的历史消息（user/assistant + 摘要条目），渲染层就绪后经 chat:history 一次性推送 */
+  getHistory: () => ChatHistoryMessage[]
+  /** 当前会话 id（db 落账与切换校验用） */
+  getSessionId: () => string
+  /** 当前生效的系统提示词（pi 只读 getter）。AGENTS.md 记忆在 createRouter 时读定，改动要等 Router 重建才生效 */
+  getSystemPrompt: () => string
+  getActiveToolNames: () => string[]
+  /** 当前 Router 的 MCP 工具名与运行期错误快照 */
+  getMcpRuntimeStatus: () => McpRuntimeStatus
+  /** 当前生效档位与模型支持的档位（clamp 后的真实结果，UI 据此生成选项） */
+  getThinkingStatus: () => ThinkingStatus
+  /** 即时切换档位；SDK 会 clamp 并写入会话记录，不重建 Router */
+  setThinkingLevel: (level: ThinkingLevel) => void
+  /** fake 模式下 streamSimple 被调用次数（合并批处理断言用）；real 模式恒 0 */
+  getLLMCallCount: () => number
+  /** 手动压缩：注入固定指令让模型调用 ACP compress；ACP 未启用时抛错 */
+  requestCompression: () => Promise<string>
+  /** 当前会话的模型侧上下文用量（tokens/window/acpEnabled） */
+  getContextStatus: () => ChatContextStatus
+  /** 空闲判定（记忆整理后的热重建门卫）：无运行中回合、无压缩、无攒批积压 */
+  isIdle: () => boolean
+  dispose: () => void
+}
+
+// 任务意图：匹配则派发 dispatch_task
+const INTENT_PATTERN = /做个|写一个|创建/
+
+// 叫停意图：匹配则调用 interrupt_task
+const INTERRUPT_PATTERN = /停|叫停|取消/
+
+// 续跑任务意图：匹配则调用 resume_task
+const RESUME_TASK_PATTERN = /继续任务|续跑任务|恢复任务/
+
+// 查询意图：匹配则调用 task_status
+const STATUS_PATTERN = /忙|状态|在干什么/
+
+// 知识检索意图：匹配则调用 search_knowledge（排在任务意图之后判定，"写一个知识库工具"仍走派发）
+const KNOWLEDGE_PATTERN = /查资料|知识库|帮我查/
+
+// 受控 UI 块演示意图（排在任务/知识意图之后判定，避免抢走「写一个」等意图）：
+// 界面错误演示返回非法 ui 块（回退验收），界面演示返回合法 ui 块（含 Slider 便于交互验收）
+const UI_ERROR_PATTERN = /界面错误演示|界面错误/
+const UI_DEMO_PATTERN = /界面演示|智能界面/
+const UI_ERROR_REPLY = [
+  '下面是一个故意写错的界面块，用来验证回退显示。',
+  '',
+  '```ui',
+  '<Stack>',
+  '  <Unknown label="未知组件" />',
+  '</Stack>',
+  '```',
+].join('\n')
+const UI_DEMO_REPLY = [
+  '下面是一个可交互的周跑步训练规划器：你可以拖动目标周跑量滑块、点击快捷增减按钮、切换每日分配/方案对比视图或勾选恢复打卡项，面板里的指标、图表与建议会实时联动更新。',
+  '',
+  '```ui',
+  'const [target, setTarget] = useState(30)',
+  'const [stretch, setStretch] = useState(true)',
+  'const [recovery, setRecovery] = useState(false)',
+  'const [tab, setTab] = useState("plan")',
+  'const mon = Math.round(target * 0.2)',
+  'const wed = Math.round(target * 0.3)',
+  'const sat = target - mon - wed',
+  'const doneCount = (stretch ? 1 : 0) + (recovery ? 1 : 0)',
+  'const loadTone = target > 45 ? "warn" : "ok"',
+  'const advice = target > 45 ? "周跑量偏高，建议增加低强度恢复跑并保证睡眠。" : "负荷适中，保持配速节奏并留出恢复日。"',
+  '<Stack gap="md">',
+  '  <Card title="本周跑步训练规划" subtitle="拖动滑块或勾选打卡实时计算配比">',
+  '    <Stack direction="horizontal" gap="sm" align="center" justify="between">',
+  '      <Badge tone={loadTone}>{target > 45 ? "高负荷" : "负荷适中"}</Badge>',
+  '      <Tabs id="view-tab" value={tab} options={[{ label: "每日分配", value: "plan" }, { label: "方案对比", value: "compare" }]} onChange={setTab} />',
+  '    </Stack>',
+  '    <Grid columns={3} gap="sm">',
+  '      <Stat label="目标周跑量" value={`${target} km`} hint="拖动下方滑块调整" tone={loadTone} />',
+  '      <Stat label="周六长距离" value={`${sat} km`} hint="约占 50%" />',
+  '      <Stat label="恢复打卡" value={`${doneCount} / 2`} tone={doneCount === 2 ? "ok" : "default"} />',
+  '    </Grid>',
+  '    <Slider id="weekly-target" label="目标周跑量" min={10} max={60} step={5} value={target} unit="km" onChange={setTarget} />',
+  '    <Stack direction="horizontal" gap="sm">',
+  '      <Button variant="primary" disabled={target >= 60} onClick={() => setTarget(Math.min(60, target + 5))}>+5 km</Button>',
+  '      <Button variant="secondary" disabled={target <= 10} onClick={() => setTarget(Math.max(10, target - 5))}>-5 km</Button>',
+  '      <Button variant="ghost" onClick={() => { setTarget(30); setStretch(true); setRecovery(false); setTab("plan") }}>重置</Button>',
+  '    </Stack>',
+  '  </Card>',
+  '  {tab === "plan" ? (',
+  '    <Stack gap="md">',
+  '      <BarChart title="每日跑量分配" unit="km" data={[{ label: "周一", value: mon }, { label: "周三", value: wed }, { label: "周六", value: sat }]} />',
+  '      <Card title="恢复与热身清单">',
+  '        <Progress label="打卡完成度" value={doneCount} max={2} hint={`${Math.round((doneCount / 2) * 100)}%`} tone={doneCount === 2 ? "ok" : "default"} />',
+  '        <Checkbox id="stretch" label="跑后拉伸 15 分钟" hint="降低肌肉紧绷风险" checked={stretch} onChange={setStretch} />',
+  '        <Checkbox id="recovery" label="安排 1 天交叉恢复训练" hint="骑行或游泳 30 分钟" checked={recovery} onChange={setRecovery} />',
+  '      </Card>',
+  '    </Stack>',
+  '  ) : (',
+  '    <Table caption="不同周跑量方案对比" columns={["训练日", "当前方案(km)", "保守方案(km)"]} rows={[["周一轻松跑", mon, 5], ["周三节奏跑", wed, 8], ["周六长距离", sat, 12]]} />',
+  '  )}',
+  '  <Callout tone={loadTone} title="训练建议">{advice}</Callout>',
+  '</Stack>',
+  '```',
+].join('\n')
+
+// bash 意图：匹配则调用 bash（固定探针命令，$(( )) 算术只有真 bash 能算，回显即证明真实执行链路）
+const BASH_PATTERN = /跑命令|执行命令/
+const BASH_PROBE_COMMAND = 'echo PI-BASH-OK-$((41+1))'
+
+// MCP 探针意图：匹配则调用 MCP 扩展注册的 mcp__probe__echo 工具（server 由测试种进 mcp.json，exposure 缺省 direct）
+const MCP_PATTERN = /mcp探针/
+const MCP_PROBE_PAYLOAD = 'MCP-PROBE-PAYLOAD'
+
+// 技能探针意图：匹配则用 bash 读种子技能全文（验证渐进披露的读取环：提示词只放 name+description，正文靠 bash）
+const SKILL_PATTERN = /技能探针/
+export const SKILL_PROBE_DIR = 'probe-skill'
+
+// 从用户文本派生 taskId（有则精确叫停，无则由主进程取最近运行任务）
+const TASK_ID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i
+
+// pi 把压缩摘要注回上下文时的 user 消息前缀（pi 的 COMPACTION_SUMMARY_PREFIX 未从包根导出，按文本识别）：
+// 上下文出现该前缀即表示压缩前历史已被摘要取代
+const COMPACTION_SUMMARY_MARKER = 'The conversation history before this point was compacted into the following summary:'
+
+interface BufferedItem {
+  id: string
+  text: string
+}
+
+// 单条直投原文（保持既有行为）；多条才拼信封，一次 LLM 调用覆盖全部
+function mergeBufferItems(items: BufferedItem[]): string {
+  if (items.length === 1) return items[0]!.text
+  return items
+    .map((item) => {
+      const marker = item.text.startsWith(TASK_REPORT_PREFIX) ? TASK_EVENT_ENVELOPE_MARKER : USER_ENVELOPE_MARKER
+      return `${marker}\n${item.text}`
+    })
+    .join('\n')
+}
+
+// 记忆探针意图：支撑无网络离线单测与 CDP 验收（排在通用意图之前，避免写入内容/检索词撞上其他关键词）
+const MEMORY_WRITE_PATTERN = /记忆写入\s+([^\s:：]+)\s*[:：]\s*([\s\S]+)/
+const MEMORY_READ_PATTERN = /记忆读取(?:\s+([^\s:：]+))?/
+const TRANSCRIPT_SEARCH_PATTERN = /历史检索\s+([\s\S]+)/
+
+function matchMemoryToolTurn(text: string): ScriptedTurn | undefined {
+  const writeMatch = MEMORY_WRITE_PATTERN.exec(text)
+  if (writeMatch) {
+    return {
+      kind: 'toolCall',
+      name: 'memory_write',
+      arguments: { name: writeMatch[1], content: writeMatch[2].trim() },
+    }
+  }
+  const readMatch = MEMORY_READ_PATTERN.exec(text)
+  if (readMatch) {
+    return {
+      kind: 'toolCall',
+      name: 'memory_read',
+      arguments: readMatch[1] ? { name: readMatch[1] } : {},
+    }
+  }
+  const searchMatch = TRANSCRIPT_SEARCH_PATTERN.exec(text)
+  if (searchMatch) {
+    return {
+      kind: 'toolCall',
+      name: 'search_transcripts',
+      arguments: { query: searchMatch[1].trim() },
+    }
+  }
+  return undefined
+}
+
+// 确定性脚本（按转录末尾状态分流）：
+// 1. 末条是 toolResult → 转述任务回执（含 taskId）
+// 2. 末条用户消息是 [task-report] 注入 → 向用户转述任务结果
+// 3. 末条是合并信封 → 含任务汇报则转述；含叫停/查询/任务意图则分别派发对应工具
+// 4. 末条用户消息命中叫停/查询/bash/MCP/技能意图 → 分别派发对应工具
+// 5. 末条用户消息命中任务意图 → emit dispatch_task toolCall（title/prompt 从用户文本派生）
+// 6. 末条用户消息命中知识检索意图 → emit search_knowledge toolCall（query 用原文整句）
+// 7. 其余 → "OK: <原文>"（多轮时引用首轮；信封原样回显，便于断言注入内容）
+function scriptedTurn(messages: { role: string; content: unknown }[], skillProbeCommand?: string): ScriptedTurn {
+  const last = messages.at(-1)
+  if (last && last.role === 'toolResult') {
+    return { kind: 'text', text: `已收到任务回执：${textOf(last)}` }
+  }
+  const userTexts = messages.filter((m) => m.role === 'user').map(textOf)
+  const lastUser = userTexts.at(-1) ?? ''
+  const extractedLastUser = extractUserMetaBlocks(lastUser)
+  const cleanLastUser = extractedLastUser.text
+  const attachedDocId = extractedLastUser.attachments.at(-1)?.docId
+  if (cleanLastUser.startsWith(TASK_REPORT_PREFIX)) {
+    return { kind: 'text', text: cleanLastUser.slice(TASK_REPORT_PREFIX.length).trim() }
+  }
+  if (cleanLastUser.startsWith(RESUME_CHECKPOINT_PREFIX)) {
+    return { kind: 'text', text: '续写完成：已从上次暂停处继续输出。' }
+  }
+  const envelope = parseEnvelope(lastUser)
+  if (envelope) {
+    if (envelope.taskTexts.length > 0) {
+      const reports = envelope.taskTexts.map((t) =>
+        t.startsWith(TASK_REPORT_PREFIX) ? t.slice(TASK_REPORT_PREFIX.length).trim() : t
+      )
+      return { kind: 'text', text: reports.join('；') }
+    }
+    const cleanEnvelopeUsers = envelope.userTexts.map(stripUserMetaBlocks)
+    for (const userText of cleanEnvelopeUsers) {
+      const memoryTurn = matchMemoryToolTurn(userText)
+      if (memoryTurn) return memoryTurn
+    }
+    const resumeUser = cleanEnvelopeUsers.find((t) => RESUME_TASK_PATTERN.test(t))
+    if (resumeUser) {
+      const taskId = TASK_ID_PATTERN.exec(resumeUser)?.[0]
+      return { kind: 'toolCall', name: 'resume_task', arguments: taskId ? { taskId } : {} }
+    }
+    const interruptUser = cleanEnvelopeUsers.find((t) => INTERRUPT_PATTERN.test(t))
+    if (interruptUser) {
+      const taskId = TASK_ID_PATTERN.exec(interruptUser)?.[0]
+      return { kind: 'toolCall', name: 'interrupt_task', arguments: taskId ? { taskId } : {} }
+    }
+    const statusUser = cleanEnvelopeUsers.find((t) => STATUS_PATTERN.test(t))
+    if (statusUser) {
+      return { kind: 'toolCall', name: 'task_status', arguments: {} }
+    }
+    const bashUser = cleanEnvelopeUsers.find((t) => BASH_PATTERN.test(t))
+    if (bashUser) {
+      return { kind: 'toolCall', name: 'bash', arguments: { command: BASH_PROBE_COMMAND } }
+    }
+    const mcpUser = cleanEnvelopeUsers.find((t) => MCP_PATTERN.test(t))
+    if (mcpUser) {
+      return { kind: 'toolCall', name: 'mcp__probe__echo', arguments: { text: MCP_PROBE_PAYLOAD } }
+    }
+    const skillUser = cleanEnvelopeUsers.find((t) => SKILL_PATTERN.test(t))
+    if (skillUser && skillProbeCommand) {
+      return { kind: 'toolCall', name: 'bash', arguments: { command: skillProbeCommand } }
+    }
+    const intentUser = cleanEnvelopeUsers.find((t) => INTENT_PATTERN.test(t))
+    if (intentUser) {
+      return {
+        kind: 'toolCall',
+        name: 'dispatch_task',
+        arguments: { title: intentUser.slice(0, 20), prompt: intentUser },
+      }
+    }
+    const knowledgeUser = cleanEnvelopeUsers.find((t) => KNOWLEDGE_PATTERN.test(t))
+    if (knowledgeUser) {
+      return { kind: 'toolCall', name: 'search_knowledge', arguments: { query: knowledgeUser } }
+    }
+  } else {
+    const memoryTurn = matchMemoryToolTurn(cleanLastUser)
+    if (memoryTurn) return memoryTurn
+    if (RESUME_TASK_PATTERN.test(cleanLastUser)) {
+      const taskId = TASK_ID_PATTERN.exec(cleanLastUser)?.[0]
+      return { kind: 'toolCall', name: 'resume_task', arguments: taskId ? { taskId } : {} }
+    }
+    if (INTERRUPT_PATTERN.test(cleanLastUser)) {
+      const taskId = TASK_ID_PATTERN.exec(cleanLastUser)?.[0]
+      return { kind: 'toolCall', name: 'interrupt_task', arguments: taskId ? { taskId } : {} }
+    }
+    if (STATUS_PATTERN.test(cleanLastUser)) {
+      return { kind: 'toolCall', name: 'task_status', arguments: {} }
+    }
+    if (BASH_PATTERN.test(cleanLastUser)) {
+      return { kind: 'toolCall', name: 'bash', arguments: { command: BASH_PROBE_COMMAND } }
+    }
+    if (MCP_PATTERN.test(cleanLastUser)) {
+      return { kind: 'toolCall', name: 'mcp__probe__echo', arguments: { text: MCP_PROBE_PAYLOAD } }
+    }
+    if (SKILL_PATTERN.test(cleanLastUser) && skillProbeCommand) {
+      return { kind: 'toolCall', name: 'bash', arguments: { command: skillProbeCommand } }
+    }
+  }
+  if (INTENT_PATTERN.test(cleanLastUser)) {
+    return {
+      kind: 'toolCall',
+      name: 'dispatch_task',
+      arguments: { title: cleanLastUser.slice(0, 20), prompt: cleanLastUser },
+    }
+  }
+  if (KNOWLEDGE_PATTERN.test(cleanLastUser) || (attachedDocId && /文章|文档|总结|讲了什么/.test(cleanLastUser))) {
+    return {
+      kind: 'toolCall',
+      name: 'search_knowledge',
+      arguments: attachedDocId ? { query: cleanLastUser, docId: attachedDocId } : { query: cleanLastUser },
+    }
+  }
+  if (UI_ERROR_PATTERN.test(cleanLastUser)) {
+    return { kind: 'text', text: UI_ERROR_REPLY }
+  }
+  if (UI_DEMO_PATTERN.test(cleanLastUser)) {
+    return { kind: 'text', text: UI_DEMO_REPLY }
+  }
+  const hadAssistantReply = messages.some((m) => m.role === 'assistant')
+  // 压缩后上下文的首条 user 是压缩摘要回执（非真实发言，且回显含压缩前全文）：
+  // "首轮"已被摘要取代，不再引用，否则回复会把压缩前内容原样带回
+  const compacted = userTexts.some((t) => t.startsWith(COMPACTION_SUMMARY_MARKER))
+  const text =
+    hadAssistantReply && userTexts.length > 1 && !compacted
+      ? `OK: ${lastUser} | 首轮: ${userTexts[0]}`
+      : `OK: ${lastUser}`
+  return { kind: 'text', text }
+}
+
+async function createFakeModelRuntime(
+  fakeStreamDelayMs: number,
+  thinkingLevel: ThinkingLevel,
+  onLLMCall: () => void,
+  skillProbeCommand?: string
+): Promise<ModelRuntime> {
+  const modelRuntime = await ModelRuntime.create({ modelsPath: null })
+  modelRuntime.registerProvider('fake', {
+    name: 'Fake',
+    baseUrl: 'http://127.0.0.1:1',
+    apiKey: 'test',
+    api: 'fake-api',
+    // 事件序列（start→延迟→abort 终结→toolcall/text→done）由 pi-shared 的驱动统一保证
+    streamSimple: (model, context, options) => {
+      onLLMCall()
+      // off 不产生思考块；其余档位按档位名生成可辨认的思考文本，便于离线断言档位确实传到流里
+      const level = (options?.reasoning ?? thinkingLevel) as ThinkingLevel
+      return driveFakeAssistantStream({
+        model,
+        getTurn: () => scriptedTurn(context.messages, skillProbeCommand),
+        delayMs: fakeStreamDelayMs,
+        signal: options?.signal,
+        thinkingText: level === 'off' ? undefined : `思考档位 ${level}：先拆解问题，再给出回答。`,
+        // 透传请求上下文：usage 按 chars/4 造数，让 pi 的自动压缩在 fake 模式下真实触发
+        context,
+      })
+    },
+    models: [fakeChatModelConfig('scripted-1', 'Scripted', true)],
+  })
+  return modelRuntime
+}
+
+function isUnconfiguredError(message: string): boolean {
+  return /api key/i.test(message)
+}
+
+const ROUTER_SYSTEM_PROMPT =
+  '你是本地 Super-agent 的 Router，常驻主会话，负责理解用户意图、规划与记忆。分工：问答、知识检索、单步只读命令（查看状态/列目录等）自己直接做；写文件、改代码、多步执行、并行任务用 dispatch_task 派发给独立 Worker，不要自己执行。派发后任务异步执行，结果以 [task-report] 开头注回本会话，届时向用户简短转述；期间可用 task_status 查询、interrupt_task 叫停，已中止或重启中断的任务可用 resume_task 从断点续跑。预加载的 MEMORY.md 是长期记忆核心摘要与专题目录，回答时直接遵守；用户明确要求记住或出现值得跨会话留存的规则/决定时，调用 memory_write 写入对应专题文件；问题涉及专题目录中的细节或需查证未写入 MEMORY.md 的历史原话时，先调用 memory_read 或 search_transcripts 再作答，不要猜测。若 search_transcripts 未命中或结果揭示了新实体与线索，可换用同义词或新发现的关键词再次检索。'
+
+// 受控 UI 块说明（随开关追加在系统提示末尾）：触发原则 + 响应式语法 + 15 组件目录 + 验证通过的交互示例
+const UI_BLOCKS_PROMPT = `受控 UI 块（行为优先于装饰）：仅当交互控件（滑块/开关/选项卡/按钮）、实时计算、并排对比或图表可视化能明显优于纯文本时，才在 Markdown 正文之后输出最多一个 \`ui\` 围栏；普通问答、解释、推理或写代码不要输出。Markdown 正文必须自包含，确保关闭 UI 块时纯文本仍然完整可读。
+
+语法规则：
+- 可在单个根组件之前声明响应式状态 \`const [v, setV] = useState(初始值)\`（最多 16 个）和派生值 \`const x = 表达式\`（最多 24 个）；不要使用 \`let\`/\`var\`/\`function\`/\`import\`/\`export\` 或浏览器/Node 全局对象。
+- 表达式支持四则/比较/逻辑/三目运算符、模板字符串、\`Math.*\`、\`Number\`/\`String\`/\`Boolean\`、安全方法（\`toFixed\`/\`trim\`/\`toLowerCase\`/\`toUpperCase\`/\`includes\`/\`slice\`/\`join\`）及数组操作（\`map\`/\`filter\`/\`find\`/\`some\`/\`every\`）。
+- 交互事件：\`Button\` 支持 \`onClick={() => setX(...)}\`（或块体多条 setter）；\`Slider\`/\`Checkbox\`/\`Tabs\` 支持 \`onChange={setX}\` 或 \`onChange={(v) => setX(v)}\`。
+- 容器内支持条件渲染 \`{cond && <... />}\`、\`{cond ? <A /> : <B />}\` 与列表渲染 \`{items.map((item, i) => <... />)}\`；\`Text\`/\`Button\`/\`Callout\`/\`Badge\` 支持直接写子节点文本或插值。
+
+可用组件（15 个）：
+- 布局容器（支持 children）：
+  - Stack：{ direction?: 'vertical'|'horizontal', gap?: 'sm'|'md'|'lg', align?: 'start'|'center'|'end'|'stretch', justify?: 'start'|'between'|'end' }
+  - Grid：{ columns?: 2|3|4, gap?: 'sm'|'md'|'lg' }
+  - Card：{ title?: string, subtitle?: string }
+- 展示组件：
+  - Text：{ text: string, variant?: 'title'|'body'|'caption', tone?: 'default'|'muted'|'ok'|'warn' }（支持子节点文本）
+  - Stat：{ label: string, value: string|number, hint?: string, tone?: 'default'|'ok'|'warn' }
+  - Badge：{ text: string, tone?: 'default'|'info'|'ok'|'warn' }（支持子节点文本）
+  - Divider：{ label?: string }
+  - Table：{ columns: string[], rows: (string|number)[][], caption?: string }
+  - BarChart：{ data: { label: string, value: number }[], title?: string, unit?: string }
+  - Progress：{ value: number, max?: number, label?: string, hint?: string, tone?: 'default'|'ok'|'warn' }
+  - Callout：{ text: string, tone?: 'info'|'ok'|'warn', title?: string }（支持子节点文本）
+- 交互控件：
+  - Slider：{ id?: string, label: string, min: number, max: number, step?: number, value: number, unit?: string, onChange?: fn }
+  - Button：{ label: string, variant?: 'primary'|'secondary'|'ghost', disabled?: boolean, onClick?: fn }（支持子节点文本）
+  - Checkbox：{ id?: string, label: string, checked: boolean, hint?: string, onChange?: fn }
+  - Tabs：{ id?: string, value: string, options: { label: string, value: string }[], onChange?: fn }
+
+示例：
+\`\`\`ui
+const [target, setTarget] = useState(30)
+const easy = Math.round(target * 0.25)
+const tempo = Math.round(target * 0.3)
+const longRun = target - easy - tempo
+<Stack gap="md">
+  <Text variant="title">本周跑量分配</Text>
+  <Grid columns={3} gap="sm">
+    <Stat label="周目标" value={\`\${target} km\`} />
+    <Stat label="节奏跑" value={\`\${tempo} km\`} />
+    <Stat label="长距离" value={\`\${longRun} km\`} hint="占比最高" />
+  </Grid>
+  <Slider id="target" label="目标周跑量" min={10} max={60} step={5} value={target} unit="km" onChange={setTarget} />
+  <BarChart title="单次分配" unit="km" data={[{ label: '轻松', value: easy }, { label: '节奏', value: tempo }, { label: '长距离', value: longRun }]} />
+  <Stack direction="horizontal" gap="sm">
+    <Button variant="secondary" onClick={() => setTarget(Math.min(60, target + 5))}>+5 km</Button>
+    <Button variant="ghost" onClick={() => setTarget(30)}>重置</Button>
+  </Stack>
+</Stack>
+\`\`\``
+
+// Router 三档预算：配合 protocol 的 SDK_LEVEL_BY_TIER（UI low→SDK low、high→medium、max→high）。
+// 模型 maxTokens 8192 给正文留 1024，因此 high 档 7168 已是上限；medium 4096 与它拉开距离。
+const ROUTER_THINKING_BUDGETS = { minimal: 1024, low: 2048, medium: 4096, high: 7168 }
+
+// dispatch_task：把重活派给独立 Worker。taskId 由主进程生成，通过工具返回值回给模型
+function createDispatchTool(onDispatchTask: OnDispatchTask | undefined) {
+  return defineTool({
+    name: 'dispatch_task',
+    label: '派发任务',
+    description:
+      '把实际执行任务派发给独立 Worker（具备读写文件、执行命令的完整工具）。返回 taskId；任务结果完成后会自动注入本会话，届时再向用户汇报。',
+    promptSnippet: '派发实际执行任务给独立 Worker',
+    parameters: Type.Object({
+      title: Type.String({ description: '任务的简短标题' }),
+      prompt: Type.String({ description: '给 Worker 的完整任务指令' }),
+    }),
+    execute: async (_toolCallId, params) => {
+      if (!onDispatchTask) {
+        return { content: [{ type: 'text', text: '任务派发未配置，无法执行' }], details: undefined }
+      }
+      const { taskId } = await onDispatchTask({ title: params.title, prompt: params.prompt })
+      return { content: [{ type: 'text', text: `任务已启动（id: ${taskId}）` }], details: undefined }
+    },
+  })
+}
+
+// task_status：读 SQLite 任务列表，让 Router 能回答"在忙什么"
+function createTaskStatusTool(onTaskStatus: OnTaskStatus | undefined) {
+  return defineTool({
+    name: 'task_status',
+    label: '任务状态',
+    description: '查询任务列表与状态（id/标题/状态/创建与结束时间）。不传 taskId 返回全部任务。',
+    promptSnippet: '查询任务列表与状态',
+    parameters: Type.Object({
+      taskId: Type.Optional(Type.String({ description: '只查这一个任务' })),
+    }),
+    execute: async (_toolCallId, params) => {
+      if (!onTaskStatus) {
+        return { content: [{ type: 'text', text: '任务查询未配置' }], details: undefined, isError: true }
+      }
+      const rows = await onTaskStatus(params.taskId || undefined)
+      if (rows.length === 0) {
+        const message = params.taskId ? `任务不存在：${params.taskId}` : '当前没有任务'
+        return { content: [{ type: 'text', text: message }], details: undefined, isError: params.taskId !== undefined }
+      }
+      const lines = rows.map(
+        (r) => `${r.id} | ${r.title} | ${r.status} | 创建 ${r.created}${r.finished ? ` | 结束 ${r.finished}` : ''}`
+      )
+      return {
+        content: [{ type: 'text', text: `任务列表（${rows.length} 个）：\n${lines.join('\n')}` }],
+        details: undefined,
+      }
+    },
+  })
+}
+
+// interrupt_task：叫停指定任务。错误（不存在/已结束）以 isError 结果返回，不抛给 UI
+function createInterruptTool(onInterruptTask: OnInterruptTask | undefined) {
+  return defineTool({
+    name: 'interrupt_task',
+    label: '中止任务',
+    description:
+      '立即中止一个进行中的任务：Worker 会被叫停，状态置为 aborted，不再有任何产出。不传 taskId 时中止最近一个进行中的任务。',
+    promptSnippet: '中止进行中的任务',
+    parameters: Type.Object({
+      taskId: Type.Optional(Type.String({ description: '要中止的任务 id，缺省取最近一个进行中的任务' })),
+    }),
+    execute: async (_toolCallId, params) => {
+      if (!onInterruptTask) {
+        return { content: [{ type: 'text', text: '任务中止未配置' }], details: undefined, isError: true }
+      }
+      const result = await onInterruptTask(params.taskId || undefined)
+      return { content: [{ type: 'text', text: result.message }], details: undefined, isError: !result.ok }
+    },
+  })
+}
+
+// resume_task：从断点续跑已中止或重启中断的 Worker 任务
+function createResumeTaskTool(onResumeTask: OnResumeTask | undefined) {
+  return defineTool({
+    name: 'resume_task',
+    label: '续跑任务',
+    description:
+      '从上次中断或叫停的会话断点续跑后台任务，延续已有工作区文件与剩余回合预算。不传 taskId 时续跑最近一个可续跑任务。',
+    promptSnippet: '从断点续跑已中止或中断的后台任务',
+    parameters: Type.Object({
+      taskId: Type.Optional(Type.String({ description: '要续跑的任务 id，缺省取最近一个可续跑任务' })),
+    }),
+    execute: async (_toolCallId, params) => {
+      if (!onResumeTask) {
+        return { content: [{ type: 'text', text: '任务续跑未配置' }], details: undefined, isError: true }
+      }
+      const result = await onResumeTask(params.taskId || undefined)
+      return { content: [{ type: 'text', text: result.message }], details: undefined, isError: !result.ok }
+    },
+  })
+}
+
+// search_knowledge：检索导入的知识库，把编号片段交回模型作答；检索失败以 isError 结果返回，不抛给 UI
+function createSearchKnowledgeTool(onSearchKnowledge: OnSearchKnowledge | undefined) {
+  return defineTool({
+    name: 'search_knowledge',
+    label: '知识检索',
+    description:
+      '检索已导入的知识库，返回与查询相关的编号片段（含文档标题与段落标题）。回答需要资料支撑时先调用它；若当前会话附带了特定 PDF 文档，可传 docId 限定优先检索该文档。',
+    promptSnippet: '检索知识库',
+    parameters: Type.Object({
+      query: Type.String({ description: '要检索的问题或关键词' }),
+      docId: Type.Optional(Type.String({ description: '可选：限定只检索指定 docId 的已导入文档' })),
+    }),
+    execute: async (_toolCallId, params) => {
+      if (!onSearchKnowledge) {
+        return { content: [{ type: 'text', text: '知识检索未配置' }], details: undefined, isError: true }
+      }
+      try {
+        const text = await onSearchKnowledge(params.query, params.docId || undefined)
+        return { content: [{ type: 'text', text }], details: undefined }
+      } catch (err) {
+        return { content: [{ type: 'text', text: errorMessageOf(err) }], details: undefined, isError: true }
+      }
+    },
+  })
+}
+
+// memory_read：按需读取顶层 MEMORY.md 概览或指定 memory/<name>.md 专题全文
+function createMemoryReadTool(agentDir: string) {
+  return defineTool({
+    name: 'memory_read',
+    label: '读取记忆',
+    description: '读取长期记忆：不传 name 返回顶层 MEMORY.md 与专题目录；传 name 返回对应 memory/<name>.md 专题全文。',
+    promptSnippet: '读取长期记忆总览或专题文件',
+    parameters: Type.Object({
+      name: Type.Optional(Type.String({ description: '专题文件名，可带或不带 memory/ 前缀与 .md 后缀' })),
+    }),
+    execute: async (_toolCallId, params) => {
+      try {
+        if (!params.name || !params.name.trim()) {
+          const core = readMemoryForContext(agentDir)?.content ?? '（尚无 MEMORY.md）'
+          const topics = listTopics(agentDir)
+          const index =
+            topics.length > 0 ? topics.map((t) => `- memory/${t.name}：${t.summary || t.name}`).join('\n') : '（无）'
+          return { content: [{ type: 'text', text: `${core}\n\n专题文件：\n${index}` }], details: undefined }
+        }
+        return { content: [{ type: 'text', text: readTopic(agentDir, params.name) }], details: undefined }
+      } catch (err) {
+        return { content: [{ type: 'text', text: errorMessageOf(err) }], details: undefined, isError: true }
+      }
+    },
+  })
+}
+
+// memory_write：原子写入专题文件并同步更新 MEMORY.md 文末索引
+function createMemoryWriteTool(agentDir: string, onMemoryChanged: (() => void) | undefined) {
+  return defineTool({
+    name: 'memory_write',
+    label: '写入记忆',
+    description: '写入或更新中层记忆专题 memory/<name>.md，并同步更新 MEMORY.md 文末专题目录。单文件上限 16 KB。',
+    promptSnippet: '写入长期记忆专题文件',
+    parameters: Type.Object({
+      name: Type.String({ description: '专题文件名（仅字母、数字、-、_，可省略 .md 后缀）' }),
+      content: Type.String({ description: '专题 Markdown 全文' }),
+    }),
+    execute: async (_toolCallId, params) => {
+      try {
+        const saved = await writeTopic(agentDir, params.name, params.content)
+        onMemoryChanged?.()
+        return { content: [{ type: 'text', text: `已写入 memory/${saved.name}` }], details: undefined }
+      } catch (err) {
+        return { content: [{ type: 'text', text: errorMessageOf(err) }], details: undefined, isError: true }
+      }
+    },
+  })
+}
+
+// search_transcripts：基于 FTS5 检索底层 *.jsonl 会话历史与 memory/*.md 专题
+function formatTranscriptRole(hit: TranscriptSearchHit): string {
+  if (hit.role === 'topic') return `专题:${hit.source ?? ''}`
+  return hit.role === 'user' ? '用户' : '助手'
+}
+
+function createSearchTranscriptsTool(agentDir: string) {
+  return defineTool({
+    name: 'search_transcripts',
+    label: '检索历史对话',
+    description:
+      '基于 FTS5 检索历史会话记录（*.jsonl）与记忆专题（memory/*.md），支持中文连续短语、代码标识符与多词检索，用于查证未写入 MEMORY.md 的历史原话与专题细节。',
+    promptSnippet: '检索历史会话与记忆专题',
+    parameters: Type.Object({
+      query: Type.String({ description: '检索关键词、中文短语或代码标识符（多词可空格分隔）' }),
+      limit: Type.Optional(Type.Number({ description: '返回条数上限（1-20，默认 8）' })),
+    }),
+    execute: async (_toolCallId, params) => {
+      try {
+        const hits = searchTranscripts(agentDir, params.query, params.limit)
+        if (hits.length === 0) {
+          return { content: [{ type: 'text', text: '未找到匹配的历史记录' }], details: undefined }
+        }
+        const text = hits
+          .map((hit, i) => `${i + 1}. [${hit.date} ${formatTranscriptRole(hit)}] ${hit.excerpt}`)
+          .join('\n')
+        return { content: [{ type: 'text', text }], details: undefined }
+      } catch (err) {
+        return { content: [{ type: 'text', text: errorMessageOf(err) }], details: undefined, isError: true }
+      }
+    },
+  })
+}
+
+export async function createRouter(options: RouterOptions): Promise<Router> {
+  const {
+    mode,
+    cwd,
+    agentDir,
+    onChunk,
+    onNotice,
+    onStreamEvent,
+    onThinking,
+    onDispatchTask,
+    onInterruptTask,
+    onResumeTask,
+    onTaskStatus,
+    onSearchKnowledge,
+  } = options
+  // 全局档位是唯一真相源：每次建会话都传，缺省 off。SDK 默认 medium 会在未设置时悄悄打开思考。
+  const thinkingLevel = options.thinkingLevel ?? 'off'
+  const systemPrompt =
+    options.uiBlocksEnabled === false ? ROUTER_SYSTEM_PROMPT : `${ROUTER_SYSTEM_PROMPT}\n\n${UI_BLOCKS_PROMPT}`
+  // 上下文文件（AGENTS.md/CLAUDE.md 记忆）：agentDir + cwd 祖先链，pi 的 loadProjectContextFiles 显式加载，
+  // 无 agentDir 时不加载（空数组 → 系统提示词与原行为一致）
+  const contextFiles = agentDir ? loadProjectContextFiles({ cwd: cwd ?? process.cwd(), agentDir }) : []
+  // 长期记忆（MEMORY.md，启动整理产物）随上下文文件注入，读定语义与 AGENTS.md 一致：改动要等 Router 重建
+  const memoryFile = agentDir ? readMemoryForContext(agentDir) : undefined
+  if (memoryFile) contextFiles.push(memoryFile)
+  // 内置 exec 四件套仍被 noTools:'builtin' 排除；bash 作为显式注册的自定义工具放行（见 router.test.ts 的工具集契约）
+  const sessionCwd = cwd ?? process.cwd()
+  const customTools = [
+    defineTool(createBashToolDefinition(sessionCwd)),
+    createDispatchTool(onDispatchTask),
+    createInterruptTool(onInterruptTask),
+    createResumeTaskTool(onResumeTask),
+    createTaskStatusTool(onTaskStatus),
+    createSearchKnowledgeTool(onSearchKnowledge),
+    ...(agentDir
+      ? [
+          createMemoryReadTool(agentDir),
+          createMemoryWriteTool(agentDir, options.onMemoryChanged),
+          createSearchTranscriptsTool(agentDir),
+        ]
+      : []),
+  ]
+  let llmCalls = 0
+  // 持久会话三态：newSession 强制新建；resumeSessionId 精确续接（未命中回落 continueRecent）；缺省 continueRecent
+  //（continueRecent 有则继续、无则新建；SessionManager.create 会立即落盘，由 continueRecent 统一处理）
+  let sessionManager: SessionManager
+  if (!options.sessionDir) {
+    sessionManager = SessionManager.inMemory()
+  } else if (options.newSession) {
+    sessionManager = SessionManager.create(sessionCwd, options.sessionDir)
+  } else {
+    const resumePath = options.resumeSessionId
+      ? SessionManager.findById(sessionCwd, options.resumeSessionId, options.sessionDir)
+      : undefined
+    sessionManager = resumePath
+      ? SessionManager.open(resumePath, options.sessionDir, cwd)
+      : SessionManager.continueRecent(sessionCwd, options.sessionDir)
+  }
+
+  let session: AgentSession
+  // MCP 配置与 skills 都随 Router 创建读定一次（配置变更不热载，随 Router 重建生效，同 models.json/AGENTS.md 语义）。
+  // 启动期错误（mcp.json 解析/校验、skills 诊断）走 chat:notice，聊天里可见但不中断会话
+  const mcpConfig = agentDir ? await loadAppMcpConfig(agentDir) : { servers: [], errors: [] }
+  const mcpErrors = new Map<string, string>()
+  const mcpPathPrefix = agentDir ? `${join(agentDir, 'mcp.json')}: ` : ''
+  for (const message of mcpConfig.errors) {
+    onNotice({ kind: 'extension-warning', message })
+    const match = /(?:server|invalid server name)\s+"([^"]+)"/.exec(message)
+    if (match) {
+      mcpErrors.set(
+        match[1],
+        mcpPathPrefix && message.startsWith(mcpPathPrefix) ? message.slice(mcpPathPrefix.length) : message
+      )
+    }
+  }
+  const configuredServerNames = new Set(mcpConfig.servers.map((s) => s.name))
+  const enabledServerNames = new Set(mcpConfig.servers.filter((s) => s.config.enabled !== false).map((s) => s.name))
+  // Router 与 Worker 同读 agentDir/skills（渐进披露：提示词只放 name+description，bash 读全文）；
+  // Router 不播种技能（那是 Worker 的幂等播种）。目录缺失时不传该路径——loadSkills 对缺失路径会发
+  // "skill path does not exist" 诊断，而首启没有 skills 是常态不是错误
+  const skillsDir = agentDir ? join(agentDir, 'skills') : undefined
+  const skills = options.resolveSkills
+    ? options.resolveSkills()
+    : agentDir && skillsDir && existsSync(skillsDir)
+      ? loadSkills({ cwd: sessionCwd, agentDir, skillPaths: [skillsDir], includeDefaults: false })
+      : { skills: [], diagnostics: [] }
+  for (const diagnostic of skills.diagnostics) {
+    onNotice({
+      kind: 'extension-warning',
+      message: `技能 ${diagnostic.message}${diagnostic.path ? `（${diagnostic.path}）` : ''}`,
+    })
+  }
+  // ACP 只挂 Router 的 real 模式：fake 是脚本模型，Worker 是短任务；熔断打开时跳过，让内置压缩接管。
+  // 扩展工厂在 import 时读取 PI_CODING_AGENT_DIR / 写 acp.log，环境变量由 helper 在 import 前设置。
+  const acpExtension =
+    mode === 'real' && agentDir && options.acp
+      ? await loadAcpExtension({ agentDir, cwd: sessionCwd, guard: options.acp })
+      : undefined
+  // MCP 扩展随 Router 注入；pi-subagents 只挂 Worker（Router 不留重叠委派路径），此处不加载子代理扩展
+  const extensions = await loadAppExtensions({
+    cwd: sessionCwd,
+    loadConfig: () => mcpConfig,
+    ...(acpExtension ? { extraFactories: [acpExtension] } : {}),
+  })
+  for (const error of extensions.errors) {
+    onNotice({ kind: 'extension-warning', message: `扩展 ${error.path} 加载失败：${error.error}` })
+  }
+  // 加载失败是确定性故障：记熔断，下个会话直接回落内置压缩，避免每次重建都报同一错
+  const acpLoadError = acpExtension ? extensions.errors.find((error) => isAcpExtensionPath(error.path)) : undefined
+  if (acpLoadError) options.acp?.tripBreaker(`extension load failed: ${acpLoadError.error}`)
+  // 只有工具真的注册上才算启用（全局 acp.json enabled:false 时工厂会静默返回，不触发熔断）
+  const acpEnabled = Boolean(
+    acpExtension && extensions.extensions.some((e) => isAcpExtensionPath(e.path) && e.tools.has('compress'))
+  )
+  if (acpEnabled) options.acp?.clearBreaker()
+  if (mode === 'fake') {
+    // 技能探针命令：bash 工具在 Git Bash 里跑，反斜杠路径会被当转义符，统一换正斜杠
+    const skillProbeCommand = agentDir
+      ? `cat ${join(agentDir, 'skills', SKILL_PROBE_DIR, 'SKILL.md').replace(/\\/g, '/')}`
+      : undefined
+    const modelRuntime = await createFakeModelRuntime(
+      options.fakeStreamDelayMs ?? 0,
+      thinkingLevel,
+      () => {
+        llmCalls++
+      },
+      skillProbeCommand
+    )
+    const model = modelRuntime.getModel('fake', 'scripted-1')
+    if (!model) throw new Error('fake model scripted-1 not registered')
+    ;({ session } = await createAgentSession({
+      cwd,
+      agentDir,
+      model,
+      modelRuntime,
+      thinkingLevel,
+      sessionManager,
+      settingsManager: SettingsManager.inMemory({ thinkingBudgets: ROUTER_THINKING_BUDGETS }),
+      resourceLoader: minimalResourceLoader(systemPrompt, contextFiles, extensions, skills),
+      noTools: 'builtin',
+      customTools,
+    }))
+  } else {
+    if (agentDir && !hasModelConfig(agentDir)) {
+      onNotice({
+        kind: 'model-not-configured',
+        message: `未配置模型：请将 models.json 与 auth.json 放入 ${agentDir}（OpenAI 兼容 provider 格式），或改用 fake 模式`,
+      })
+    }
+    let explicitModel: { model: Model<Api>; modelRuntime: ModelRuntime } | undefined
+    if (options.realModelId && agentDir) {
+      explicitModel = await resolveRealModel(agentDir, options.realModelId)
+      if (!explicitModel) {
+        routerLog.warn(`router.model "${options.realModelId}" not found, falling back to first available model`)
+      }
+    }
+    ;({ session } = await createAgentSession({
+      cwd,
+      agentDir,
+      thinkingLevel,
+      ...(explicitModel ? { model: explicitModel.model, modelRuntime: explicitModel.modelRuntime } : {}),
+      sessionManager,
+      settingsManager: SettingsManager.inMemory({ thinkingBudgets: ROUTER_THINKING_BUDGETS }),
+      resourceLoader: minimalResourceLoader(systemPrompt, contextFiles, extensions, skills),
+      noTools: 'builtin',
+      customTools,
+    }))
+  }
+  // 扩展绑定（pi 自家 print 模式先例）：发 session_start 让 MCP 扩展开始连接，之后上报未处理 server；
+  // 扩展事件处理器的异常映射为 notice，不终止会话。ACP 的 context 处理器连续失败 3 次即记熔断：
+  // 内置压缩已被它 cancel，会话内无法热恢复，只能让下个会话跳过 ACP。
+  let acpContextErrors = 0
+  const baseUiContext = session.extensionRunner.getUIContext()
+  const uiContext = {
+    ...baseUiContext,
+    get theme() {
+      return baseUiContext.theme
+    },
+    notify(message: string, _type?: 'info' | 'warning' | 'error') {
+      const trimmed = message.trim()
+      if (!trimmed) return
+      if (trimmed.startsWith('MCP servers need attention:')) {
+        for (const line of trimmed.split('\n').slice(1)) {
+          const match = /^\s+([A-Za-z0-9_-]+):\s+(.+)$/.exec(line)
+          if (!match) continue
+          const [, serverName, detail] = match
+          if (!configuredServerNames.has(serverName)) continue
+          if (serverName === 'config' && detail.includes('mcp.json')) continue
+          mcpErrors.set(serverName, detail.trim())
+        }
+        onNotice({ kind: 'extension-warning', message: trimmed })
+        return
+      }
+      if (trimmed.startsWith('MCP failed to load:')) {
+        for (const serverName of enabledServerNames) {
+          if (!mcpErrors.has(serverName)) mcpErrors.set(serverName, trimmed)
+        }
+        onNotice({ kind: 'extension-warning', message: trimmed })
+      }
+    },
+  }
+  await session.bindExtensions({
+    mode: 'print',
+    uiContext,
+    onError: (error) => {
+      onNotice({
+        kind: 'extension-warning',
+        message: `扩展 ${error.extensionPath} 事件 ${error.event} 失败：${error.error}`,
+      })
+      if (acpExtension && isAcpExtensionPath(error.extensionPath) && error.event === 'context') {
+        acpContextErrors += 1
+        if (acpContextErrors >= 3) {
+          options.acp?.tripBreaker(`context handler failed ${acpContextErrors}x: ${error.error}`)
+        }
+      }
+    },
+  })
+
+  return new RouterLoop({
+    session,
+    acpEnabled,
+    mcpErrors,
+    onChunk,
+    onNotice,
+    onStreamEvent,
+    onThinking,
+    onCompaction: options.onCompaction,
+    onContext: options.onContext,
+    onCheckpoint: options.onCheckpoint,
+    onTurnSettled: options.onTurnSettled,
+    getLLMCallCount: () => llmCalls,
+  })
+}
+
+// 压缩事件 seq 用进程级计数：切模式/新会话会重建 RouterLoop 而渲染层时间线不清空，
+// 实例字段归零后会与上一代 Router 的压缩行撞 seq（就地替换错行）
+let compactionSeqCounter = 0
+
+// 高频 text_delta 合批为低频 onChunk 事件（16ms 一帧窗口 + 512 字符突发保护）。正确性不变量：
+// I1 每 messageId 的 delta 按序拼接 === 收到的 delta 拼接（只相接，不重排不丢字）；
+// I2 每条消息恰好一个 done 且是该 id 最后一个事件（terminate 先冲刷该 id 缓冲再发终态）；
+// I3 跨 id 顺序不保证（渲染层按 messageId 寻址，懒 upsert 语义不需要配合改动）。
+// dispose 丢弃不冲刷：Router 已 dispose，旧流按放弃处理（与切模式既有语义一致）
+class DeltaBatcher<T> {
+  private buffers = new Map<string, string>()
+  private timer: ReturnType<typeof setTimeout> | null = null
+  private readonly make: (id: string, delta: string) => T
+  private readonly emit: (event: T) => void
+  private readonly flushMs: number
+  private readonly flushChars: number
+
+  constructor(make: (id: string, delta: string) => T, emit: (event: T) => void, flushMs = 16, flushChars = 512) {
+    this.make = make
+    this.emit = emit
+    this.flushMs = flushMs
+    this.flushChars = flushChars
+  }
+
+  push(id: string, delta: string): void {
+    if (delta === '') return
+    const buffered = this.buffers.get(id)
+    if (buffered === undefined) {
+      this.emit(this.make(id, delta))
+      // 空 buffer 标记本窗口已直发首 delta：同窗口内后续 delta 进缓冲等冲刷
+      this.buffers.set(id, '')
+      this.armTimer()
+      return
+    }
+    const merged = buffered + delta
+    this.buffers.set(id, merged)
+    if (merged.length >= this.flushChars) {
+      this.flush(id)
+      return
+    }
+    this.armTimer()
+  }
+
+  terminate(id: string, terminal: T): void {
+    this.flush(id)
+    this.emit(terminal)
+  }
+
+  dispose(): void {
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = null
+    this.buffers.clear()
+  }
+
+  private armTimer(): void {
+    this.timer ??= setTimeout(() => this.flushAll(), this.flushMs)
+  }
+
+  private flush(id: string): void {
+    const buffered = this.buffers.get(id)
+    if (!buffered) {
+      this.buffers.delete(id)
+      return
+    }
+    this.buffers.delete(id)
+    this.emit(this.make(id, buffered))
+  }
+
+  private flushAll(): void {
+    this.timer = null
+    for (const id of this.buffers.keys()) this.flush(id)
+  }
+}
+
+class RouterLoop implements Router {
+  private currentIds: string[] = []
+  private pendingBuffer: BufferedItem[] = []
+  private readonly doneIds = new Set<string>()
+  private runActive = false
+  private compacting = false
+  private errorSeen: string | null = null
+  private disposed = false
+  // 最近一次请求的模型侧上下文 token（input + cache + output）；缺省用会话内容估算
+  private lastRequestTokens: number | null = null
+  // 用户叫停的 run 生命周期状态：stopRun 活跃时置位、settle 清空；settle 仍有未认领 id 则按 aborted 终结
+  private stopRequested = false
+  // 暂停存档点追踪：在 startRun 前记录回退目标，在 settle 持久化 paused custom 条目
+  private turnStartLeafId: string | null = null
+  private inToolExecution = false
+  private abortedInCurrentRun = false
+  private abortedPartialChars = 0
+  // 在途思考行（已 start 未 end）的 key：叫停时补发 end，思考行不得悬挂在流式态
+  private openThinkingKey: string | null = null
+  // 同一对 start/end 共用一个 seq；end 缺 start（防御）时取新 seq
+  private openCompactionSeq: number | null = null
+  private readonly deps: {
+    session: AgentSession
+    acpEnabled: boolean
+    mcpErrors: Map<string, string>
+    onChunk: (event: ChatChunkEvent) => void
+    onNotice: (event: ChatNoticeEvent) => void
+    onStreamEvent?: (event: ChatStreamEvent) => void
+    onThinking?: (event: ChatThinkingEvent) => void
+    onCompaction?: (event: ChatCompactionEvent) => void
+    onContext?: (status: ChatContextStatus) => void
+    onCheckpoint?: (event: ChatCheckpointEvent) => void
+    onTurnSettled?: () => void
+    getLLMCallCount: () => number
+  }
+  // 合批器的 emit 落到 deps.onChunk（箭头只捕获 this，deps 在构造体内先于任何事件赋值）。
+  // thinking 用同一算法但独立实例与独立通道，两个流的 16ms 窗口互不干扰。
+  private readonly batcher = new DeltaBatcher<ChatChunkEvent>(
+    (id, delta) => ({ messageId: id, delta, done: false }),
+    (event) => this.deps.onChunk(event)
+  )
+  private readonly thinkingBatcher = new DeltaBatcher<ChatThinkingEvent>(
+    (key, delta) => ({ key, phase: 'delta', delta }),
+    (event) => this.deps.onThinking?.(event)
+  )
+  // 活跃工具调用表：按 callId 跟踪 toolcall_start → tool_execution_start → tool_execution_end，
+  // 确保工具真正执行完毕才结单，并在叫停/报错时自动收尾在途工具不留死转圈。
+  private readonly activeTools = new Map<
+    string,
+    { key: string; toolName?: string; displayTitle?: string; detail?: string; summary?: string }
+  >()
+  private readonly unsubscribe: () => void
+
+  constructor(deps: {
+    session: AgentSession
+    acpEnabled: boolean
+    mcpErrors: Map<string, string>
+    onChunk: (event: ChatChunkEvent) => void
+    onNotice: (event: ChatNoticeEvent) => void
+    onStreamEvent?: (event: ChatStreamEvent) => void
+    onThinking?: (event: ChatThinkingEvent) => void
+    onCompaction?: (event: ChatCompactionEvent) => void
+    onContext?: (status: ChatContextStatus) => void
+    onCheckpoint?: (event: ChatCheckpointEvent) => void
+    onTurnSettled?: () => void
+    getLLMCallCount: () => number
+  }) {
+    this.deps = deps
+    this.unsubscribe = deps.session.subscribe((event: AgentSessionEvent) => this.onEvent(event))
+  }
+
+  async send(text: string): Promise<string> {
+    if (this.disposed) throw new Error('router disposed')
+    const id = randomUUID()
+    if (this.runActive || this.compacting || this.pendingBuffer.length > 0) {
+      // 忙碌（run 进行中 / 压缩中 / 已有排队）：入攒批缓冲，等 agent_settled 后合并为一次注入。
+      // 不走 followUp：它逐条开回合（多次 LLM 调用），且空闲时静默吞消息、顺序依赖队列 FIFO。
+      this.pendingBuffer.push({ id, text })
+    } else {
+      this.startRun(text, [id])
+    }
+    return id
+  }
+
+  // 用户叫停：空闲时 no-op（不置位、不 abort，避免污染后续 run）；活跃时置位并 abort，
+  // pi 把在流中的消息以 message_end(stopReason='aborted') 收尾（errorSeen 保持空），settle 照常泵出缓冲
+  async stopRun(): Promise<void> {
+    if (!this.runActive) return
+    this.stopRequested = true
+    await this.deps.session.abort()
+  }
+
+  // 重新生成 = 最后一条 user 原文经 send 路径原样重发（复用 run 启动，返回新 assistant messageId）。
+  // 上下文回溯：branch(lastUser.parentId) 把 leaf 挪回该 user 条目之前，更早回合保留在上下文里
+  // （pi 每次运行经 buildSessionProjection() 按根→叶取上下文）；该 user 条目本身是根（无前文可留）
+  // 时退化为 resetLeaf() 重开新根。会话树是 append-only 的：被放弃的分支（旧 user/reply/工具条目）
+  // 原样留存，条目不删不改。
+  async regenerate(): Promise<string> {
+    if (this.disposed) throw new Error('router disposed')
+    if (this.runActive || this.compacting || this.pendingBuffer.length > 0) {
+      throw new Error('回复进行中，无法重新生成')
+    }
+    const entries = this.deps.session.sessionManager.getEntries()
+    const messageEntries = entries.filter((entry): entry is SessionMessageEntry => entry.type === 'message')
+    const lastUser = messageEntries.findLast(
+      (entry): entry is SessionMessageEntry & { message: UserMessage } => entry.message.role === 'user'
+    )
+    const hasAssistantReply = messageEntries.some((entry) => entry.message.role === 'assistant')
+    if (!lastUser || !hasAssistantReply) throw new Error('无可重新生成的回复')
+    const branchFromId = lastUser.parentId
+    if (branchFromId === null) this.deps.session.sessionManager.resetLeaf()
+    else this.deps.session.sessionManager.branch(branchFromId)
+    return this.send(textOf(lastUser.message))
+  }
+
+  getCheckpoint(): ChatCheckpointState | null {
+    if (this.disposed || !this.isIdle()) return null
+    const cp = readActivePauseCheckpoint(this.deps.session.sessionManager)
+    if (!cp) return null
+    return {
+      entryId: cp.entryId,
+      stoppedDuring: cp.stoppedDuring,
+      partialChars: cp.partialChars,
+      createdAt: cp.createdAt,
+    }
+  }
+
+  async resumeCheckpoint(): Promise<string> {
+    if (this.disposed) throw new Error('router disposed')
+    if (!this.isIdle()) throw new Error('回复进行中，无法从暂停点继续')
+    const cp = readActivePauseCheckpoint(this.deps.session.sessionManager)
+    if (!cp) throw new Error('当前没有可继续的暂停存档点')
+    const sm = this.deps.session.sessionManager
+    const plan = sanitizeResumableTail(sm)
+    if (plan.action === 'resend_last_user') {
+      if (plan.lastUserParentId === null) sm.resetLeaf()
+      else sm.branch(plan.lastUserParentId)
+      this.deps.session.refreshContext()
+      return this.send(plan.lastUserText)
+    }
+    if (plan.omittedEntryIds.length > 0) {
+      this.deps.session.refreshContext()
+    }
+    const instruction = plan.hasPartialText
+      ? '请从上次中断处继续输出，不要重复已经输出的内容。'
+      : '上次执行在工具调用处暂停，请结合已有上下文继续完成刚才的请求。'
+    return this.send(`${RESUME_CHECKPOINT_PREFIX}\n${instruction}`)
+  }
+
+  rollbackCheckpoint(): { restoredDraft?: string } {
+    if (this.disposed) throw new Error('router disposed')
+    if (!this.isIdle()) throw new Error('回复进行中，无法回退暂停存档点')
+    const sm = this.deps.session.sessionManager
+    const cp = readActivePauseCheckpoint(sm)
+    if (!cp) throw new Error('当前没有可回退的暂停存档点')
+    const restoredDraft = extractTurnUserPrompt(sm, cp.preTurnEntryId, cp.pausedLeafId)
+    rollbackToEntry(sm, cp.preTurnEntryId)
+    this.deps.session.refreshContext()
+    this.lastRequestTokens = null
+    this.deps.onCheckpoint?.({ checkpoint: null })
+    this.deps.onContext?.(this.getContextStatus())
+    return restoredDraft ? { restoredDraft } : {}
+  }
+
+  getActiveToolNames(): string[] {
+    return [...this.deps.session.getActiveToolNames()]
+  }
+
+  getMcpRuntimeStatus(): McpRuntimeStatus {
+    return {
+      activeToolNames: this.getActiveToolNames(),
+      errors: Object.fromEntries(this.deps.mcpErrors),
+    }
+  }
+
+  getLLMCallCount(): number {
+    return this.deps.getLLMCallCount()
+  }
+
+  requestCompression(): Promise<string> {
+    if (!this.deps.acpEnabled) return Promise.reject(new Error('当前会话未启用上下文压缩'))
+    return this.send(`${MANUAL_COMPRESS_PREFIX}\n${MANUAL_COMPRESS_INSTRUCTION}`)
+  }
+
+  getContextStatus(): ChatContextStatus {
+    return {
+      tokens: this.lastRequestTokens ?? estimateContextTokens(this.deps.session),
+      window: this.deps.session.model?.contextWindow ?? 0,
+      acpEnabled: this.deps.acpEnabled,
+    }
+  }
+
+  getThinkingStatus(): ThinkingStatus {
+    return {
+      thinkingLevel: this.deps.session.thinkingLevel,
+      availableLevels: this.deps.session.getAvailableThinkingLevels(),
+    }
+  }
+
+  setThinkingLevel(level: ThinkingLevel): void {
+    this.deps.session.setThinkingLevel(level)
+  }
+
+  getHistory(): ChatHistoryMessage[] {
+    return toHistoryMessages(this.deps.session.messages)
+  }
+
+  getSessionId(): string {
+    return this.deps.session.sessionId
+  }
+
+  isIdle(): boolean {
+    return !this.runActive && !this.compacting && this.pendingBuffer.length === 0
+  }
+
+  getSystemPrompt(): string {
+    return this.deps.session.systemPrompt
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.unsubscribe()
+    this.batcher.dispose()
+    this.thinkingBatcher.dispose()
+    // AgentSession.dispose 不发 session_shutdown（pi 只在 reload 与 AgentSessionRuntime.dispose 发它），
+    // 而 MCP 扩展只在 session_shutdown 里关闭连接——不发的话 stdio server 子进程一直活着：
+    // Electron 长驻主进程会泄漏子进程，node --test 的测试进程也会被孙进程挂住。
+    // 必须先等处理器跑完再 dispose：dispose 会 invalidate extension runner，而 emit 遇到前一个
+    // 异步处理器会让出事件循环，后注册的处理器（billion-context-pi）就会拿到 stale ctx 报错。
+    const runner = this.deps.session.extensionRunner
+    if (runner.hasHandlers('session_shutdown')) {
+      void runner
+        .emit({ type: 'session_shutdown', reason: 'quit' })
+        .catch(() => {})
+        .then(() => {
+          this.deps.session.dispose()
+        })
+    } else {
+      this.deps.session.dispose()
+    }
+  }
+
+  private startRun(text: string, ids: string[]): void {
+    this.runActive = true
+    this.currentIds = ids
+    this.errorSeen = null
+    this.turnStartLeafId = this.deps.session.sessionManager.getLeafId()
+    this.inToolExecution = false
+    this.abortedInCurrentRun = false
+    this.abortedPartialChars = 0
+    this.deps.onCheckpoint?.({ checkpoint: null })
+    try {
+      const run = this.deps.session.prompt(text, { expandPromptTemplates: false })
+      void run.then(
+        () => {},
+        (err: unknown) => this.failRun(err)
+      )
+    } catch (err) {
+      this.failRun(err)
+    }
+  }
+
+  private onEvent(event: AgentSessionEvent): void {
+    switch (event.type) {
+      case 'tool_execution_start': {
+        this.inToolExecution = true
+        this.emitToolExecutionStart(event.toolCallId, event.toolName, event.args)
+        break
+      }
+      case 'tool_execution_end': {
+        this.inToolExecution = false
+        this.emitToolExecutionEnd(event.toolCallId, event.toolName, event.isError, event.durationMs)
+        break
+      }
+      case 'message_update': {
+        const a = event.assistantMessageEvent
+        if (a.type === 'text_delta' && this.currentIds.length > 0) {
+          // 合并回合的回复扇出给每条缓冲消息（对外契约不变：每条消息独立流式回复）
+          for (const id of this.currentIds) {
+            this.batcher.push(id, a.delta)
+          }
+        } else if (a.type === 'toolcall_start' || a.type === 'toolcall_end') {
+          this.emitToolEvent(a)
+        } else if (a.type === 'thinking_start' || a.type === 'thinking_delta' || a.type === 'thinking_end') {
+          this.emitThinkingEvent(a)
+        } else if (a.type === 'error') {
+          this.errorSeen = a.error.errorMessage ?? '模型返回错误'
+        }
+        break
+      }
+      case 'message_end': {
+        if (event.message.role !== 'assistant') break
+        // 真实用量是进度条的唯一准数：input+cache+output ≈ 下一次请求的上下文规模。
+        // 工具调用消息也更新（toolUse 不是回合终点，但上下文仍在增长）；错误/中止回合 usage 为 0，不覆盖旧值
+        const usage = event.message.usage
+        if (usage && usage.totalTokens > 0) {
+          this.lastRequestTokens = usage.input + usage.cacheRead + usage.cacheWrite + usage.output
+          this.deps.onContext?.(this.getContextStatus())
+        }
+        if (this.currentIds.length === 0) break
+        // 工具调用只是回合中段：工具结果回来后还有面向用户的文本回复，messageId 保持不变
+        if (event.message.stopReason === 'toolUse') break
+        if (event.message.stopReason === 'error') {
+          this.errorSeen = event.message.errorMessage ?? this.errorSeen ?? '模型返回错误'
+          // pi 在流错误时正常结束 run（prompt 不抛错），错误只挂在这条 assistant 消息上。
+          // 必须当场收尾：先清空 currentIds 再等 settle，已经没人能认领这条错误，
+          // 表现就是「发了消息界面毫无反应」。
+          this.emitErrorForAll(this.currentIds)
+        } else if (event.message.stopReason === 'aborted') {
+          // pi 的 abort 路径与 error 分道：被叫停的流以 message_end(stopReason='aborted') 正常终结，
+          // errorSeen 全程为空。按用户终结而非失败收尾——补关在途思考行（真实模型可 mid-thinking 被叫停），
+          // 所有当前 id 以 aborted 终结，无错误文本、无 router-error，settle 照常泵出缓冲。
+          this.abortedInCurrentRun = true
+          this.abortedPartialChars = textOf(event.message as { role: string; content: unknown }).length
+          this.terminateAsAborted(this.currentIds)
+        } else {
+          this.completeAll(this.currentIds)
+        }
+        this.currentIds = []
+        break
+      }
+      case 'compaction_start': {
+        // 压缩进行中 prompt() 会 throw（速查表第 4 节）：该状态下到达的事件进缓冲等 settled
+        this.compacting = true
+        const seq = ++compactionSeqCounter
+        this.openCompactionSeq = seq
+        this.deps.onCompaction?.({ seq, phase: 'start' })
+        break
+      }
+      case 'compaction_end': {
+        this.compacting = false
+        // 无 start 直接 end 的防御分支取新 seq；end 复用 start 已递增的 seq
+        const seq = this.openCompactionSeq ?? ++compactionSeqCounter
+        this.openCompactionSeq = null
+        this.deps.onCompaction?.({
+          seq,
+          phase: 'end',
+          tokensBefore: event.result?.tokensBefore,
+          error: event.aborted ? '压缩已中止' : event.errorMessage || undefined,
+        })
+        this.pump()
+        break
+      }
+      case 'agent_settled':
+        this.settle()
+        break
+    }
+  }
+
+  // 思考内容转发：key = `${anchorMessageId}:${contentIndex}`，同一块 start/delta/end 稳定一致。
+  // 扇出回合的多个 messageId 共享同一次思考，anchor 取首个（与工具行同规则）。
+  // end 必须先冲刷残留缓冲再发终态，否则最后一个 delta 会丢或乱序。
+  private emitThinkingEvent(
+    a: Extract<AssistantMessageEvent, { type: 'thinking_start' | 'thinking_delta' | 'thinking_end' }>
+  ): void {
+    const anchor = this.currentIds[0]
+    if (!anchor) return
+    const key = `${anchor}:${a.contentIndex}`
+    if (a.type === 'thinking_start') {
+      this.deps.onThinking?.({ key, phase: 'start' })
+      this.openThinkingKey = key
+    } else if (a.type === 'thinking_delta') {
+      this.thinkingBatcher.push(key, a.delta)
+    } else {
+      this.thinkingBatcher.terminate(key, { key, phase: 'end' })
+      this.openThinkingKey = null
+    }
+  }
+
+  // 工具生命周期转发（低频，不合批）：key 主进程指派 = anchor 消息 id:toolCall id，start/end 稳定一致。
+  // toolcall_start/end 先预告与刷新人可读标题，真正结单在 tool_execution_end（携带真实 isError 与 durationMs）。
+  private emitToolEvent(a: Extract<AssistantMessageEvent, { type: 'toolcall_start' | 'toolcall_end' }>): void {
+    const anchor = this.currentIds[0]
+    if (!anchor) return
+    if (a.type === 'toolcall_start') {
+      const item = a.partial.content[a.contentIndex]
+      const toolName = item?.type === 'toolCall' ? item.name : undefined
+      const callId = item?.type === 'toolCall' ? item.id : undefined
+      const trackingId = callId ?? String(a.contentIndex)
+      const key = `${anchor}:${trackingId}`
+      const formatted = toolName ? formatToolDisplay(toolName) : undefined
+      this.activeTools.set(trackingId, {
+        key,
+        toolName,
+        displayTitle: formatted?.displayTitle,
+        detail: formatted?.detail,
+        summary: formatted?.summary,
+      })
+      this.deps.onStreamEvent?.({
+        kind: 'tool',
+        key,
+        phase: 'start',
+        ...(toolName ? { toolName } : {}),
+        ...(callId ? { callId } : {}),
+        ...formatted,
+      })
+      return
+    }
+    const callId = a.toolCall.id
+    const existing = this.activeTools.get(callId)
+    const key = existing?.key ?? `${anchor}:${callId}`
+    const formatted = formatToolDisplay(a.toolCall.name, a.toolCall.arguments)
+    this.activeTools.set(callId, {
+      key,
+      toolName: a.toolCall.name,
+      displayTitle: formatted.displayTitle,
+      detail: formatted.detail,
+      summary: formatted.summary,
+    })
+    this.deps.onStreamEvent?.({
+      kind: 'tool',
+      key,
+      phase: 'start',
+      toolName: a.toolCall.name,
+      callId,
+      ...formatted,
+    })
+  }
+
+  private emitToolExecutionStart(callId: string, toolName: string, args: unknown): void {
+    const anchor = this.currentIds[0]
+    const existing = this.activeTools.get(callId)
+    if (!existing && !anchor) return
+    const key = existing?.key ?? `${anchor}:${callId}`
+    const formatted = formatToolDisplay(toolName, args)
+    this.activeTools.set(callId, {
+      key,
+      toolName,
+      displayTitle: formatted.displayTitle,
+      detail: formatted.detail,
+      summary: formatted.summary,
+    })
+    this.deps.onStreamEvent?.({
+      kind: 'tool',
+      key,
+      phase: 'start',
+      toolName,
+      callId,
+      ...formatted,
+    })
+  }
+
+  private emitToolExecutionEnd(callId: string, toolName: string, isError: boolean, durationMs?: number): void {
+    const existing = this.activeTools.get(callId)
+    this.activeTools.delete(callId)
+    const anchor = this.currentIds[0]
+    const key = existing?.key ?? (anchor ? `${anchor}:${callId}` : null)
+    if (!key) return
+    const fallback = formatToolDisplay(toolName)
+    this.deps.onStreamEvent?.({
+      kind: 'tool',
+      key,
+      phase: 'end',
+      toolName: toolName || existing?.toolName,
+      callId,
+      displayTitle: existing?.displayTitle ?? fallback.displayTitle,
+      ...(existing?.detail ? { detail: existing.detail } : {}),
+      summary: existing?.summary ?? fallback.summary,
+      status: isError ? 'error' : 'success',
+      ...(typeof durationMs === 'number' && Number.isFinite(durationMs) ? { durationMs } : {}),
+    })
+  }
+
+  private closeActiveToolsAsError(): void {
+    if (this.activeTools.size === 0) return
+    for (const [callId, entry] of this.activeTools) {
+      this.deps.onStreamEvent?.({
+        kind: 'tool',
+        key: entry.key,
+        phase: 'end',
+        ...(entry.toolName ? { toolName: entry.toolName } : {}),
+        callId,
+        ...(entry.displayTitle ? { displayTitle: entry.displayTitle } : {}),
+        ...(entry.detail ? { detail: entry.detail } : {}),
+        ...(entry.summary ? { summary: entry.summary } : {}),
+        status: 'error',
+      })
+    }
+    this.activeTools.clear()
+  }
+
+  // 一次 run 真正收尾：结清本 run 的 messageId，然后把攒批缓冲泵出为下一次（可能合并的）注入
+  private settle(): void {
+    this.closeActiveToolsAsError()
+    const wasStopped = this.stopRequested || this.abortedInCurrentRun
+    if (this.currentIds.length > 0) {
+      if (this.errorSeen !== null) this.emitErrorForAll(this.currentIds)
+      // 叫停后 run 可能不再产生新 assistant 消息就结束（如工具执行中被叫停）：遗留 id 也按 aborted 终结
+      else if (this.stopRequested) this.terminateAsAborted(this.currentIds)
+      else this.completeAll(this.currentIds)
+      this.currentIds = []
+    }
+    // 在 pump 之前把暂停存档点追加到本回合叶节点上（此时 pi 已在 message_end 后完成 appendMessage）
+    let savedCheckpoint: ChatCheckpointState | null = null
+    if (wasStopped && !this.disposed) {
+      const sm = this.deps.session.sessionManager
+      const saved = appendPauseCheckpoint(sm, {
+        preTurnEntryId: this.turnStartLeafId,
+        pausedLeafId: sm.getLeafId(),
+        stoppedDuring: this.inToolExecution ? 'tool' : 'stream',
+        partialChars: this.abortedPartialChars,
+      })
+      savedCheckpoint = {
+        entryId: saved.entryId,
+        stoppedDuring: saved.stoppedDuring,
+        partialChars: saved.partialChars,
+        createdAt: saved.createdAt,
+      }
+    }
+    this.errorSeen = null
+    this.stopRequested = false
+    this.inToolExecution = false
+    this.abortedInCurrentRun = false
+    this.abortedPartialChars = 0
+    this.runActive = false
+    this.pump()
+    if (!this.disposed && this.isIdle()) {
+      if (savedCheckpoint) {
+        this.deps.onCheckpoint?.({ checkpoint: savedCheckpoint })
+      }
+      this.deps.onTurnSettled?.()
+    }
+  }
+
+  // 缓冲非空且空闲时启动下一次 run：单条直投原文，多条合并成一条信封注入（一次 LLM 调用）
+  private pump(): void {
+    if (this.disposed || this.runActive || this.compacting || this.pendingBuffer.length === 0) return
+    const items = this.pendingBuffer.splice(0)
+    this.startRun(
+      mergeBufferItems(items),
+      items.map((item) => item.id)
+    )
+  }
+
+  private failRun(err: unknown): void {
+    this.closeActiveToolsAsError()
+    const ids = this.currentIds
+    this.currentIds = []
+    this.runActive = false
+    this.errorSeen ??= errorMessageOf(err)
+    if (ids.length > 0) this.emitErrorForAll(ids)
+    else {
+      this.deps.onNotice({
+        kind: isUnconfiguredError(this.errorSeen) ? 'model-not-configured' : 'router-error',
+        message: this.errorSeen,
+      })
+    }
+    // 失败时缓冲一并终结（避免渲染层悬挂）；下一次 send 重新起步
+    for (const item of this.pendingBuffer) this.complete(item.id)
+    this.pendingBuffer = []
+    this.errorSeen = null
+  }
+
+  private emitErrorForAll(ids: string[]): void {
+    for (const id of ids) this.emitErrorFor(id)
+  }
+
+  private completeAll(ids: string[]): void {
+    for (const id of ids) this.complete(id)
+  }
+
+  // 用户叫停的终结（message_end:aborted 与 settle 兜底共用）：先补关在途思考行（end 先冲刷缓冲），
+  // 再以 aborted 终结全部 id；复用 complete 的 doneIds 守卫与冲刷逻辑
+  private terminateAsAborted(ids: string[]): void {
+    if (this.openThinkingKey !== null) {
+      this.thinkingBatcher.terminate(this.openThinkingKey, { key: this.openThinkingKey, phase: 'end' })
+      this.openThinkingKey = null
+    }
+    for (const id of ids) this.complete(id, 'aborted')
+  }
+
+  private emitErrorFor(id: string): void {
+    const message = this.errorSeen ?? '模型返回错误'
+    this.deps.onNotice({ kind: isUnconfiguredError(message) ? 'model-not-configured' : 'router-error', message })
+    if (!this.doneIds.has(id)) {
+      this.doneIds.add(id)
+      // 错误文本仍在 delta 里（human-readable 兜底不变），stopReason 显式标 error
+      this.batcher.terminate(id, {
+        messageId: id,
+        delta: `模型调用失败：${message}`,
+        done: true,
+        stopReason: 'error',
+      })
+    }
+  }
+
+  private complete(id: string, stopReason: ChatStopReason = 'stop'): void {
+    if (this.doneIds.has(id)) return
+    this.doneIds.add(id)
+    this.batcher.terminate(id, { messageId: id, delta: '', done: true, stopReason })
+  }
+}
+
+// 恢复会话还没有真实 usage 时，用会话内容粗估（chars/4，与 fake 模型的口径一致）。
+// 只处理文本/思考/工具参数，未知块按固定 32 字符计，避免 JSON.stringify 整棵消息树。
+function contentLength(content: unknown): number {
+  if (typeof content === 'string') return content.length
+  if (!Array.isArray(content)) return 32
+  let total = 0
+  for (const part of content) {
+    const block = part as { type?: string; text?: string; thinking?: string; arguments?: unknown }
+    if (typeof block.text === 'string') total += block.text.length
+    else if (typeof block.thinking === 'string') total += block.thinking.length
+    else if (block.arguments !== undefined) total += JSON.stringify(block.arguments).length
+    else total += 32
+  }
+  return total
+}
+
+function estimateContextTokens(session: AgentSession): number {
+  let chars = session.systemPrompt.length
+  for (const message of session.messages) {
+    chars += contentLength((message as { content?: unknown }).content)
+  }
+  return Math.ceil(chars / 4)
+}

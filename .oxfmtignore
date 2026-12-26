@@ -1,0 +1,15 @@
+node_modules/
+out/
+dist/
+.tmp/
+.worktrees/
+src/renderer/src/components/motion/
+src/renderer/src/components/agents/
+src/renderer/src/lib/favicon.ts
+src/renderer/src/lib/text-shimmer.ts
+src/renderer/src/lib/hooks/use-controllable.ts
+src/renderer/src/lib/hooks/use-copy.ts
+src/renderer/src/lib/hooks/use-favicon.ts
+src/renderer/src/lib/hooks/use-hover-capable.ts
+src/renderer/src/lib/hooks/use-status-open.ts
+package-lock.json

@@ -1,0 +1,68 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Dependencies & build outputs
+node_modules
+dist
+dist-ssr
+out
+*.local
+
+# Test outputs and Vite / TypeScript caches
+coverage/
+/test-results/
+.vite/
+.vitest/
+*.tsbuildinfo
+
+# Secrets & local databases
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Editor & IDE directories
+.vscode/*
+!.vscode/extensions.json
+.idea
+.cursor/
+.trae/
+.seecode/
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Python bytecode
+__pycache__/
+
+# TLA+ 工具 jar 与运行状态（下载地址与校验和见 formal/README.md）
+formal/vendor/
+formal/*_TTrace_*
+formal/states/
+states/
+
+# 非核心模块、会话工作态与临时产物
+.worktrees/
+.tmp/
+.scratch/
+.archify/
+.screenshots/
+.zcode/
+diagrams/
+resources/pymupdf/
+decisions.tsv

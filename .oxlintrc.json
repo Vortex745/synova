@@ -1,0 +1,40 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc", "react", "import", "node", "vitest"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "warn"
+  },
+  "rules": {
+    "react/rules-of-hooks": "error",
+    "react/exhaustive-deps": "warn",
+    "react/react-in-jsx-scope": "off",
+    "react/hooks": "off",
+    "react/exhaustive-effect-dependencies": "off",
+    "unicorn/no-array-sort": "off",
+    "unicorn/no-array-reverse": "off",
+    "unicorn/consistent-function-scoping": "off",
+    "unicorn/no-useless-spread": "off",
+    "unicorn/require-module-specifiers": "off",
+    "import/no-unassigned-import": "off"
+  },
+  "env": {
+    "browser": true,
+    "node": true
+  },
+  "ignorePatterns": [
+    "out/**",
+    "dist/**",
+    ".tmp/**",
+    ".worktrees/**",
+    "src/renderer/src/components/motion/**",
+    "src/renderer/src/components/agents/**",
+    "src/renderer/src/lib/favicon.ts",
+    "src/renderer/src/lib/text-shimmer.ts",
+    "src/renderer/src/lib/hooks/use-controllable.ts",
+    "src/renderer/src/lib/hooks/use-copy.ts",
+    "src/renderer/src/lib/hooks/use-favicon.ts",
+    "src/renderer/src/lib/hooks/use-hover-capable.ts",
+    "src/renderer/src/lib/hooks/use-status-open.ts"
+  ]
+}
