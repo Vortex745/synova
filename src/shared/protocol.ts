@@ -53,12 +53,15 @@ export interface StagedImagePreview {
   width: number
   height: number
   thumbnailDataUrl: string
+  dataUrl?: string
 }
 
 export interface ChatImageAttachment {
   mimeType: string
   dataUrl: string
   fileName?: string
+  width?: number
+  height?: number
 }
 
 export interface ChatTextFileAttachment {
@@ -327,6 +330,7 @@ export interface ChatSessionSummary {
   messageCount: number
   modified: string
   current: boolean
+  channel?: ImChannel
 }
 
 export interface ChatListSessionsResponse {
@@ -393,7 +397,10 @@ export const CHAT_SET_SANDBOX_MODE_CHANNEL = 'chat:set-sandbox-mode'
 export const CHAT_APPROVAL_EVENT_CHANNEL = 'chat:approval-event'
 export const CHAT_RESOLVE_APPROVAL_CHANNEL = 'chat:resolve-approval'
 
-export type SandboxApprovalStatus = 'pending' | 'approved' | 'rejected' | 'aborted'
+export type ImChannel = 'wechat' | 'qq'
+export type ApprovalSource = 'desktop' | ImChannel
+
+export type SandboxApprovalStatus = 'pending' | 'approved' | 'rejected' | 'aborted' | 'timed_out'
 export type SandboxRiskLevel = 'high' | 'critical'
 export type SandboxApprovalDecision = 'allow' | 'deny'
 
@@ -408,6 +415,10 @@ export interface ChatApprovalRequestEvent {
   reason: string
   status: SandboxApprovalStatus
   createdAt: string
+  sessionId?: string
+  source?: ApprovalSource
+  shortCode?: string
+  expiresAt?: string
 }
 
 export interface ChatSetSandboxModeRequest {
@@ -595,10 +606,11 @@ export interface ChatApi {
   onChatApprovalEvent: (listener: (event: ChatApprovalRequestEvent) => void) => () => void
 }
 
-// ---- 前台知识库 PDF 上传（Electron 桌面端薄 IPC，直接复用主进程 RagService 导入流水线）----
+// ---- 前台临时 PDF 上传（Electron 桌面端薄 IPC，仅限当前会话检索，不入永久知识库与长期记忆）----
 
 export const RAG_IMPORT_PICK_CHANNEL = 'rag:import-pick'
 export const RAG_IMPORT_FILE_CHANNEL = 'rag:import-file'
+export const RAG_DISCARD_TEMP_CHANNEL = 'rag:discard-temp'
 export const RAG_IMPORT_EVENT_CHANNEL = 'rag:import-event'
 
 export interface RagImportPickRequest {
@@ -617,6 +629,11 @@ export interface RagImportFileRequest {
   sessionId?: string
 }
 
+export interface RagDiscardTempRequest {
+  jobId?: string
+  docId?: string
+}
+
 // 导入流水线事件：parsing → extracting → chunking → indexing → judging → done|failed
 export interface RagImportEvent {
   jobId: string
@@ -633,6 +650,7 @@ export interface RagImportEvent {
 export interface KnowledgeUploadApi {
   pickKnowledgePdf: (sessionId?: string) => Promise<RagImportPickResponse>
   importKnowledgePdfPath: (file: File, sessionId?: string) => Promise<RagImportPickResponse>
+  discardTemporaryPdf: (request: RagDiscardTempRequest) => Promise<void>
   onKnowledgeImportEvent: (listener: (event: RagImportEvent) => void) => () => void
 }
 
@@ -1126,4 +1144,121 @@ export interface ModelsApi {
   saveModelConfig: (input: ModelSlotInput) => Promise<ModelSaveResponse>
   detectProviderModels: (request: ModelDetectRequest) => Promise<ModelDetectResponse>
   checkModelConfig: (request: ModelCheckRequest) => Promise<ModelCheckResponse>
+}
+
+export const IM_CHANNELS = ['wechat', 'qq'] as const
+export const IM_STATUS_CHANNEL = 'im:get-status'
+export const IM_SAVE_CONFIG_CHANNEL = 'im:save-config'
+export const IM_START_WECHAT_LOGIN_CHANNEL = 'im:start-wechat-login'
+export const IM_SUBMIT_WECHAT_VERIFY_CODE_CHANNEL = 'im:submit-wechat-verify-code'
+export const IM_LOGOUT_CHANNEL = 'im:logout'
+export const IM_APPROVE_PAIRING_CHANNEL = 'im:approve-pairing'
+export const IM_REJECT_PAIRING_CHANNEL = 'im:reject-pairing'
+export const IM_REMOVE_ALLOWLIST_CHANNEL = 'im:remove-allowlist'
+export const IM_STATE_EVENT_CHANNEL = 'im:state'
+
+export type ImConnectionState = 'disabled' | 'disconnected' | 'connecting' | 'connected' | 'relogin_required' | 'error'
+
+export type WechatQrLoginPhase =
+  | 'idle'
+  | 'requesting'
+  | 'qr_ready'
+  | 'scanned'
+  | 'verify_code_required'
+  | 'confirmed'
+  | 'expired'
+  | 'error'
+
+export interface WechatLoginStateView {
+  phase: WechatQrLoginPhase
+  qrUrl?: string
+  message?: string
+  isRetry?: boolean
+}
+
+export interface ImChannelRuntimeView {
+  channel: ImChannel
+  enabled: boolean
+  configured: boolean
+  state: ImConnectionState
+  accountLabel?: string
+  lastActiveAt?: string
+  error?: string
+}
+
+export interface ImPairingView {
+  code: string
+  channel: ImChannel
+  senderId: string
+  senderLabel: string
+  expiresAt: string
+  createdAt: string
+}
+
+export interface ImConfigView {
+  enabled: boolean
+  minimizeToTray: boolean
+  requireGroupMention: boolean
+  approvalTimeoutSec: number
+  rateLimitPerMinute: number
+  allowlist: Record<ImChannel, string[]>
+  wechat: {
+    enabled: boolean
+    accountId?: string
+    userId?: string
+  }
+  qq: {
+    enabled: boolean
+    appId: string
+    hasSecret: boolean
+  }
+}
+
+export interface ImStatusResponse {
+  config: ImConfigView
+  channels: Record<ImChannel, ImChannelRuntimeView>
+  wechatLogin: WechatLoginStateView
+  pendingPairings: ImPairingView[]
+  activeImSessions: number
+}
+
+export interface ImSaveConfigRequest {
+  enabled?: boolean
+  minimizeToTray?: boolean
+  requireGroupMention?: boolean
+  approvalTimeoutSec?: number
+  rateLimitPerMinute?: number
+  wechatEnabled?: boolean
+  qqEnabled?: boolean
+  qqAppId?: string
+  qqAppSecret?: string
+}
+
+export interface ImPairingActionRequest {
+  code: string
+}
+
+export interface ImRemoveAllowlistRequest {
+  channel: ImChannel
+  senderId: string
+}
+
+export interface ImLogoutRequest {
+  channel: ImChannel
+}
+
+export interface ImSubmitVerifyCodeRequest {
+  code: string
+}
+
+export interface ImApi {
+  getImStatus: () => Promise<ImStatusResponse>
+  saveImConfig: (request: ImSaveConfigRequest) => Promise<ImStatusResponse>
+  startWechatLogin: () => Promise<ImStatusResponse>
+  submitWechatVerifyCode: (code: string) => Promise<void>
+  logoutImChannel: (channel: ImChannel) => Promise<ImStatusResponse>
+  approveImPairing: (code: string) => Promise<ImStatusResponse>
+  rejectImPairing: (code: string) => Promise<ImStatusResponse>
+  removeImAllowlistUser: (channel: ImChannel, senderId: string) => Promise<ImStatusResponse>
+  onImState: (listener: (state: ImStatusResponse) => void) => () => void
 }

@@ -127,7 +127,7 @@ function unescapeXmlAttr(value: string): string {
     .replace(/&amp;/g, '&')
 }
 
-// 为随用户消息发送的已导入 PDF 构造轻量上下文标签块（供 Router 精准定位 docId，历史/UI/记忆层统一剥离）
+// 为随用户消息发送的临时 PDF 构造轻量上下文标签块（仅限当前会话检索，不入永久知识库与长期记忆；历史/UI/记忆层统一剥离）
 export function formatAttachmentBlocks(attachments: readonly ChatPdfAttachment[], text: string): string {
   if (attachments.length === 0) return text
   const blocks = attachments.map((item) => {
@@ -139,7 +139,7 @@ export function formatAttachmentBlocks(attachments: readonly ChatPdfAttachment[]
     const pages = pageCount > 0 ? `（共 ${pageCount} 页）` : ''
     return [
       `<attached_pdf doc_id="${docId}" file_name="${fileName}" page_count="${pageCount}"${statusAttr}>`,
-      `本条消息附带了用户在本会话导入知识库的 PDF 文档《${displayName}》${pages}。若用户询问文章或文档内容，请优先调用 search_knowledge 并传入 docId="${docId}" 检索该文档。`,
+      `本条消息附带了用户临时上传的 PDF 文档《${displayName}》${pages}（仅限当前会话使用，不属于永久知识库，也不会加入长期记忆）。若用户询问文章或文档内容，请优先调用 search_knowledge 并传入 docId="${docId}" 检索该文档，且不要将其内容写入长期记忆。`,
       '</attached_pdf>',
     ].join('\n')
   })

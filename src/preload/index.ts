@@ -37,6 +37,16 @@ import {
   CHAT_UI_CHANNEL,
   CHAT_UNDO_DELETE_SESSION_CHANNEL,
   CHAT_UNSTAGE_IMAGE_CHANNEL,
+  IM_APPROVE_PAIRING_CHANNEL,
+  IM_LOGOUT_CHANNEL,
+  IM_REJECT_PAIRING_CHANNEL,
+  IM_REMOVE_ALLOWLIST_CHANNEL,
+  IM_SAVE_CONFIG_CHANNEL,
+  IM_START_WECHAT_LOGIN_CHANNEL,
+  IM_STATE_EVENT_CHANNEL,
+  IM_STATUS_CHANNEL,
+  IM_SUBMIT_WECHAT_VERIFY_CODE_CHANNEL,
+  RAG_DISCARD_TEMP_CHANNEL,
   RAG_IMPORT_EVENT_CHANNEL,
   RAG_IMPORT_FILE_CHANNEL,
   RAG_IMPORT_PICK_CHANNEL,
@@ -77,6 +87,8 @@ import {
   type ChatTaskEvent,
   type ChatThinkingEvent,
   type ChatUiEvent,
+  type ImApi,
+  type ImStatusResponse,
   type KnowledgeUploadApi,
   type McpApi,
   type MemoryApi,
@@ -103,7 +115,7 @@ function listen<T>(channel: string, listener: (payload: T) => void): () => void 
   }
 }
 
-const api: ChatApi & WindowApi & MemoryApi & KnowledgeUploadApi & McpApi & SkillsApi & ModelsApi = {
+const api: ChatApi & WindowApi & MemoryApi & KnowledgeUploadApi & McpApi & SkillsApi & ModelsApi & ImApi = {
   sendChatMessage: (text, skillIds, attachments, options) =>
     ipcRenderer.invoke(CHAT_SEND_CHANNEL, {
       text,
@@ -186,6 +198,7 @@ const api: ChatApi & WindowApi & MemoryApi & KnowledgeUploadApi & McpApi & Skill
     if (!filePath) return Promise.reject(new Error('无法读取本地文件路径'))
     return ipcRenderer.invoke(RAG_IMPORT_FILE_CHANNEL, sessionId ? { filePath, sessionId } : { filePath })
   },
+  discardTemporaryPdf: (request) => ipcRenderer.invoke(RAG_DISCARD_TEMP_CHANNEL, request),
   onKnowledgeImportEvent: (listener) => listen<RagImportEvent>(RAG_IMPORT_EVENT_CHANNEL, listener),
   listMcpServers: () => ipcRenderer.invoke(MCP_LIST_CHANNEL),
   saveMcpServer: (request) => ipcRenderer.invoke(MCP_SAVE_CHANNEL, request),
@@ -203,6 +216,15 @@ const api: ChatApi & WindowApi & MemoryApi & KnowledgeUploadApi & McpApi & Skill
   saveModelConfig: (input) => ipcRenderer.invoke(MODELS_SAVE_CHANNEL, input),
   detectProviderModels: (request) => ipcRenderer.invoke(MODELS_DETECT_CHANNEL, request),
   checkModelConfig: (request) => ipcRenderer.invoke(MODELS_CHECK_CHANNEL, request),
+  getImStatus: () => ipcRenderer.invoke(IM_STATUS_CHANNEL),
+  saveImConfig: (request) => ipcRenderer.invoke(IM_SAVE_CONFIG_CHANNEL, request),
+  startWechatLogin: () => ipcRenderer.invoke(IM_START_WECHAT_LOGIN_CHANNEL),
+  submitWechatVerifyCode: (code) => ipcRenderer.invoke(IM_SUBMIT_WECHAT_VERIFY_CODE_CHANNEL, { code }),
+  logoutImChannel: (channel) => ipcRenderer.invoke(IM_LOGOUT_CHANNEL, { channel }),
+  approveImPairing: (code) => ipcRenderer.invoke(IM_APPROVE_PAIRING_CHANNEL, { code }),
+  rejectImPairing: (code) => ipcRenderer.invoke(IM_REJECT_PAIRING_CHANNEL, { code }),
+  removeImAllowlistUser: (channel, senderId) => ipcRenderer.invoke(IM_REMOVE_ALLOWLIST_CHANNEL, { channel, senderId }),
+  onImState: (listener) => listen<ImStatusResponse>(IM_STATE_EVENT_CHANNEL, listener),
 }
 
 contextBridge.exposeInMainWorld('api', api)

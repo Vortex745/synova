@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, rmSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { AppDb } from '../db/client.ts'
@@ -26,6 +26,7 @@ import {
   listPassages,
   replaceDocPassages,
   updateImport,
+  type RagDocScope,
   type RagDocStatus,
 } from './store.ts'
 import type { ParseResult } from './pymupdf.ts'
@@ -78,6 +79,13 @@ export interface ImportQueueResolvedModels {
   decision?: { client: SiliconFlowClient; model: string }
 }
 
+export interface EnqueueImportOptions {
+  sessionId?: string
+  scope?: RagDocScope
+}
+
+const CANCELLED_JOBS_CAP = 64
+
 export function createImportQueue(deps: {
   db: AppDb
   client: SiliconFlowClient
@@ -85,9 +93,19 @@ export function createImportQueue(deps: {
   onEvent: (event: RagImportEvent) => void
   workRoot: string
   resolveModels?: () => ImportQueueResolvedModels
-}): { enqueue(filePath: string, sessionId?: string): string } {
+}): { enqueue(filePath: string, options?: string | EnqueueImportOptions): string; cancel(jobId: string): void } {
   const { db, client, parsePdf, onEvent, workRoot, resolveModels } = deps
   let chain: Promise<void> = Promise.resolve()
+  const cancelledJobIds = new Set<string>()
+
+  const rememberCancelled = (jobId: string): void => {
+    if (!jobId) return
+    cancelledJobIds.add(jobId)
+    if (cancelledJobIds.size > CANCELLED_JOBS_CAP) {
+      const oldest = cancelledJobIds.values().next().value
+      if (oldest !== undefined) cancelledJobIds.delete(oldest)
+    }
+  }
 
   const emit = (
     jobId: string,
@@ -103,15 +121,34 @@ export function createImportQueue(deps: {
     })
   }
 
-  const beginStage = (jobId: string, fileName: string, sessionId: string | undefined, stage: string): void => {
-    updateImport(db, jobId, { status: 'running', stage })
-    ragLog.debug('import stage', { jobId, sessionId, fileName, stage })
+  const beginStage = (
+    jobId: string,
+    fileName: string,
+    sessionId: string | undefined,
+    scope: RagDocScope,
+    stage: string
+  ): void => {
+    if (scope === 'knowledge') {
+      updateImport(db, jobId, { status: 'running', stage })
+    }
+    ragLog.debug('import stage', { jobId, sessionId, scope, fileName, stage })
     emit(jobId, fileName, sessionId, { stage })
   }
 
-  const runJob = async (jobId: string, filePath: string, sessionId: string | undefined): Promise<void> => {
+  const runJob = async (
+    jobId: string,
+    filePath: string,
+    sessionId: string | undefined,
+    scope: RagDocScope
+  ): Promise<void> => {
     const fileName = basename(filePath.replace(/\\/g, '/'))
     const startedAt = Date.now()
+    const jobWorkDir = join(workRoot, jobId)
+    const isTemporary = scope === 'temporary'
+    if (isTemporary && cancelledJobIds.has(jobId)) {
+      ragLog.info('temporary import cancelled before start', { jobId, sessionId, fileName })
+      return
+    }
     const resolvedModels = resolveModels?.()
     const ocrClient = resolvedModels?.ocr.client ?? client
     const ocrModel = resolvedModels?.ocr.model ?? MODEL_OCR
@@ -120,12 +157,14 @@ export function createImportQueue(deps: {
     const decisionClient = resolvedModels?.decision?.client ?? client
     const decisionModel = resolvedModels?.decision?.model ?? MODEL_DECISION
     try {
-      beginStage(jobId, fileName, sessionId, 'parsing')
-      const parse = await parsePdf(filePath, join(workRoot, jobId))
+      beginStage(jobId, fileName, sessionId, scope, 'parsing')
+      const parse = await parsePdf(filePath, jobWorkDir)
+      if (isTemporary && cancelledJobIds.has(jobId)) return
 
-      beginStage(jobId, fileName, sessionId, 'extracting')
+      beginStage(jobId, fileName, sessionId, scope, 'extracting')
       const pageTexts: string[] = []
       for (let i = 0; i < parse.pages.length; i++) {
+        if (isTemporary && cancelledJobIds.has(jobId)) return
         const page = parse.pages[i]
         let text = page.text
         if (text.length < OCR_MIN_TEXT_CHARS) {
@@ -149,36 +188,42 @@ export function createImportQueue(deps: {
         pageTexts.push(text)
         emit(jobId, fileName, sessionId, { stage: 'extracting', pageDone: i + 1, pageCount: parse.pageCount })
       }
+      if (isTemporary && cancelledJobIds.has(jobId)) return
 
-      beginStage(jobId, fileName, sessionId, 'chunking')
+      beginStage(jobId, fileName, sessionId, scope, 'chunking')
       const windows = splitWindows(pageTexts, WINDOW_CHARS, WINDOW_OVERLAP)
       if (windows.length === 0) throw new Error('文档没有可索引的文本')
 
-      beginStage(jobId, fileName, sessionId, 'indexing')
+      beginStage(jobId, fileName, sessionId, scope, 'indexing')
       const vectors = await embedWindows(embedClient, windows, embedModel)
       if (vectors.length !== windows.length) throw new Error('向量数量与窗口数量不一致')
+      if (isTemporary && cancelledJobIds.has(jobId)) return
 
       const combined = pageTexts.join('\n\n')
       const title = fileName.replace(/\.pdf$/i, '')
       // 摘要只给后台看，检索不再依赖它；用正文前 120 字，省一次 LLM 调用
       const summary = combined.trim().slice(0, 120) || title
 
-      beginStage(jobId, fileName, sessionId, 'judging')
-      let status: RagDocStatus
-      let formatIssues: string | null
-      try {
-        const answers = await decisionClient.systemOne({
-          model: decisionModel,
-          state: { title, summary, excerpt: combined.slice(0, JUDGE_EXCERPT_CHARS) },
-          questions: JUDGE_QUESTIONS,
-        })
-        const issues = Object.keys(JUDGE_QUESTIONS).filter((q) => readNoul(answers[q]) < 0.5)
-        status = issues.length > 0 ? 'needs-review' : 'ok'
-        formatIssues = issues.length > 0 ? JSON.stringify(issues) : null
-      } catch {
-        status = 'unverified'
-        formatIssues = null
+      let status: RagDocStatus = 'ok'
+      let formatIssues: string | null = null
+      if (!isTemporary) {
+        beginStage(jobId, fileName, sessionId, scope, 'judging')
+        try {
+          const answers = await decisionClient.systemOne({
+            model: decisionModel,
+            state: { title, summary, excerpt: combined.slice(0, JUDGE_EXCERPT_CHARS) },
+            questions: JUDGE_QUESTIONS,
+          })
+          const issues = Object.keys(JUDGE_QUESTIONS).filter((q) => readNoul(answers[q]) < 0.5)
+          status = issues.length > 0 ? 'needs-review' : 'ok'
+          formatIssues = issues.length > 0 ? JSON.stringify(issues) : null
+        } catch {
+          status = 'unverified'
+          formatIssues = null
+        }
       }
+
+      if (isTemporary && cancelledJobIds.has(jobId)) return
 
       const docId = randomUUID()
       insertDocBundle(
@@ -193,16 +238,21 @@ export function createImportQueue(deps: {
           formatIssues,
           chunkCount: windows.length,
           chunkVersion: RAW_CHUNK_VERSION,
+          scope,
+          sessionId: sessionId ?? null,
           createdAt: new Date().toISOString(),
         },
         windows,
         vectors,
         embedModel
       )
-      updateImport(db, jobId, { status: 'done', stage: 'done', docId, finishedAt: new Date().toISOString() })
+      if (!isTemporary) {
+        updateImport(db, jobId, { status: 'done', stage: 'done', docId, finishedAt: new Date().toISOString() })
+      }
       ragLog.info('import done', {
         jobId,
         sessionId,
+        scope,
         docId,
         fileName,
         pageCount: parse.pageCount,
@@ -212,28 +262,46 @@ export function createImportQueue(deps: {
       })
       emit(jobId, fileName, sessionId, { stage: 'done', docId, pageCount: parse.pageCount, status })
     } catch (err) {
+      if (isTemporary && cancelledJobIds.has(jobId)) return
       const message = err instanceof Error ? err.message : String(err)
-      updateImport(db, jobId, { status: 'failed', stage: 'failed', message, finishedAt: new Date().toISOString() })
+      if (!isTemporary) {
+        updateImport(db, jobId, { status: 'failed', stage: 'failed', message, finishedAt: new Date().toISOString() })
+      }
       ragLog.error('import failed', {
         jobId,
         sessionId,
+        scope,
         fileName,
         error: message,
         elapsedMs: Date.now() - startedAt,
       })
       emit(jobId, fileName, sessionId, { stage: 'failed', message })
+    } finally {
+      try {
+        rmSync(jobWorkDir, { recursive: true, force: true })
+      } catch {
+        // 清理渲染临时目录失败不影响主流程
+      }
     }
   }
 
   return {
     // 单飞队列：任务链在上一任务完全落账后才开始，绝不交叠；任何异常都在任务内消化，链不死
-    enqueue(filePath: string, sessionId?: string): string {
+    enqueue(filePath: string, options?: string | EnqueueImportOptions): string {
+      const normalized: EnqueueImportOptions = typeof options === 'string' ? { sessionId: options } : (options ?? {})
+      const sessionId = normalized.sessionId
+      const scope: RagDocScope = normalized.scope ?? 'knowledge'
       const jobId = randomUUID()
       const fileName = basename(filePath.replace(/\\/g, '/'))
-      insertImport(db, jobId, filePath, sessionId)
-      ragLog.info('import enqueued', { jobId, sessionId, fileName })
-      chain = chain.then(() => runJob(jobId, filePath, sessionId)).catch(() => {})
+      if (scope === 'knowledge') {
+        insertImport(db, jobId, filePath, sessionId)
+      }
+      ragLog.info('import enqueued', { jobId, sessionId, scope, fileName })
+      chain = chain.then(() => runJob(jobId, filePath, sessionId, scope)).catch(() => {})
       return jobId
+    },
+    cancel(jobId: string): void {
+      rememberCancelled(jobId)
     },
   }
 }

@@ -295,7 +295,13 @@ export const useKnowledgeUploadStore = create<KnowledgeUploadState>((set, get) =
     },
     removeItem: (sessionId, jobId) => {
       const sessionKey = resolveSessionKey(sessionId)
+      const target = (get().uploadsBySessionId[sessionKey] ?? []).find((item) => item.jobId === jobId)
       rememberDismissed(jobId)
+      if (jobId && !jobId.startsWith('failed-')) {
+        void window.api
+          .discardTemporaryPdf?.({ jobId, ...(target?.docId ? { docId: target.docId } : {}) })
+          ?.catch(() => {})
+      }
       set((state) => {
         const list = state.uploadsBySessionId[sessionKey]
         if (!list) return state
@@ -366,13 +372,18 @@ export const useKnowledgeUploadStore = create<KnowledgeUploadState>((set, get) =
       })
     },
     clearSession: (sessionId) => {
-      set((state) => {
-        const list = state.uploadsBySessionId[sessionId]
-        if (list) {
-          for (const item of list) {
-            if (item.status === 'uploading') rememberDismissed(item.jobId)
+      const list = get().uploadsBySessionId[sessionId]
+      if (list) {
+        for (const item of list) {
+          rememberDismissed(item.jobId)
+          if (item.jobId && !item.jobId.startsWith('failed-')) {
+            void window.api
+              .discardTemporaryPdf?.({ jobId: item.jobId, ...(item.docId ? { docId: item.docId } : {}) })
+              ?.catch(() => {})
           }
         }
+      }
+      set((state) => {
         const nextUploads = { ...state.uploadsBySessionId }
         delete nextUploads[sessionId]
         const nextErrors = { ...state.validationErrorBySessionId }
@@ -387,7 +398,13 @@ export const useKnowledgeUploadStore = create<KnowledgeUploadState>((set, get) =
       }))
     },
     applyImportEvent: (event) => {
-      if (!event.jobId || dismissedJobIds.has(event.jobId)) return
+      if (!event.jobId) return
+      if (dismissedJobIds.has(event.jobId)) {
+        if (event.stage === 'done' && event.docId) {
+          void window.api.discardTemporaryPdf?.({ jobId: event.jobId, docId: event.docId })?.catch(() => {})
+        }
+        return
+      }
       const state = get()
 
       // 先在已有会话列表里按 jobId 精确匹配；若事件早于 invoke 返回，按 event.sessionId 落位或暂存

@@ -24,7 +24,17 @@ import { createImportQueue, rechunkLegacyDocs } from './importer.ts'
 import type { ParseResult } from './pymupdf.ts'
 import { retrieveWithMeta } from './retrieval.ts'
 import { createRagClientFromSettings } from './siliconflow.ts'
-import { deleteDoc, getDoc, listDocs, listImports, listPassages, type RagDoc } from './store.ts'
+import {
+  deleteDoc,
+  deleteTemporaryDoc,
+  deleteTemporaryDocsBySession,
+  getDoc,
+  listDocs,
+  listImports,
+  listPassages,
+  pruneOrphanTemporaryDocs,
+  type RagDoc,
+} from './store.ts'
 
 // 后台治理与观测业务服务：与 Electron 无关（不 import electron），供本地 HTTP 后台、桌面上传 IPC 与测试调用
 export interface AdminRagService {
@@ -33,6 +43,9 @@ export interface AdminRagService {
   getDocPassages(docId: string): RagGetPassagesResponse | null
   listImports(): RagImportRecord[]
   enqueueImport(filePath: string, sessionId?: string): string
+  enqueueTemporaryPdf(filePath: string, sessionId?: string): string
+  discardTemporaryPdf(params: { jobId?: string; docId?: string }): void
+  removeTemporaryDocsBySession(sessionId: string): number
   removeDoc(docId: string): void
   searchTest(query: string, options?: RagSearchTestOptions): Promise<RagSearchTestResponse>
   listTasks(): AdminTaskRecord[]
@@ -139,6 +152,37 @@ const LEVEL_RANK: Record<string, number> = {
   error: 40,
 }
 
+function collectActiveSessionIds(agentDir: string): Set<string> {
+  const ids = new Set<string>()
+  if (!existsSync(agentDir)) return ids
+  for (const name of readdirSync(agentDir)) {
+    if (!name.endsWith('.jsonl')) continue
+    const filePath = join(agentDir, name)
+    try {
+      const fd = openSync(filePath, 'r')
+      try {
+        const buf = Buffer.allocUnsafe(512)
+        const bytes = readSync(fd, buf, 0, buf.length, 0)
+        const firstLine = buf.toString('utf8', 0, bytes).split('\n')[0]?.trim()
+        if (firstLine) {
+          const parsed = JSON.parse(firstLine) as { type?: string; id?: unknown }
+          if (parsed.type === 'session' && typeof parsed.id === 'string' && parsed.id.trim()) {
+            ids.add(parsed.id.trim())
+            continue
+          }
+        }
+      } finally {
+        closeSync(fd)
+      }
+    } catch {
+      // 回落按文件名后缀提取
+    }
+    const suffixMatch = /_([^_]+)\.jsonl$/.exec(name)
+    if (suffixMatch?.[1]) ids.add(suffixMatch[1])
+  }
+  return ids
+}
+
 export function createRagService(deps: {
   db: AppDb
   workRoot: string
@@ -149,6 +193,9 @@ export function createRagService(deps: {
   const { db, workRoot, parsePdf, agentDir, logFilePath = '' } = deps
   // 老库升级：已存原文直接重新切窗，不依赖原始 PDF；向量由检索时懒回填
   rechunkLegacyDocs(db)
+  if (agentDir) {
+    pruneOrphanTemporaryDocs(db, collectActiveSessionIds(agentDir))
+  }
 
   const client = createRagClientFromSettings(db)
   const listeners = new Set<(event: RagImportEvent) => void>()
@@ -201,7 +248,7 @@ export function createRagService(deps: {
     listDocs: () => listDocs(db).map(mapDocInfo),
     getDocPassages: (docId) => {
       const doc = getDoc(db, docId)
-      if (!doc) return null
+      if (!doc || doc.scope !== 'knowledge') return null
       return {
         doc: mapDocInfo(doc),
         passages: listPassages(db, docId),
@@ -218,7 +265,13 @@ export function createRagService(deps: {
         createdAt: row.createdAt,
         finishedAt: row.finishedAt,
       })),
-    enqueueImport: (filePath, sessionId) => queue.enqueue(filePath, sessionId),
+    enqueueImport: (filePath, sessionId) => queue.enqueue(filePath, { sessionId, scope: 'knowledge' }),
+    enqueueTemporaryPdf: (filePath, sessionId) => queue.enqueue(filePath, { sessionId, scope: 'temporary' }),
+    discardTemporaryPdf: ({ jobId, docId }) => {
+      if (jobId) queue.cancel(jobId)
+      if (docId) deleteTemporaryDoc(db, docId)
+    },
+    removeTemporaryDocsBySession: (sessionId) => deleteTemporaryDocsBySession(db, sessionId),
     removeDoc: (docId) => deleteDoc(db, docId),
     searchTest: async (query, options) => {
       const started = Date.now()

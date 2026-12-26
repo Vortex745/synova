@@ -22,7 +22,8 @@ export function ApprovalCard({
   if (approval.status !== 'pending') {
     const isApproved = approval.status === 'approved'
     const isAborted = approval.status === 'aborted'
-    const statusText = isApproved ? '已允许' : isAborted ? '已中止' : '已拒绝'
+    const isTimedOut = approval.status === 'timed_out'
+    const statusText = isApproved ? '已允许' : isAborted ? '已中止' : isTimedOut ? '已超时拒绝' : '已拒绝'
     return (
       <div
         data-test="approval-card"

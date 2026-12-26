@@ -19,6 +19,7 @@ import {
   modelDetectRequestSchema,
   modelSlotInputSchema,
   parseIpcRequest,
+  ragDiscardTempRequestSchema,
   ragImportFileRequestSchema,
   ragSearchTestRequestSchema,
 } from './ipc-schemas.ts'
@@ -69,12 +70,18 @@ test('search query is trimmed, blank queries are rejected, and workbench options
   assert.throws(() => parseIpcRequest(ragSearchTestRequestSchema, 'rag:search-test', { query: '问题', topK: 99 }))
 })
 
-test('rag import file request trims path and rejects blank values', () => {
+test('rag import file and discard temp requests trim and reject blank values', () => {
   assert.deepEqual(parseIpcRequest(ragImportFileRequestSchema, 'rag:import-file', { filePath: '  /tmp/a.pdf  ' }), {
     filePath: '/tmp/a.pdf',
   })
   assert.throws(() => parseIpcRequest(ragImportFileRequestSchema, 'rag:import-file', { filePath: '   ' }))
   assert.throws(() => parseIpcRequest(ragImportFileRequestSchema, 'rag:import-file', {}))
+
+  assert.deepEqual(
+    parseIpcRequest(ragDiscardTempRequestSchema, 'rag:discard-temp', { jobId: '  job-1  ', docId: '  doc-1  ' }),
+    { jobId: 'job-1', docId: 'doc-1' }
+  )
+  assert.throws(() => parseIpcRequest(ragDiscardTempRequestSchema, 'rag:discard-temp', { jobId: '   ' }))
 })
 
 test('memory read topic request trims name and rejects blank or non-string payloads', () => {
@@ -92,6 +99,15 @@ test('chat:send allows empty text when imageIds or textFiles are provided, and r
     () => parseIpcRequest(chatSendRequestSchema, 'chat:send', { text: '', imageIds: [], textFiles: [] }),
     /invalid chat:send request/
   )
+
+  const withPdf = parseIpcRequest(chatSendRequestSchema, 'chat:send', {
+    text: '',
+    attachments: [{ docId: 'doc-1', fileName: 'temp.pdf', pageCount: 3 }],
+  })
+  assert.deepEqual(withPdf, {
+    text: '',
+    attachments: [{ docId: 'doc-1', fileName: 'temp.pdf', pageCount: 3 }],
+  })
 
   const withImage = parseIpcRequest(chatSendRequestSchema, 'chat:send', {
     text: '',

@@ -691,20 +691,20 @@ function createResumeTaskTool(onResumeTask: OnResumeTask | undefined) {
   })
 }
 
-// search_knowledge：检索导入的知识库，把编号片段交回模型作答；检索失败以 isError 结果返回，不抛给 UI
+// search_knowledge：检索本地知识库或当前会话临时上传的 PDF，把编号片段交回模型作答；检索失败以 isError 结果返回，不抛给 UI
 function createSearchKnowledgeTool(onSearchKnowledge: OnSearchKnowledge | undefined) {
   return defineTool({
     name: 'search_knowledge',
     label: '知识检索',
     description:
-      '检索已导入的知识库，返回与查询相关的编号片段（含文档标题与段落标题）。回答需要资料支撑时先调用它；若当前会话附带了特定 PDF 文档，可传 docId 限定优先检索该文档。',
-    promptSnippet: '检索已导入的知识库文档片段',
+      '检索已导入的知识库或当前会话临时上传的 PDF，返回与查询相关的编号片段（含文档标题与段落标题）。回答需要资料支撑时先调用它；若当前会话附带了临时 PDF 文档，请传 docId 限定检索该临时文档。',
+    promptSnippet: '检索知识库或当前会话临时 PDF 文档片段',
     promptGuidelines: [
-      '需要本地知识库支撑时先调用 search_knowledge；消息附带 <attached_pdf> 标记且询问该文档时，优先传入对应 docId 检索。',
+      '需要本地知识库支撑时先调用 search_knowledge；消息附带 <attached_pdf> 临时 PDF 标记且询问该文档时，优先传入对应 docId 检索。',
     ],
     parameters: Type.Object({
       query: Type.String({ description: '要检索的问题或关键词' }),
-      docId: Type.Optional(Type.String({ description: '可选：限定只检索指定 docId 的已导入文档' })),
+      docId: Type.Optional(Type.String({ description: '可选：限定只检索指定 docId 的文档（用于当前会话临时 PDF）' })),
     }),
     execute: async (_toolCallId, params) => {
       if (!onSearchKnowledge) {
@@ -760,7 +760,7 @@ function createMemoryWriteTool(agentDir: string, onMemoryChanged: (() => void) |
       '仅在用户明确要求记住、更新或纠正长期信息时，写入或更新专题 memory/<name>.md 并同步 MEMORY.md 目录。单文件上限 16 KB。',
     promptSnippet: '按用户明确要求写入或更新长期记忆专题文件',
     promptGuidelines: [
-      '仅在用户明确要求记住、更新或纠正长期信息时调用 memory_write，不得在普通对话中擅自写入；写入立即可落盘，长期记忆快照在下次新建或切换会话时刷新。',
+      '仅在用户明确要求记住、更新或纠正长期信息时调用 memory_write，不得在普通对话中擅自写入；输入框临时上传的 PDF 与附件内容仅限当前会话使用，不要写入长期记忆；写入立即可落盘，长期记忆快照在下次新建或切换会话时刷新。',
     ],
     parameters: Type.Object({
       name: Type.String({ description: '专题文件名（仅字母、数字、-、_，可省略 .md 后缀）' }),

@@ -100,13 +100,14 @@ import {
 import { searchKnowledgeDigest } from '../rag/retrieval.ts'
 import { validateLocalPdfPath } from '../rag/upload-ipc.ts'
 import { createLogger } from '../logger.ts'
-import { createApprovalBroker } from '../sandbox/approval-broker.ts'
+import { ensureImTables, listImBindings } from '../im/store.ts'
+import { createApprovalBroker, type ApprovalBroker } from '../sandbox/approval-broker.ts'
 import { getRagRuntimeFromSettings } from '../models/service.ts'
 
 const { app, ipcMain } = electron
 const chatLog = createLogger('chat')
 import { listTasks, recoverInterruptedTasks } from '../tasks/store.ts'
-import { createTaskDispatcher } from '../tasks/dispatcher.ts'
+import { createTaskDispatcher, type TaskDispatcher } from '../tasks/dispatcher.ts'
 import {
   classifyLocalFilePath,
   createImageStageStore,
@@ -114,7 +115,8 @@ import {
   type ImageThumbnailResult,
 } from './attachments.ts'
 import { errorMessageOf, extractUserMetaBlocks, formatAttachmentBlocks, formatTextFileBlocks } from './pi-shared.ts'
-import { createRouter, type Router, type ThinkingStatus } from './router.ts'
+import type { Router, ThinkingStatus } from './router.ts'
+import { createSessionHub, type SessionHub } from './session-hub.ts'
 import { createRouterSlot } from './router-slot.ts'
 import { createAcpBreaker } from './acp-extension.ts'
 import { compileMessageUiBlocks, createUiBlockTracker } from './ui-compiler.ts'
@@ -309,6 +311,8 @@ export interface ChatMemoryHooks {
 
 export interface ChatIpcExtras {
   enqueuePdfImport?: (filePath: string, sessionId?: string) => string
+  onSessionDeletedFinalized?: (sessionId: string) => void
+  getImApprovalTimeoutMs?: () => number
 }
 
 interface PendingDeleteEntry {
@@ -326,11 +330,18 @@ export function registerChatIpc(
   extras: ChatIpcExtras = {}
 ): {
   flushToRenderer: (win: BrowserWindow) => void
+  getCurrentSessionId: () => string | undefined
   getMcpRuntimeStatus: () => McpRuntimeStatus
   notifyMcpUpdated: () => Promise<boolean>
   notifySkillsUpdated: () => Promise<boolean>
   notifyModelUpdated: () => Promise<boolean>
   flushPendingDeletes: () => void
+  getConfigRevision: () => number
+  sessionHub: SessionHub
+  approvalBroker: ApprovalBroker
+  dispatcher: TaskDispatcher
+  agentDir: string
+  db: ReturnType<typeof openDb>
 } {
   const imageStageStore = createImageStageStore({ createThumbnail: createElectronThumbnail })
   const pendingNotices: ChatNoticeEvent[] = []
@@ -345,10 +356,26 @@ export function registerChatIpc(
   const disposeRouter = (router: Router): void => {
     if (activeRouter === router) activeRouter = null
     dispatcher.attachRouter(null)
-    router.dispose()
+    sessionHub.releaseDesktopRouter(router)
   }
   // 下一次 createRouter 的会话目标（chat:new-session → new；chat:switch-session → resumeId）；getRouter 取走即清
   let nextRouterTarget: { new: true } | { resumeId: string } | null = null
+  // 会话切换/新建串行队列 + 最新生效版本号：连续快速点击切换时，中间过期意图自动跳过，
+  // 杜绝并发切换共享同一个 getRouter() 重复推多份历史，或旧会话历史在新会话 reset 后迟到。
+  let sessionOpSeq = 0
+  let sessionOpChain: Promise<void> = Promise.resolve()
+  // 记录最后一次真正推送给渲染层的会话 id：若前一次被取消的切换已在主进程建好了目标 Router
+  // 但跳过了推历史，最新一次同目标切换复用该 Router 时仍必须补推一次，防止渲染层停留在旧会话。
+  let lastPushedSessionId: string | null = null
+  const enqueueSessionTransition = (run: (seq: number) => Promise<void>): Promise<void> => {
+    const seq = ++sessionOpSeq
+    const next = sessionOpChain.then(
+      () => run(seq),
+      () => run(seq)
+    )
+    sessionOpChain = next.catch(() => {})
+    return next
+  }
   // 流式 ui 块跟踪器：onChunk 喂入 delta/done，闭合围栏立即编译推 chat:ui
   const uiTracker = createUiBlockTracker()
 
@@ -386,6 +413,11 @@ export function registerChatIpc(
       chatLog.warn('commit delete unlink failed:', err)
     }
     cleanupEmptyDir(pendingDeleteDir)
+    try {
+      extras.onSessionDeletedFinalized?.(id)
+    } catch (err) {
+      chatLog.warn('commit delete temp pdf cleanup failed:', err)
+    }
     if (sync) {
       try {
         removeMemoryMetaOffsetSync(agentDir, entry.fileName)
@@ -475,8 +507,15 @@ export function registerChatIpc(
     }
   }
 
-  // 审批事件：就绪后直推渲染层，就绪前入缓冲等 flush 补发
+  // 审批事件：仅桌面来源或当前桌面会话的审批推给渲染层，IM 独立会话由 ImGateway 订阅路由
+  const isDesktopVisibleApproval = (event: ChatApprovalRequestEvent): boolean => {
+    if (!event.source || event.source === 'desktop') return true
+    const currentId = activeRouter?.getSessionId() ?? getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined
+    return Boolean(event.sessionId && currentId && event.sessionId === currentId)
+  }
+
   const onApprovalEvent = (event: ChatApprovalRequestEvent): void => {
+    if (!isDesktopVisibleApproval(event)) return
     if (rendererLoaded) {
       sendToWindow(getWindow, CHAT_APPROVAL_EVENT_CHANNEL, event)
       return
@@ -486,7 +525,7 @@ export function registerChatIpc(
 
   const approvalBroker = createApprovalBroker(onApprovalEvent)
 
-  // 任务派发器：dispatch_task 工具的落点，负责任务落账、Worker 生命周期与结果回注
+  // 任务派发器：dispatch_task 工具的落点，按来源 sessionId 定向回注避免跨会话串台
   const dispatcher = createTaskDispatcher({
     db,
     workspaceRoot: join(app.getPath('userData'), 'workspace'),
@@ -498,12 +537,76 @@ export function registerChatIpc(
     resolveSkills: (taskDir) => loadWorkerEffectiveSkills(db, taskDir, agentDir, resolveGlobalSkillsDir()),
     getSandboxMode: () => getSandboxModeSetting(db),
     requestApproval: approvalBroker.requestApproval,
+    getImApprovalTimeoutMs: extras.getImApprovalTimeoutMs,
+    resolveRouter: (sessionId) => sessionHub.resolveRouterForSession(sessionId),
     onTaskEvent,
     onNotice,
+    getDesktopSessionId: () => activeRouter?.getSessionId(),
     onActivity: onTaskActivity,
     onSubagentStep: (event) => {
       if (rendererLoaded) sendToWindow(getWindow, CHAT_SUBAGENT_STEP_CHANNEL, event)
     },
+  })
+
+  // 多会话无头内核：统一托管桌面当前会话与 IM 独立会话（同一 .jsonl 单实例复用、并发上限 + 空闲 LRU）
+  const sessionHub = createSessionHub({
+    desktopCallbacks: {
+      onChunk,
+      onNotice,
+      onStreamEvent,
+      onThinking,
+      onCompaction,
+      onContext,
+      onCheckpoint,
+    },
+    onTurnSettled: memoryHooks.onTurnSettled,
+    getConfigRevision: () => configRevision,
+    buildRouterOptions: ({ source, sessionId, newSession, uiBlocksEnabled, callbacks, getBoundSessionId }) => ({
+      mode: agentMode,
+      // 假模型流间隔（毫秒）：离线验收需要可观测的流式窗口（停流断言），产品路径恒 0
+      fakeStreamDelayMs: Number(process.env.SUPER_AGENT_FAKE_DELAY ?? 0),
+      agentDir,
+      cwd: app.getPath('userData'),
+      sessionDir: agentDir,
+      newSession,
+      resumeSessionId: sessionId,
+      realModelId: getSetting(db, ROUTER_MODEL_KEY),
+      thinkingLevel: SDK_LEVEL_BY_TIER[getThinkingTierSetting(db)],
+      uiBlocksEnabled,
+      customSystemPrompt: getSystemPromptSetting(db),
+      resolveSkills: () => loadEnabledUserSkills(db, agentDir, resolveGlobalSkillsDir()),
+      onDispatchTask: (input) =>
+        dispatcher.handleDispatch({
+          ...input,
+          sessionId: getBoundSessionId(),
+          source,
+        }),
+      onInterruptTask: (taskId) => dispatcher.interrupt(taskId),
+      onResumeTask: (taskId) => dispatcher.resume(taskId, { source }),
+      onTaskStatus: (taskId) => listTasks(db, taskId),
+      onSearchKnowledge: (query, docId) => {
+        const runtime = getRagRuntimeFromSettings(db, agentDir)
+        const activeSessionId = getBoundSessionId()
+        return searchKnowledgeDigest(db, runtime.embedding.client, query, {
+          ...(docId ? { docId } : {}),
+          ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+          embedModel: runtime.embedding.model,
+          rerankModel: runtime.rerank.model,
+          embedClient: runtime.embedding.client,
+          rerankClient: runtime.rerank.client,
+        })
+      },
+      onChunk: callbacks.onChunk,
+      onStreamEvent: callbacks.onStreamEvent,
+      onThinking: callbacks.onThinking,
+      onNotice: callbacks.onNotice,
+      onCompaction: callbacks.onCompaction,
+      onContext: callbacks.onContext,
+      onCheckpoint: callbacks.onCheckpoint,
+      onTurnSettled: callbacks.onTurnSettled,
+      onMemoryChanged: memoryHooks.onMemoryChanged,
+      acp: acpGuard,
+    }),
   })
 
   // 启动恢复：Worker 不跨进程存活，重启时仍 running/queued 的任务（幽灵）标记 interrupted，
@@ -515,59 +618,18 @@ export function registerChatIpc(
   const createRouterPromise = async (): Promise<Router> => {
     const target = nextRouterTarget
     nextRouterTarget = null
-    // db 里记的当前会话 id 是启动恢复的真相源，不赌 continueRecent 的 mtime 序：
-    // mtime 只说明文件最近被写过（外部同步/恢复工具都可能碰它），不说明它就是用户正在用的会话
-    const isNewTarget = target !== null && 'new' in target
-    const resumeSessionId =
-      target && 'resumeId' in target
-        ? target.resumeId
-        : isNewTarget
-          ? undefined
-          : (getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined)
     const uiBlocksEnabled = getUiBlocksEnabledSetting(db)
     const customSystemPrompt = getSystemPromptSetting(db)
     const targetConfigRevision = configRevision
-    const router = await createRouter({
-      mode: agentMode,
-      // 假模型流间隔（毫秒）：离线验收需要可观测的流式窗口（停流断言），产品路径恒 0
-      fakeStreamDelayMs: Number(process.env.SUPER_AGENT_FAKE_DELAY ?? 0),
-      agentDir,
-      cwd: app.getPath('userData'),
-      sessionDir: agentDir,
-      newSession: isNewTarget,
-      resumeSessionId,
-      realModelId: getSetting(db, ROUTER_MODEL_KEY),
-      thinkingLevel: SDK_LEVEL_BY_TIER[getThinkingTierSetting(db)],
+    const router = await sessionHub.acquireDesktopRouter({
+      target,
+      defaultResumeSessionId: getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined,
       uiBlocksEnabled,
-      customSystemPrompt,
-      resolveSkills: () => loadEnabledUserSkills(db, agentDir, resolveGlobalSkillsDir()),
-      onDispatchTask: (input) => dispatcher.handleDispatch(input),
-      onInterruptTask: (taskId) => dispatcher.interrupt(taskId),
-      onResumeTask: (taskId) => dispatcher.resume(taskId),
-      onTaskStatus: (taskId) => listTasks(db, taskId),
-      onSearchKnowledge: (query, docId) => {
-        const runtime = getRagRuntimeFromSettings(db, agentDir)
-        return searchKnowledgeDigest(db, runtime.embedding.client, query, {
-          ...(docId ? { docId } : {}),
-          embedModel: runtime.embedding.model,
-          rerankModel: runtime.rerank.model,
-          embedClient: runtime.embedding.client,
-          rerankClient: runtime.rerank.client,
-        })
-      },
-      onChunk,
-      onStreamEvent,
-      onThinking,
-      onNotice,
-      onCompaction,
-      onContext,
-      onCheckpoint,
-      onTurnSettled: memoryHooks.onTurnSettled,
-      onMemoryChanged: memoryHooks.onMemoryChanged,
-      acp: acpGuard,
+      configRevision: targetConfigRevision,
     })
+    const boundSessionId = router.getSessionId()
     // 每次创建成功都落账当前会话 id：下次启动按它精确恢复，切会话/新会话后 current 标记也以它为准
-    setSetting(db, CHAT_CURRENT_SESSION_KEY, router.getSessionId())
+    setSetting(db, CHAT_CURRENT_SESSION_KEY, boundSessionId)
     routerUiBlocksEnabled = uiBlocksEnabled
     routerSystemPrompt = customSystemPrompt
     routerConfigRevision = targetConfigRevision
@@ -609,7 +671,7 @@ export function registerChatIpc(
     const { filePath } = parseIpcRequest(chatReadTextFileRequestSchema, CHAT_READ_TEXT_FILE_CHANNEL, request)
     const kind = classifyLocalFilePath(filePath)
     if (kind === 'pdf') {
-      throw new Error('PDF 文件请通过知识库附件导入，不支持作为文本文件直接读取')
+      throw new Error('PDF 文件请通过 PDF 附件上传，不支持作为文本文件直接读取')
     }
     if (kind === 'image') {
       throw new Error('图片文件请通过图片附件上传，不支持作为文本文件读取')
@@ -661,12 +723,12 @@ export function registerChatIpc(
         try {
           if (kind === 'pdf') {
             if (!extras.enqueuePdfImport) {
-              errors.push(`当前未启用 PDF 知识库导入：${fileName}`)
+              errors.push(`当前未启用 PDF 附件解析：${fileName}`)
               continue
             }
             validateLocalPdfPath(filePath)
-            const jobId = extras.enqueuePdfImport(filePath, sessionId)
-            items.push({ kind: 'pdf', jobId, fileName, ...(sessionId ? { sessionId } : {}) })
+            const jobId = extras.enqueuePdfImport(filePath, effectiveSessionId)
+            items.push({ kind: 'pdf', jobId, fileName, sessionId: effectiveSessionId })
           } else if (kind === 'image') {
             if (!supportsImage) {
               errors.push(
@@ -739,7 +801,7 @@ export function registerChatIpc(
       uiBlocksEnabled: getUiBlocksEnabledSetting(db),
       sendShortcut: getSendShortcutSetting(db),
       sandboxMode: getSandboxModeSetting(db),
-      pendingApprovals: approvalBroker.listPending(),
+      pendingApprovals: approvalBroker.listPending().filter(isDesktopVisibleApproval),
       systemPrompt: getSystemPromptSetting(db),
       checkpoint: null,
       inputCapabilities: DEFAULT_CHAT_INPUT_CAPABILITIES,
@@ -831,69 +893,100 @@ export function registerChatIpc(
     }
   )
 
-  // 新会话：重建 Router 并强制下一次创建走 SessionManager.create（旧会话文件保留在磁盘，此后 continueRecent 只会挑到最新这个）
+  // 新会话：串行化重建 Router 并强制下一次创建走 SessionManager.create（旧会话文件保留在磁盘，此后 continueRecent 只会挑到最新这个）
   ipcMain.handle(CHAT_NEW_SESSION_CHANNEL, async (): Promise<void> => {
-    nextRouterTarget = { new: true }
-    uiTracker.reset()
-    const captured = routerSlot.current()
-    const current = await captured?.catch(() => undefined)
-    const oldSessionId = current?.getSessionId() ?? getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined
-    if (oldSessionId) imageStageStore.clearSession(oldSessionId)
-    if (current) routerSlot.release(captured, current, disposeRouter)
-    const nextRouter = await getRouter()
-    memoryHooks.onSessionBoundary?.()
-    sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, { sessionId: nextRouter.getSessionId(), messages: [], reset: true })
-    void getRouter().then((router) => {
-      sendToWindow(getWindow, CHAT_CONTEXT_CHANNEL, router.getContextStatus())
-      sendToWindow(getWindow, CHAT_CHECKPOINT_CHANNEL, { checkpoint: router.getCheckpoint() })
+    await enqueueSessionTransition(async (seq) => {
+      if (seq !== sessionOpSeq) return
+      const captured = routerSlot.current()
+      const current = await captured?.catch(() => undefined)
+      if (seq !== sessionOpSeq) return
+      nextRouterTarget = { new: true }
+      uiTracker.reset()
+      const oldSessionId = current?.getSessionId() ?? getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined
+      if (oldSessionId) imageStageStore.clearSession(oldSessionId)
+      if (current) routerSlot.release(captured, current, disposeRouter)
+      const nextRouter = await getRouter()
+      memoryHooks.onSessionBoundary?.()
+      if (seq !== sessionOpSeq) return
+      const nextSessionId = nextRouter.getSessionId()
+      lastPushedSessionId = nextSessionId
+      sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, { sessionId: nextSessionId, messages: [], reset: true })
+      sendToWindow(getWindow, CHAT_CONTEXT_CHANNEL, nextRouter.getContextStatus())
+      sendToWindow(getWindow, CHAT_CHECKPOINT_CHANNEL, { checkpoint: nextRouter.getCheckpoint() })
     })
   })
 
-  // 会话列表：SessionManager.list 读本地 jsonl 头（快），modified 降序；current 按 db 键比对
+  // 会话列表：SessionManager.list 读本地 jsonl 头（快），modified 降序；current 按 db 键比对，附带 IM 来源通道标记
   ipcMain.handle(CHAT_LIST_SESSIONS_CHANNEL, async (): Promise<ChatListSessionsResponse> => {
     const sessions = await SessionManager.list(app.getPath('userData'), agentDir)
     const currentId = getSetting(db, CHAT_CURRENT_SESSION_KEY)
-    const summaries = sessions.map((session) => ({
-      id: session.id,
-      title: deriveSessionTitle(session),
-      messageCount: session.messageCount,
-      modified: session.modified.toISOString(),
-      current: session.id === currentId,
-    }))
+    const imChannelBySession = new Map<string, 'wechat' | 'qq'>()
+    try {
+      ensureImTables(db)
+      for (const binding of listImBindings(db)) {
+        imChannelBySession.set(binding.sessionId, binding.channel)
+      }
+    } catch {
+      // 忽略异常，回落为无通道标记
+    }
+    const summaries = sessions.map((session) => {
+      const channel = imChannelBySession.get(session.id)
+      return {
+        id: session.id,
+        title: deriveSessionTitle(session),
+        messageCount: session.messageCount,
+        modified: session.modified.toISOString(),
+        current: session.id === currentId,
+        ...(channel ? { channel } : {}),
+      }
+    })
     summaries.sort((a, b) => b.modified.localeCompare(a.modified))
     return { sessions: summaries }
   })
 
   // 切换会话：dispose 前先 findById 校验（不存在的 id 不重建、不动现有 Router）；
-  // dispose 与 reset 推送序列逐字镜像 new-session，区别是 reset 清屏后还要补推目标会话的历史
+  // 串行化切换并按最新版本号跳过过期请求，reset 清屏与目标历史由同一个 switchedRouter 同步连续推出
   ipcMain.handle(CHAT_SWITCH_SESSION_CHANNEL, async (_event, request: unknown): Promise<void> => {
     const { id } = parseIpcRequest(chatSwitchSessionRequestSchema, CHAT_SWITCH_SESSION_CHANNEL, request)
-    // 切到当前会话 no-op：省一次 Router 重建
-    if (id === getSetting(db, CHAT_CURRENT_SESSION_KEY)) return
     if (!SessionManager.findById(app.getPath('userData'), id, agentDir)) {
       throw new Error(`会话不存在：${id}`)
     }
-    nextRouterTarget = { resumeId: id }
-    uiTracker.reset()
-    const captured = routerSlot.current()
-    const current = await captured?.catch(() => undefined)
-    const oldSessionId = current?.getSessionId() ?? getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined
-    if (oldSessionId) imageStageStore.clearSession(oldSessionId)
-    if (current) routerSlot.release(captured, current, disposeRouter)
-    const switchedRouter = await getRouter()
-    memoryHooks.onSessionBoundary?.()
-    sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, {
-      sessionId: switchedRouter.getSessionId(),
-      messages: [],
-      reset: true,
-    })
-    void getRouter().then((router) => {
+    await enqueueSessionTransition(async (seq) => {
+      if (seq !== sessionOpSeq) return
+      const captured = routerSlot.current()
+      const current = await captured?.catch(() => undefined)
+      if (seq !== sessionOpSeq) return
+      const currentId = current?.getSessionId() ?? getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined
+      let switchedRouter: Router
+      if (id === currentId && current) {
+        // 切到当前会话且渲染层已同步时 no-op：省一次 Router 重建；
+        // 若此前在途切换已建成该会话但因被后续点击取代而未推送渲染层，则复用现有 Router 补推一次
+        if (lastPushedSessionId === id) return
+        switchedRouter = current
+      } else if (id === currentId && lastPushedSessionId === id) {
+        return
+      } else {
+        nextRouterTarget = { resumeId: id }
+        uiTracker.reset()
+        if (currentId) imageStageStore.clearSession(currentId)
+        if (current) routerSlot.release(captured, current, disposeRouter)
+        switchedRouter = await getRouter()
+        memoryHooks.onSessionBoundary?.()
+        if (seq !== sessionOpSeq) return
+      }
+      const switchedId = switchedRouter.getSessionId()
+      lastPushedSessionId = switchedId
       sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, {
-        sessionId: router.getSessionId(),
-        messages: attachUiBlocks(router.getHistory()),
+        sessionId: switchedId,
+        messages: [],
+        reset: true,
       })
-      sendToWindow(getWindow, CHAT_CONTEXT_CHANNEL, router.getContextStatus())
-      sendToWindow(getWindow, CHAT_CHECKPOINT_CHANNEL, { checkpoint: router.getCheckpoint() })
+      sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, {
+        sessionId: switchedId,
+        messages: attachUiBlocks(switchedRouter.getHistory()),
+      })
+      sendToWindow(getWindow, CHAT_CONTEXT_CHANNEL, switchedRouter.getContextStatus())
+      sendToWindow(getWindow, CHAT_CHECKPOINT_CHANNEL, { checkpoint: switchedRouter.getCheckpoint() })
     })
   })
 
@@ -917,6 +1010,7 @@ export function registerChatIpc(
     imageStageStore.clearSession(id)
 
     if (wasCurrent) {
+      sessionOpSeq += 1
       memoryHooks.onSessionDeleted?.()
       uiTracker.reset()
       const captured = routerSlot.current()
@@ -926,6 +1020,7 @@ export function registerChatIpc(
         routerSlot.release(captured, current, disposeRouter)
       }
     }
+    await sessionHub.disposeSession(id)
 
     mkdirSync(pendingDeleteDir, { recursive: true })
     const stagedPath = join(pendingDeleteDir, fileName)
@@ -940,8 +1035,10 @@ export function registerChatIpc(
     if (wasCurrent) {
       nextRouterTarget = { new: true }
       const nextRouter = await getRouter()
+      const nextSessionId = nextRouter.getSessionId()
+      lastPushedSessionId = nextSessionId
       sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, {
-        sessionId: nextRouter.getSessionId(),
+        sessionId: nextSessionId,
         messages: [],
         reset: true,
       })
@@ -952,6 +1049,11 @@ export function registerChatIpc(
     if (undoMs === 0) {
       rmSync(stagedPath, { force: true })
       cleanupEmptyDir(pendingDeleteDir)
+      try {
+        extras.onSessionDeletedFinalized?.(id)
+      } catch (err) {
+        chatLog.warn('delete temp pdf cleanup failed:', err)
+      }
       try {
         await removeMemoryMetaOffset(agentDir, fileName)
       } catch (err) {
@@ -996,17 +1098,20 @@ export function registerChatIpc(
         const captured = routerSlot.current()
         const current = await captured?.catch(() => undefined)
         if (current && current.isIdle() && current.getHistory().length === 0) {
+          sessionOpSeq += 1
           nextRouterTarget = { resumeId: id }
           uiTracker.reset()
           routerSlot.release(captured, current, disposeRouter)
           const restoredRouter = await getRouter()
+          const restoredId = restoredRouter.getSessionId()
+          lastPushedSessionId = restoredId
           sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, {
-            sessionId: restoredRouter.getSessionId(),
+            sessionId: restoredId,
             messages: [],
             reset: true,
           })
           sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, {
-            sessionId: restoredRouter.getSessionId(),
+            sessionId: restoredId,
             messages: attachUiBlocks(restoredRouter.getHistory()),
           })
           sendToWindow(getWindow, CHAT_CONTEXT_CHANNEL, restoredRouter.getContextStatus())
@@ -1042,6 +1147,7 @@ export function registerChatIpc(
   ipcMain.handle(CHAT_ROLLBACK_CHECKPOINT_CHANNEL, async (): Promise<ChatRollbackCheckpointResponse> => {
     const router = await getRouter()
     const result = router.rollbackCheckpoint()
+    sessionOpSeq += 1
     uiTracker.reset()
     sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, { sessionId: router.getSessionId(), messages: [], reset: true })
     sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, {
@@ -1091,15 +1197,24 @@ export function registerChatIpc(
     configRevision += 1
     return rebuildIdleRouter()
   }
+  const getCurrentSessionId = (): string | undefined =>
+    activeRouter?.getSessionId() ?? getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined
   const getMcpRuntimeStatus = (): McpRuntimeStatus =>
-    activeRouter?.getMcpRuntimeStatus() ?? { activeToolNames: [], errors: {} }
+    activeRouter?.getMcpRuntimeStatus() ?? sessionHub.getDesktopMcpRuntimeStatus()
 
   return {
+    getCurrentSessionId,
     getMcpRuntimeStatus,
     notifyMcpUpdated,
     notifySkillsUpdated,
     notifyModelUpdated,
     flushPendingDeletes,
+    getConfigRevision: () => configRevision,
+    sessionHub,
+    approvalBroker,
+    dispatcher,
+    agentDir,
+    db,
     flushToRenderer: (win: BrowserWindow) => {
       // 幂等守卫：did-finish-load 可能多次触发（如页面重载），二次调用不重放 notice/task-event/history
       if (rendererLoaded) return
@@ -1116,17 +1231,20 @@ export function registerChatIpc(
       for (const event of pendingApprovalEvents.splice(0)) {
         if (!win.isDestroyed()) win.webContents.send(CHAT_APPROVAL_EVENT_CHANNEL, event)
       }
-      // 历史恢复：渲染层就绪后把恢复会话的消息一次性推给渲染层，此后新消息仍走 chat:chunk
+      // 历史恢复：渲染层就绪后把恢复会话的消息一次性推给渲染层，此后新消息仍走 chat:chunk；
+      // 若等待期间用户已切换/新建会话，则跳过本次启动历史推送避免污染新会话
+      const flushSeq = sessionOpSeq
       void getRouter()
         .then((router) => {
-          if (!win.isDestroyed()) {
-            win.webContents.send(CHAT_HISTORY_CHANNEL, {
-              sessionId: router.getSessionId(),
-              messages: attachUiBlocks(router.getHistory()),
-            })
-            win.webContents.send(CHAT_CONTEXT_CHANNEL, router.getContextStatus())
-            win.webContents.send(CHAT_CHECKPOINT_CHANNEL, { checkpoint: router.getCheckpoint() })
-          }
+          if (flushSeq !== sessionOpSeq || win.isDestroyed()) return
+          const sessionId = router.getSessionId()
+          lastPushedSessionId = sessionId
+          win.webContents.send(CHAT_HISTORY_CHANNEL, {
+            sessionId,
+            messages: attachUiBlocks(router.getHistory()),
+          })
+          win.webContents.send(CHAT_CONTEXT_CHANNEL, router.getContextStatus())
+          win.webContents.send(CHAT_CHECKPOINT_CHANNEL, { checkpoint: router.getCheckpoint() })
         })
         .catch((err) => chatLog.error('history push failed:', err))
     },

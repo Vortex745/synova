@@ -6,12 +6,16 @@ import { WIN_CONTROL_CHANNEL, WIN_SET_OVERLAY_CHANNEL, WIN_STATE_CHANNEL } from 
 import { parseIpcRequest, windowControlRequestSchema, windowSetOverlayRequestSchema } from './ipc-schemas.ts'
 import { registerChatIpc } from './chat/ipc.ts'
 import { openDb } from './db.ts'
+import { createQqAdapter } from './im/adapters/qq.ts'
+import { createImAttachmentProcessor } from './im/attachments.ts'
+import { registerImIpc, type ImRuntimeHandle } from './im/ipc.ts'
 import { createLogger, initLogger } from './logger.ts'
 import { registerMcpIpc } from './mcp/ipc.ts'
 import { registerMemoryIpc } from './memory/ipc.ts'
 import { registerModelsIpc } from './models/ipc.ts'
 import { syncConfiguredPiModels } from './models/service.ts'
 import { registerSkillsIpc } from './skills/ipc.ts'
+import { createAppTray, type AppTrayHandle } from './tray.ts'
 import { ensurePiProviderSeed } from './rag/pi-seed.ts'
 import { parsePdf } from './rag/pymupdf.ts'
 import { startAdminServer } from './rag/server.ts'
@@ -37,6 +41,9 @@ loadDotEnv()
 
 let mainWin: BrowserWindow | null = null
 let chatIpc: ReturnType<typeof registerChatIpc> | null = null
+let imRuntime: ImRuntimeHandle | null = null
+let appTray: AppTrayHandle | null = null
+let isQuitting = false
 
 const isWindows = process.platform === 'win32'
 
@@ -71,6 +78,13 @@ function createWindow(): void {
     },
   })
   mainWin = win
+
+  win.on('close', (event) => {
+    if (!isQuitting && imRuntime?.shouldMinimizeToTray()) {
+      event.preventDefault()
+      win.hide()
+    }
+  })
 
   win.on('closed', () => {
     mainWin = null
@@ -143,10 +157,16 @@ void app
         onUserMessage: () => memoryIpc?.cancelIdle(),
       },
       {
-        enqueuePdfImport: (filePath, sessionId) => ragService.enqueueImport(filePath, sessionId),
+        enqueuePdfImport: (filePath, sessionId) => ragService.enqueueTemporaryPdf(filePath, sessionId),
+        onSessionDeletedFinalized: (sessionId) => {
+          ragService.removeTemporaryDocsBySession(sessionId)
+        },
+        getImApprovalTimeoutMs: () => imRuntime?.getImApprovalTimeoutMs() ?? 5 * 60 * 1000,
       }
     )
-    registerKnowledgeUploadIpc(() => mainWin, ragService)
+    registerKnowledgeUploadIpc(() => mainWin, ragService, {
+      getCurrentSessionId: chatIpc.getCurrentSessionId,
+    })
     const adminPort = Number(process.env.SYNOVA_ADMIN_PORT ?? ADMIN_PORT_DEFAULT)
     startAdminServer({
       service: ragService,
@@ -174,6 +194,36 @@ void app
       agentDir,
       onChatModelUpdated: chatIpc.notifyModelUpdated,
     })
+    appTray = createAppTray({
+      onShowWindow: () => {
+        if (mainWin && !mainWin.isDestroyed()) {
+          if (mainWin.isMinimized()) mainWin.restore()
+          mainWin.show()
+          mainWin.focus()
+        } else {
+          createWindow()
+        }
+      },
+      onQuit: () => {
+        isQuitting = true
+        app.quit()
+      },
+    })
+    imRuntime = registerImIpc({
+      getWindow: () => mainWin,
+      db,
+      sessionHub: chatIpc.sessionHub,
+      approvalBroker: chatIpc.approvalBroker,
+      dispatcher: chatIpc.dispatcher,
+      getConfigRevision: chatIpc.getConfigRevision,
+      qqAdapter: createQqAdapter(),
+      processAttachments: createImAttachmentProcessor({
+        tempRoot: join(userData, 'im-tmp'),
+        sessionHub: chatIpc.sessionHub,
+        ragService,
+      }),
+      onTrayStateChanged: (summary) => appTray?.updateStatus(summary),
+    })
     ipcMain.handle(WIN_SET_OVERLAY_CHANNEL, (_event, request: unknown) => {
       parseIpcRequest(windowSetOverlayRequestSchema, WIN_SET_OVERLAY_CHANNEL, request)
     })
@@ -200,9 +250,14 @@ void app
   .catch((err) => mainLog.error('app startup failed:', err))
 
 app.on('before-quit', () => {
+  isQuitting = true
   chatIpc?.flushPendingDeletes()
+  void imRuntime?.stopAll().catch(() => {})
+  chatIpc?.sessionHub.disposeAll()
+  appTray?.destroy()
 })
 
 app.on('window-all-closed', () => {
+  if (!isQuitting && imRuntime?.shouldMinimizeToTray()) return
   if (process.platform !== 'darwin') app.quit()
 })

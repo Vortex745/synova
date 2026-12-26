@@ -71,4 +71,72 @@ describe('approval broker', () => {
     expect(events.at(-1)?.status).toBe('aborted')
     expect(broker.listPending()).toHaveLength(0)
   })
+
+  it('auto-denies with timed_out when timeoutMs expires', async () => {
+    const events: ChatApprovalRequestEvent[] = []
+    const broker = createApprovalBroker((event) => events.push(event))
+
+    const p = broker.requestApproval({
+      taskId: 't-timeout',
+      taskTitle: '超时任务',
+      toolName: 'bash',
+      risk: 'high',
+      summary: '外部写入',
+      commandOrPath: 'echo x > ../a.txt',
+      reason: '越界写入',
+      sessionId: 'sess-im-1',
+      source: 'wechat',
+      timeoutMs: 30,
+    })
+
+    expect(events[0]?.shortCode).toBe('A1')
+    expect(events[0]?.source).toBe('wechat')
+    expect(events[0]?.expiresAt).toBeTruthy()
+    await expect(p).resolves.toBe('deny')
+    expect(events.at(-1)?.status).toBe('timed_out')
+    expect(broker.listPending('sess-im-1')).toHaveLength(0)
+  })
+
+  it('resolves by session unambiguously or requires shortCode when multiple pending', async () => {
+    const subEvents: ChatApprovalRequestEvent[] = []
+    const broker = createApprovalBroker()
+    const unsubscribe = broker.subscribe((event) => subEvents.push(event))
+
+    const p1 = broker.requestApproval({
+      taskId: 't-a',
+      taskTitle: '任务 A',
+      toolName: 'bash',
+      risk: 'high',
+      summary: '操作 A',
+      commandOrPath: 'rm ../a',
+      reason: '高危',
+      sessionId: 'sess-1',
+      source: 'wechat',
+    })
+    const p2 = broker.requestApproval({
+      taskId: 't-b',
+      taskTitle: '任务 B',
+      toolName: 'bash',
+      risk: 'high',
+      summary: '操作 B',
+      commandOrPath: 'rm ../b',
+      reason: '高危',
+      sessionId: 'sess-1',
+      source: 'wechat',
+    })
+
+    const ambiguous = broker.resolveBySession('sess-1', 'allow')
+    expect(ambiguous.kind).toBe('ambiguous')
+
+    const byCode = broker.resolveBySession('sess-1', 'allow', '#a1')
+    expect(byCode.kind).toBe('resolved')
+    await expect(p1).resolves.toBe('allow')
+
+    // 仅剩一条待审批时无需编号即可直接拒绝
+    const single = broker.resolveBySession('sess-1', 'deny')
+    expect(single.kind).toBe('resolved')
+    await expect(p2).resolves.toBe('deny')
+    expect(subEvents.length).toBeGreaterThanOrEqual(4)
+    unsubscribe()
+  })
 })

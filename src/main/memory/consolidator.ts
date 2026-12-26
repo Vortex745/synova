@@ -2,7 +2,13 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, s
 import { join } from 'node:path'
 import type { MemoryTopicSummary } from '../../shared/protocol.ts'
 import type { ChatCompleteRequest } from '../rag/siliconflow.ts'
-import { escapeXmlContent, textOf, unwrapUserMessageTexts } from '../chat/pi-shared.ts'
+import {
+  escapeXmlContent,
+  extractUserMetaBlocks,
+  parseEnvelope,
+  textOf,
+  unwrapUserMessageTexts,
+} from '../chat/pi-shared.ts'
 import {
   MEMORY_FILE_NAME,
   MEMORY_TOPICS_DIR,
@@ -146,7 +152,7 @@ const CONSOLIDATION_SYSTEM_PROMPT = `你是长期记忆整理器。输入用 XML
 
 核心边界（严格遵守）：
 1. MEMORY.md 会作为冻结快照注入未来每个会话，因此只保留「跨所有任务都长期成立」的全局事实：用户身份/角色、稳定环境与工具链事实、反复确认的长期工作约定。
-2. 严禁写入单次任务过程、临时排障状态、闲聊、一次性问答、探索性头脑风暴，以及未经用户采纳的助手单方建议或排序。
+2. 严禁写入单次任务过程、临时排障状态、临时上传的 PDF 或附件文档内容/摘要、闲聊、一次性问答、探索性头脑风暴，以及未经用户采纳的助手单方建议或排序。
 3. 信息权重：以用户明确陈述、反复纠偏和已验证工具结果为主；助手发言仅作辅助背景，不要把助手提议写成既定事实。
 4. 篇幅控制：使用简洁 Markdown 列表与 ## 小节，总长目标不超过 1800 字符（约 50 行）。新结论推翻旧结论时直接删除旧表述，过期或低价值条目主动裁剪。
 5. 无信号门控：若 <new_transcript> 没有新增跨任务长期有效信息，且 <existing_memory> 无需清理或压缩，仅输出 ${CONSOLIDATION_NO_CHANGE}（不要附带其他文字）。
@@ -183,32 +189,78 @@ function buildMessages(
   ]
 }
 
-// jsonl 行 → "用户：…/助手：…/工具结果：…/工具报错：…" 摘录。防御式解析：坏行跳过不炸
+function userMessageHasTempPdf(rawText: string): boolean {
+  const envelope = parseEnvelope(rawText)
+  if (envelope) {
+    return envelope.userTexts.some((part) => extractUserMetaBlocks(part.trim()).attachments.length > 0)
+  }
+  return extractUserMetaBlocks(rawText.trim()).attachments.length > 0
+}
+
+function recordKnowledgeToolCalls(content: unknown, knowledgeToolCallIds: Set<string>): boolean {
+  if (!Array.isArray(content)) return false
+  let hasScopedDocId = false
+  for (const item of content) {
+    if (typeof item !== 'object' || item === null) continue
+    const block = item as { type?: unknown; id?: unknown; name?: unknown; arguments?: unknown }
+    if (block.type !== 'toolCall' || block.name !== 'search_knowledge') continue
+    if (typeof block.id === 'string' && block.id) {
+      knowledgeToolCallIds.add(block.id)
+    }
+    if (typeof block.arguments === 'object' && block.arguments !== null) {
+      const docId = (block.arguments as { docId?: unknown }).docId
+      if (typeof docId === 'string' && docId.trim().length > 0) {
+        hasScopedDocId = true
+      }
+    }
+  }
+  return hasScopedDocId
+}
+
+// jsonl 行 → "用户：…/助手：…/工具结果：…/工具报错：…" 摘录。防御式解析：坏行跳过不炸。
+// 临时上传 PDF 相关的 <attached_pdf>、search_knowledge 检索结果以及该轮助手文档摘要均不进入长期记忆整理。
 function extractTranscriptText(raw: string): string {
   const lines: string[] = []
+  const knowledgeToolCallIds = new Set<string>()
+  let turnHasTempPdf = false
+  let turnReadScopedDoc = false
+
   for (const line of raw.split('\n')) {
     const trimmed = line.trim()
     if (!trimmed) continue
-    let entry: { type?: string; message?: { role?: string; content?: unknown; isError?: boolean } }
+    let entry: {
+      type?: string
+      message?: { role?: string; content?: unknown; isError?: boolean; toolName?: string; toolCallId?: string }
+    }
     try {
       entry = JSON.parse(trimmed)
     } catch {
       continue
     }
     if (entry?.type !== 'message') continue
-    const { role, content, isError } = entry.message ?? {}
+    const { role, content, isError, toolName, toolCallId } = entry.message ?? {}
     if (role === 'user') {
-      for (const part of unwrapUserMessageTexts(textOf({ role, content }))) {
+      const rawText = textOf({ role, content })
+      turnHasTempPdf = userMessageHasTempPdf(rawText)
+      turnReadScopedDoc = false
+      for (const part of unwrapUserMessageTexts(rawText)) {
         lines.push(`用户：${part}`)
       }
       continue
     }
     if (role === 'assistant') {
+      if (recordKnowledgeToolCalls(content, knowledgeToolCallIds)) {
+        turnReadScopedDoc = true
+      }
+      if (turnHasTempPdf || turnReadScopedDoc) continue
       const text = textOf({ role, content }).trim()
       if (text) lines.push(`助手：${text}`)
       continue
     }
     if (role === 'toolResult') {
+      if (toolName === 'search_knowledge' || (typeof toolCallId === 'string' && knowledgeToolCallIds.has(toolCallId))) {
+        continue
+      }
       const excerpt = textOf({ role, content }).replace(/\s+/g, ' ').trim().slice(0, TOOL_RESULT_EXCERPT_CHARS)
       if (excerpt) lines.push(`${isError ? '工具报错' : '工具结果'}：${excerpt}`)
     }

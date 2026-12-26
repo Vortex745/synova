@@ -3,6 +3,7 @@ import {
   CHAT_IMAGE_MAX_BYTES,
   CHAT_TEXT_FILE_MAX_BYTES,
   CHAT_TEXT_FILE_MAX_PER_MESSAGE,
+  IM_CHANNELS,
   MODEL_CONTEXT_WINDOW_MAX,
   MODEL_CONTEXT_WINDOW_MIN,
   MODEL_PROTOCOLS,
@@ -41,7 +42,11 @@ export const chatSendRequestSchema = z
     textFiles: z.array(chatTextFileAttachmentSchema).max(CHAT_TEXT_FILE_MAX_PER_MESSAGE).optional(),
   })
   .refine(
-    (v) => v.text.length > 0 || (v.imageIds?.length ?? 0) > 0 || (v.textFiles?.length ?? 0) > 0,
+    (v) =>
+      v.text.length > 0 ||
+      (v.attachments?.length ?? 0) > 0 ||
+      (v.imageIds?.length ?? 0) > 0 ||
+      (v.textFiles?.length ?? 0) > 0,
     'message must contain text or attachments'
   )
 
@@ -139,6 +144,11 @@ export const ragImportPickRequestSchema = z
 export const ragImportFileRequestSchema = z.object({
   filePath: z.string().trim().min(1),
   sessionId: z.string().trim().min(1).optional(),
+})
+
+export const ragDiscardTempRequestSchema = z.object({
+  jobId: z.string().trim().min(1).optional(),
+  docId: z.string().trim().min(1).optional(),
 })
 
 export const ragRemoveDocRequestSchema = z.object({
@@ -283,6 +293,35 @@ export const modelDetectRequestSchema = z.object({
 
 export const modelCheckRequestSchema = z.object({
   slot: z.enum(MODEL_SLOT_IDS),
+})
+
+export const imSaveConfigRequestSchema = z.object({
+  enabled: z.boolean().optional(),
+  minimizeToTray: z.boolean().optional(),
+  requireGroupMention: z.boolean().optional(),
+  approvalTimeoutSec: z.number().int().min(30).max(3600).optional(),
+  rateLimitPerMinute: z.number().int().min(1).max(120).optional(),
+  wechatEnabled: z.boolean().optional(),
+  qqEnabled: z.boolean().optional(),
+  qqAppId: z.string().trim().max(128).optional(),
+  qqAppSecret: z.string().trim().max(256).optional(),
+})
+
+export const imPairingActionRequestSchema = z.object({
+  code: z.string().trim().min(4).max(16),
+})
+
+export const imRemoveAllowlistRequestSchema = z.object({
+  channel: z.enum(IM_CHANNELS),
+  senderId: z.string().trim().min(1).max(256),
+})
+
+export const imLogoutRequestSchema = z.object({
+  channel: z.enum(IM_CHANNELS),
+})
+
+export const imSubmitVerifyCodeRequestSchema = z.object({
+  code: z.string().trim().min(1).max(32),
 })
 
 export function parseIpcRequest<T extends z.ZodType>(schema: T, channel: string, request: unknown): z.infer<T> {

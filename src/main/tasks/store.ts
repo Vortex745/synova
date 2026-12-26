@@ -17,6 +17,7 @@ export interface TaskRow {
   prompt: string | null
   turnsUsed: number
   sessionFile: string | null
+  sessionId: string | null
 }
 
 export function ensureTasksTable(db: AppDb): void {
@@ -29,20 +30,22 @@ export function ensureTasksTable(db: AppDb): void {
     finished TEXT,
     prompt TEXT,
     turns_used INTEGER NOT NULL DEFAULT 0,
-    session_file TEXT
+    session_file TEXT,
+    session_id TEXT
   )`)
-  // 幂等增量列迁移：老库无感知补齐断点续跑所需三列
+  // 幂等增量列迁移：老库无感知补齐断点续跑与会话归属列
   const columns = new Set(
     (db.$client.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>).map((col) => col.name)
   )
   if (!columns.has('prompt')) db.$client.exec('ALTER TABLE tasks ADD COLUMN prompt TEXT')
   if (!columns.has('turns_used')) db.$client.exec('ALTER TABLE tasks ADD COLUMN turns_used INTEGER NOT NULL DEFAULT 0')
   if (!columns.has('session_file')) db.$client.exec('ALTER TABLE tasks ADD COLUMN session_file TEXT')
+  if (!columns.has('session_id')) db.$client.exec('ALTER TABLE tasks ADD COLUMN session_id TEXT')
 }
 
 export function insertTask(
   db: AppDb,
-  task: { id: string; title: string; status: TaskStatus; createdAt: string; prompt?: string }
+  task: { id: string; title: string; status: TaskStatus; createdAt: string; prompt?: string; sessionId?: string }
 ): void {
   db.insert(tasks)
     .values({
@@ -51,6 +54,7 @@ export function insertTask(
       status: task.status,
       created: task.createdAt,
       ...(task.prompt !== undefined ? { prompt: task.prompt } : {}),
+      ...(task.sessionId !== undefined ? { sessionId: task.sessionId } : {}),
     })
     .run()
 }
