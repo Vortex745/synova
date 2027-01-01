@@ -44,7 +44,7 @@ jobs:
           New-Item -ItemType Directory -Force formal/vendor | Out-Null
           $jar = 'formal/vendor/tla2tools.jar'
           Invoke-WebRequest -Uri 'https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar' -OutFile $jar
-          if ((Get-FileHash $jar -Algorithm SHA256).Hash -ne '9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1') {
+          if ((Get-FileHash $jar -Algorithm SHA256).Hash -ne '31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c') {
             throw 'Unexpected SHA-256 for tla2tools.jar'
           }
 
