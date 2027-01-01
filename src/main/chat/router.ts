@@ -114,6 +114,8 @@ export type OnResumeTask = (taskId?: string) => Promise<{ ok: boolean; message: 
 export interface RouterOptions {
   mode: AgentMode
   cwd?: string
+  /** 仅用于 SessionManager 会话发现与落盘目录分组，缺省跟随 cwd */
+  sessionCwd?: string
   agentDir?: string
   /** 提供时启用持久会话（continueRecent：有则继续最近会话、无则新建，文件直接落在该目录）；缺省 inMemory */
   sessionDir?: string
@@ -851,15 +853,16 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
   } = options
   // 全局档位是唯一真相源：每次建会话都传，缺省 off。SDK 默认 medium 会在未设置时悄悄打开思考。
   const thinkingLevel = options.thinkingLevel ?? 'off'
+  const toolCwd = cwd ?? process.cwd()
+  const discoveryCwd = options.sessionCwd ?? toolCwd
   // 上下文文件（仅人工维护的 AGENTS.md/CLAUDE.md）：长期记忆绝不混入 <project_instructions>
-  const contextFiles = agentDir ? loadProjectContextFiles({ cwd: cwd ?? process.cwd(), agentDir }) : []
+  const contextFiles = agentDir ? loadProjectContextFiles({ cwd: toolCwd, agentDir }) : []
   // 长期记忆（≤2000 字全局事实 + 专题目录）以独立低权威 <long_term_memory> 节在会话启动时冻结注入，保 KV 缓存不中途突变
   const memorySnapshot = agentDir ? readMemorySnapshot(agentDir) : undefined
   const memorySection = memorySnapshot ? formatMemorySnapshotSection(memorySnapshot) : undefined
   // 内置 exec 四件套仍被 noTools:'builtin' 排除；bash 作为显式注册的自定义工具放行（见 router.test.ts 的工具集契约）
-  const sessionCwd = cwd ?? process.cwd()
   const customTools = [
-    createRouterBashTool(sessionCwd),
+    createRouterBashTool(toolCwd),
     createDispatchTool(onDispatchTask),
     createInterruptTool(onInterruptTask),
     createResumeTaskTool(onResumeTask),
@@ -886,14 +889,14 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
   if (!options.sessionDir) {
     sessionManager = SessionManager.inMemory()
   } else if (options.newSession) {
-    sessionManager = SessionManager.create(sessionCwd, options.sessionDir)
+    sessionManager = SessionManager.create(discoveryCwd, options.sessionDir)
   } else {
     const resumePath = options.resumeSessionId
-      ? SessionManager.findById(sessionCwd, options.resumeSessionId, options.sessionDir)
+      ? SessionManager.findById(discoveryCwd, options.resumeSessionId, options.sessionDir)
       : undefined
     sessionManager = resumePath
-      ? SessionManager.open(resumePath, options.sessionDir, cwd)
-      : SessionManager.continueRecent(sessionCwd, options.sessionDir)
+      ? SessionManager.open(resumePath, options.sessionDir, discoveryCwd)
+      : SessionManager.continueRecent(discoveryCwd, options.sessionDir)
   }
 
   let session: AgentSession
@@ -921,7 +924,7 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
   const skills = options.resolveSkills
     ? options.resolveSkills()
     : agentDir && skillsDir && existsSync(skillsDir)
-      ? loadSkills({ cwd: sessionCwd, agentDir, skillPaths: [skillsDir], includeDefaults: false })
+      ? loadSkills({ cwd: toolCwd, agentDir, skillPaths: [skillsDir], includeDefaults: false })
       : { skills: [], diagnostics: [] }
   for (const diagnostic of skills.diagnostics) {
     onNotice({
@@ -933,17 +936,17 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
   // 扩展工厂在 import 时读取 PI_CODING_AGENT_DIR / 写 acp.log，环境变量由 helper 在 import 前设置。
   const acpExtension =
     mode === 'real' && agentDir && options.acp
-      ? await loadAcpExtension({ agentDir, cwd: sessionCwd, guard: options.acp })
+      ? await loadAcpExtension({ agentDir, cwd: toolCwd, guard: options.acp })
       : undefined
   // 主对话 bash 硬锁只读：无论 Worker 处于审查模式还是完全访问模式，Router 始终禁止写删与系统变更命令
   const routerSandboxExtension = createSandboxGuardExtension({
     profile: 'router-readonly',
-    cwd: sessionCwd,
+    cwd: toolCwd,
     agentDir,
   })
   // MCP 扩展随 Router 注入；pi-subagents 只挂 Worker（Router 不留重叠委派路径），此处不加载子代理扩展
   const extensions = await loadAppExtensions({
-    cwd: sessionCwd,
+    cwd: toolCwd,
     loadConfig: () => mcpConfig,
     extraFactories: [routerSandboxExtension, ...(acpExtension ? [acpExtension] : [])],
   })
@@ -977,7 +980,7 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
     const model = modelRuntime.getModel('fake', 'scripted-1')
     if (!model) throw new Error('fake model scripted-1 not registered')
     ;({ session } = await createAgentSession({
-      cwd,
+      cwd: toolCwd,
       agentDir,
       model,
       modelRuntime,
@@ -1003,7 +1006,7 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
       }
     }
     ;({ session } = await createAgentSession({
-      cwd,
+      cwd: toolCwd,
       agentDir,
       thinkingLevel,
       ...(explicitModel ? { model: explicitModel.model, modelRuntime: explicitModel.modelRuntime } : {}),

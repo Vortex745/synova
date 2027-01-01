@@ -91,3 +91,36 @@ export const imDedup = sqliteTable('im_dedup', {
   messageId: text('message_id').notNull(),
   createdAt: text('created_at').notNull(),
 })
+
+export const automations = sqliteTable('automations', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  prompt: text('prompt').notNull(),
+  skillIds: text('skill_ids').notNull().default('[]'),
+  sessionIdsJson: text('session_ids_json').notNull().default('[]'),
+  scheduleJson: text('schedule_json').notNull(),
+  pushTargetsJson: text('push_targets_json').notNull().default('[]'),
+  enabled: integer('enabled').notNull().default(1),
+  nextRunAt: text('next_run_at'),
+  lastRunAt: text('last_run_at'),
+  consecutiveFailures: integer('consecutive_failures').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const automationRuns = sqliteTable('automation_runs', {
+  id: text('id').primaryKey(),
+  automationId: text('automation_id').notNull(),
+  automationName: text('automation_name').notNull(),
+  sessionId: text('session_id'),
+  trigger: text('trigger').notNull(),
+  status: text('status').notNull(),
+  summary: text('summary').notNull().default(''),
+  error: text('error'),
+  imDeliveryJson: text('im_delivery_json').notNull().default('[]'),
+  readAt: text('read_at'),
+  archivedAt: text('archived_at'),
+  promotedAt: text('promoted_at'),
+  startedAt: text('started_at').notNull(),
+  finishedAt: text('finished_at'),
+})

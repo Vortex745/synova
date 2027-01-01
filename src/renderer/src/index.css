@@ -1003,12 +1003,14 @@ body[data-recede='true'] .shell-page-card {
   }
 }
 
-/* 模态设置窗口打开时：桌面把提示气泡上移避开弹窗上边线，窄屏落到底部避开顶部横向标签栏 */
+/* 模态设置窗口打开时：桌面把提示气泡上移避开弹窗上边线 */
 body[data-recede='true'] .synova-toast-host {
   top: 16px;
 }
 
+/* 窄屏统一把提示气泡落到底部，避开顶部 48px 栏与页面首行操作区 */
 @media (max-width: 767px) {
+  .synova-toast-host,
   body[data-recede='true'] .synova-toast-host {
     top: auto;
     bottom: max(24px, env(safe-area-inset-bottom, 0px));

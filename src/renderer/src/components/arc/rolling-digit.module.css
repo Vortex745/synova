@@ -1,0 +1,10 @@
+.sizer {
+  opacity: 0;
+}
+
+.glyph {
+  position: absolute;
+  inset: var(--feather, 0) 0;
+  text-align: center;
+  will-change: transform, opacity;
+}

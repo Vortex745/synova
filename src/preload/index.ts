@@ -1,5 +1,15 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
 import {
+  AUTOMATIONS_ARCHIVE_RUN_CHANNEL,
+  AUTOMATIONS_DELETE_CHANNEL,
+  AUTOMATIONS_LIST_CHANNEL,
+  AUTOMATIONS_MARK_ALL_READ_CHANNEL,
+  AUTOMATIONS_MARK_RUN_READ_CHANNEL,
+  AUTOMATIONS_OPEN_SESSION_CHANNEL,
+  AUTOMATIONS_RUN_NOW_CHANNEL,
+  AUTOMATIONS_SAVE_CHANNEL,
+  AUTOMATIONS_STATE_EVENT_CHANNEL,
+  AUTOMATIONS_TOGGLE_CHANNEL,
   CHAT_APPROVAL_EVENT_CHANNEL,
   CHAT_CHECKPOINT_CHANNEL,
   CHAT_CHUNK_CHANNEL,
@@ -73,6 +83,8 @@ import {
   SKILLS_PICK_IMPORT_CHANNEL,
   SKILLS_READ_DETAIL_CHANNEL,
   SKILLS_TOGGLE_CHANNEL,
+  type AutomationsApi,
+  type AutomationsStateResponse,
   type ChatApi,
   type ChatApprovalRequestEvent,
   type ChatCheckpointEvent,
@@ -115,7 +127,15 @@ function listen<T>(channel: string, listener: (payload: T) => void): () => void 
   }
 }
 
-const api: ChatApi & WindowApi & MemoryApi & KnowledgeUploadApi & McpApi & SkillsApi & ModelsApi & ImApi = {
+const api: ChatApi &
+  WindowApi &
+  MemoryApi &
+  KnowledgeUploadApi &
+  McpApi &
+  SkillsApi &
+  ModelsApi &
+  ImApi &
+  AutomationsApi = {
   sendChatMessage: (text, skillIds, attachments, options) =>
     ipcRenderer.invoke(CHAT_SEND_CHANNEL, {
       text,
@@ -225,6 +245,16 @@ const api: ChatApi & WindowApi & MemoryApi & KnowledgeUploadApi & McpApi & Skill
   rejectImPairing: (code) => ipcRenderer.invoke(IM_REJECT_PAIRING_CHANNEL, { code }),
   removeImAllowlistUser: (channel, senderId) => ipcRenderer.invoke(IM_REMOVE_ALLOWLIST_CHANNEL, { channel, senderId }),
   onImState: (listener) => listen<ImStatusResponse>(IM_STATE_EVENT_CHANNEL, listener),
+  listAutomations: () => ipcRenderer.invoke(AUTOMATIONS_LIST_CHANNEL),
+  saveAutomation: (input) => ipcRenderer.invoke(AUTOMATIONS_SAVE_CHANNEL, input),
+  deleteAutomation: (id) => ipcRenderer.invoke(AUTOMATIONS_DELETE_CHANNEL, { id }),
+  toggleAutomation: (id, enabled) => ipcRenderer.invoke(AUTOMATIONS_TOGGLE_CHANNEL, { id, enabled }),
+  runAutomationNow: (id) => ipcRenderer.invoke(AUTOMATIONS_RUN_NOW_CHANNEL, { id }),
+  markAutomationRunRead: (runId) => ipcRenderer.invoke(AUTOMATIONS_MARK_RUN_READ_CHANNEL, { runId }),
+  markAllAutomationRunsRead: () => ipcRenderer.invoke(AUTOMATIONS_MARK_ALL_READ_CHANNEL),
+  archiveAutomationRun: (runId, archived) => ipcRenderer.invoke(AUTOMATIONS_ARCHIVE_RUN_CHANNEL, { runId, archived }),
+  openAutomationSession: (runId) => ipcRenderer.invoke(AUTOMATIONS_OPEN_SESSION_CHANNEL, { runId }),
+  onAutomationsState: (listener) => listen<AutomationsStateResponse>(AUTOMATIONS_STATE_EVENT_CHANNEL, listener),
 }
 
 contextBridge.exposeInMainWorld('api', api)

@@ -15,9 +15,11 @@ import {
   ensureImTables,
   getImBinding,
   getImConfig,
+  listImPushTargets,
   listPendingPairings,
   resolvePairing,
   saveImConfig,
+  upsertImBinding,
 } from './store.ts'
 import type { ImAdapter, InboundMessage } from './types.ts'
 
@@ -350,6 +352,88 @@ describe('im gateway end-to-end behavior', () => {
       assert.equal(await storage.has('credentials'), false)
     } finally {
       db.$client.close()
+    }
+  })
+
+  it('lists deduped IM push targets preserving QQ chatKind and delivers proactive text with degradation', async () => {
+    const h = makeHarness()
+    const wx = createMockAdapter('wechat', 64)
+    const qq = createMockAdapter('qq', 100)
+    h.gateway.registerAdapter(wx.adapter)
+
+    const longWxId = 'wx_user_1234567890_abcdef'
+    const cfg = getImConfig(h.db)
+    cfg.allowlist.wechat = [longWxId, 'wx-short']
+    cfg.allowlist.qq = ['qq-group-1', 'qq-c2c-2']
+    saveImConfig(h.db, cfg)
+
+    upsertImBinding(h.db, {
+      channel: 'qq',
+      externalChatId: 'qq-group-1',
+      sessionId: 'sess-group',
+      replyContext: { chatKind: 'group', msgId: 'old-msg-id' },
+    })
+    upsertImBinding(h.db, {
+      channel: 'qq',
+      externalChatId: 'qq-c2c-1',
+      sessionId: 'sess-c2c',
+      replyContext: { chatKind: 'c2c', msgId: 'old-msg-id' },
+    })
+
+    try {
+      const targets = listImPushTargets(h.db)
+      assert.deepEqual(targets, [
+        { channel: 'qq', chatId: 'qq-group-1', chatKind: 'group', label: 'QQ 群聊 · qq-group-1' },
+        { channel: 'qq', chatId: 'qq-c2c-1', chatKind: 'c2c', label: 'QQ 私聊 · qq-c2c-1' },
+        { channel: 'wechat', chatId: longWxId, label: '微信 · wx_use…cdef' },
+        { channel: 'wechat', chatId: 'wx-short', label: '微信 · wx-short' },
+        { channel: 'qq', chatId: 'qq-c2c-2', chatKind: 'c2c', label: 'QQ 私聊 · qq-c2c-2' },
+      ])
+
+      // 未注册适配器降级返回 ok: false
+      const missingRes = await h.gateway.pushProactiveText(targets[0]!, 'hello')
+      assert.deepEqual(missingRes, { ok: false, error: 'IM 通道未注册' })
+
+      // QQ 主动推送不携带 msgId，保留 chatKind
+      h.gateway.registerAdapter(qq.adapter)
+      const qqOk = await h.gateway.pushProactiveText(targets[0]!, '群聊简报')
+      assert.deepEqual(qqOk, { ok: true })
+      assert.deepEqual(qq.sent, [{ chatId: 'qq-group-1', text: '群聊简报', replyContext: { chatKind: 'group' } }])
+
+      // 微信主动推送携带 userId，超长文本分段
+      const longWxText = 'X'.repeat(100)
+      const wxOk = await h.gateway.pushProactiveText(targets[3]!, longWxText)
+      assert.deepEqual(wxOk, { ok: true })
+      assert.equal(wx.sent.length, 2)
+      assert.equal(wx.sent.map((m) => m.text).join(''), longWxText)
+      assert.deepEqual(wx.sent[0]!.replyContext, { userId: 'wx-short' })
+
+      // 适配器抛错时降级返回错误字符串
+      h.gateway.registerAdapter({
+        ...qq.adapter,
+        async sendText() {
+          throw new Error('network down')
+        },
+      })
+      const failRes = await h.gateway.pushProactiveText(targets[1]!, '测试失败')
+      assert.deepEqual(failRes, { ok: false, error: 'network down' })
+
+      // 禁用通道时拒绝发送
+      const disabledCfg = getImConfig(h.db)
+      disabledCfg.wechat.enabled = false
+      saveImConfig(h.db, disabledCfg)
+      const chDisabled = await h.gateway.pushProactiveText(targets[3]!, '不应发出')
+      assert.deepEqual(chDisabled, { ok: false, error: 'IM 通道未启用' })
+
+      disabledCfg.wechat.enabled = true
+      disabledCfg.enabled = false
+      saveImConfig(h.db, disabledCfg)
+      const globalDisabled = await h.gateway.pushProactiveText(targets[3]!, '不应发出')
+      assert.deepEqual(globalDisabled, { ok: false, error: 'IM 通道未启用' })
+    } finally {
+      await h.gateway.stopAll()
+      h.hub.disposeAll()
+      h.db.$client.close()
     }
   })
 })

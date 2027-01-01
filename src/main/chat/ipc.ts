@@ -1,5 +1,5 @@
 import { loadSubagentDetail } from '../tasks/subagent-detail.ts'
-import { existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import * as electron from 'electron'
 import type { BrowserWindow, FileFilter, OpenDialogOptions } from 'electron'
@@ -101,6 +101,11 @@ import { searchKnowledgeDigest } from '../rag/retrieval.ts'
 import { validateLocalPdfPath } from '../rag/upload-ipc.ts'
 import { createLogger } from '../logger.ts'
 import { ensureImTables, listImBindings } from '../im/store.ts'
+import {
+  ensureAutomationsTables,
+  listHiddenAutomationSessionIds,
+  promoteAutomationSessionsBySessionId,
+} from '../automations/store.ts'
 import { createApprovalBroker, type ApprovalBroker } from '../sandbox/approval-broker.ts'
 import { getRagRuntimeFromSettings } from '../models/service.ts'
 
@@ -337,6 +342,9 @@ export function registerChatIpc(
   notifyModelUpdated: () => Promise<boolean>
   flushPendingDeletes: () => void
   getConfigRevision: () => number
+  hasSession: (id: string) => boolean
+  createPersistentSession: (title: string) => { id: string; title: string }
+  switchToSession: (id: string) => Promise<void>
   sessionHub: SessionHub
   approvalBroker: ApprovalBroker
   dispatcher: TaskDispatcher
@@ -507,8 +515,9 @@ export function registerChatIpc(
     }
   }
 
-  // 审批事件：仅桌面来源或当前桌面会话的审批推给渲染层，IM 独立会话由 ImGateway 订阅路由
+  // 审批事件：仅桌面来源或当前桌面会话的审批推给渲染层，IM 独立会话由 ImGateway 订阅路由，自动化一律拒绝
   const isDesktopVisibleApproval = (event: ChatApprovalRequestEvent): boolean => {
+    if (event.source === 'automation') return false
     if (!event.source || event.source === 'desktop') return true
     const currentId = activeRouter?.getSessionId() ?? getSetting(db, CHAT_CURRENT_SESSION_KEY) ?? undefined
     return Boolean(event.sessionId && currentId && event.sessionId === currentId)
@@ -561,12 +570,13 @@ export function registerChatIpc(
     },
     onTurnSettled: memoryHooks.onTurnSettled,
     getConfigRevision: () => configRevision,
-    buildRouterOptions: ({ source, sessionId, newSession, uiBlocksEnabled, callbacks, getBoundSessionId }) => ({
+    buildRouterOptions: ({ source, sessionId, newSession, cwd, uiBlocksEnabled, callbacks, getBoundSessionId }) => ({
       mode: agentMode,
       // 假模型流间隔（毫秒）：离线验收需要可观测的流式窗口（停流断言），产品路径恒 0
       fakeStreamDelayMs: Number(process.env.SUPER_AGENT_FAKE_DELAY ?? 0),
       agentDir,
-      cwd: app.getPath('userData'),
+      sessionCwd: app.getPath('userData'),
+      cwd: cwd ?? app.getPath('userData'),
       sessionDir: agentDir,
       newSession,
       resumeSessionId: sessionId,
@@ -772,6 +782,12 @@ export function registerChatIpc(
       await rebuildIdleRouter()
       router = await getRouter()
     }
+    try {
+      ensureAutomationsTables(db)
+      promoteAutomationSessionsBySessionId(db, router.getSessionId())
+    } catch {
+      // 忽略异常，避免影响正常消息发送
+    }
     let images: ImageContent[] | undefined
     if (imageIds && imageIds.length > 0) {
       const caps = assertImageSupported(router)
@@ -929,26 +945,48 @@ export function registerChatIpc(
     } catch {
       // 忽略异常，回落为无通道标记
     }
-    const summaries = sessions.map((session) => {
-      const channel = imChannelBySession.get(session.id)
-      return {
-        id: session.id,
-        title: deriveSessionTitle(session),
-        messageCount: session.messageCount,
-        modified: session.modified.toISOString(),
-        current: session.id === currentId,
-        ...(channel ? { channel } : {}),
-      }
-    })
+    let hiddenAutomationIds = new Set<string>()
+    try {
+      ensureAutomationsTables(db)
+      hiddenAutomationIds = listHiddenAutomationSessionIds(db)
+    } catch {
+      // 忽略异常，回落为不隐藏
+    }
+    const summaries = sessions
+      .filter((session) => !hiddenAutomationIds.has(session.id) || session.id === currentId)
+      .map((session) => {
+        const channel = imChannelBySession.get(session.id)
+        return {
+          id: session.id,
+          title: deriveSessionTitle(session),
+          messageCount: session.messageCount,
+          modified: session.modified.toISOString(),
+          current: session.id === currentId,
+          ...(channel ? { channel } : {}),
+        }
+      })
     summaries.sort((a, b) => b.modified.localeCompare(a.modified))
     return { sessions: summaries }
   })
 
-  // 切换会话：dispose 前先 findById 校验（不存在的 id 不重建、不动现有 Router）；
-  // 串行化切换并按最新版本号跳过过期请求，reset 清屏与目标历史由同一个 switchedRouter 同步连续推出
-  ipcMain.handle(CHAT_SWITCH_SESSION_CHANNEL, async (_event, request: unknown): Promise<void> => {
-    const { id } = parseIpcRequest(chatSwitchSessionRequestSchema, CHAT_SWITCH_SESSION_CHANNEL, request)
-    if (!SessionManager.findById(app.getPath('userData'), id, agentDir)) {
+  const hasSession = (id: string): boolean => Boolean(SessionManager.findById(app.getPath('userData'), id, agentDir))
+
+  const createPersistentSession = (title: string): { id: string; title: string } => {
+    const sm = SessionManager.create(app.getPath('userData'), agentDir)
+    const cleanTitle = title.replace(/[\r\n]+/g, ' ').trim() || '自动化会话'
+    sm.appendSessionInfo(cleanTitle)
+    const filePath = sm.getSessionFile()
+    const header = sm.getHeader()
+    if (!filePath || !header) {
+      throw new Error('创建会话失败')
+    }
+    const content = `${[header, ...sm.getEntries()].map((entry) => JSON.stringify(entry)).join('\n')}\n`
+    writeFileSync(filePath, content, { encoding: 'utf8', flag: 'wx' })
+    return { id: sm.getSessionId(), title: cleanTitle }
+  }
+
+  const switchToSession = async (id: string): Promise<void> => {
+    if (!hasSession(id)) {
       throw new Error(`会话不存在：${id}`)
     }
     await enqueueSessionTransition(async (seq) => {
@@ -988,6 +1026,13 @@ export function registerChatIpc(
       sendToWindow(getWindow, CHAT_CONTEXT_CHANNEL, switchedRouter.getContextStatus())
       sendToWindow(getWindow, CHAT_CHECKPOINT_CHANNEL, { checkpoint: switchedRouter.getCheckpoint() })
     })
+  }
+
+  // 切换会话：dispose 前先 findById 校验（不存在的 id 不重建、不动现有 Router）；
+  // 串行化切换并按最新版本号跳过过期请求，reset 清屏与目标历史由同一个 switchedRouter 同步连续推出
+  ipcMain.handle(CHAT_SWITCH_SESSION_CHANNEL, async (_event, request: unknown): Promise<void> => {
+    const { id } = parseIpcRequest(chatSwitchSessionRequestSchema, CHAT_SWITCH_SESSION_CHANNEL, request)
+    await switchToSession(id)
   })
 
   // 删除会话（延迟真删 + 限时撤销）：
@@ -1210,6 +1255,9 @@ export function registerChatIpc(
     notifyModelUpdated,
     flushPendingDeletes,
     getConfigRevision: () => configRevision,
+    hasSession,
+    createPersistentSession,
+    switchToSession,
     sessionHub,
     approvalBroker,
     dispatcher,
