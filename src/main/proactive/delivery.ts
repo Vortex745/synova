@@ -148,7 +148,19 @@ export async function deliverProactiveMessage(deps: DeliverProactiveDeps): Promi
   const { target, deliveryId, eventId, text, title, createdAt } = deps
 
   if (target.channel === 'wechat' || target.channel === 'qq') {
-    const result = await deps.pushImDetailed(target, text, deliveryId)
+    let result: ImDetailedSendResult
+    try {
+      result = await deps.pushImDetailed(target, text, deliveryId)
+    } catch (err) {
+      return {
+        status: 'uncertain',
+        deliveryId,
+        error: err instanceof Error ? err.message : String(err),
+        channel: target.channel,
+        targetChatId: target.chatId,
+        sessionId: target.sessionId,
+      }
+    }
     if (result.status === 'sent') {
       return {
         status: 'sent',
@@ -176,18 +188,40 @@ export async function deliverProactiveMessage(deps: DeliverProactiveDeps): Promi
     }
   }
 
-  const sessionId = deps.tracker.resolveSession(deps.fallbackTitle, {
-    hasSession: deps.hasSession,
-    createSession: deps.createSession,
-  })
+  let sessionId: string
+  try {
+    sessionId = deps.tracker.resolveSession(deps.fallbackTitle, {
+      hasSession: deps.hasSession,
+      createSession: deps.createSession,
+    })
+  } catch (err) {
+    return {
+      status: 'failed',
+      channel: 'desktop',
+      reason: 'session-create-failed',
+      error: err instanceof Error ? err.message : String(err),
+    }
+  }
 
-  const appended = await deps.appendProactiveMessage({
-    sessionId,
-    deliveryId,
-    eventId,
-    text,
-    createdAt,
-  })
+  let appended: { appended: boolean; reason?: 'paused' | 'busy' | 'duplicate' | 'missing' }
+  try {
+    appended = await deps.appendProactiveMessage({
+      sessionId,
+      deliveryId,
+      eventId,
+      text,
+      createdAt,
+    })
+  } catch (err) {
+    return {
+      status: 'uncertain',
+      deliveryId,
+      channel: 'desktop',
+      targetChatId: 'desktop',
+      sessionId,
+      error: err instanceof Error ? err.message : String(err),
+    }
+  }
   if (!appended.appended && appended.reason !== 'duplicate') {
     return {
       status: 'failed',
@@ -197,16 +231,20 @@ export async function deliverProactiveMessage(deps: DeliverProactiveDeps): Promi
     }
   }
 
-  deps.onSessionsChanged()
-  if (appended.appended) {
-    deps.pushLiveProactiveMessage(sessionId, deliveryId, text)
-  }
-  if (deps.shouldShowNotification()) {
-    deps.showNotification({
-      title,
-      body: text,
-      onClick: () => deps.onNotificationClick(sessionId),
-    })
+  try {
+    deps.onSessionsChanged()
+    if (appended.appended) {
+      deps.pushLiveProactiveMessage(sessionId, deliveryId, text)
+    }
+    if (deps.shouldShowNotification()) {
+      deps.showNotification({
+        title,
+        body: text,
+        onClick: () => deps.onNotificationClick(sessionId),
+      })
+    }
+  } catch {
+    // Message is already written; notification/UI errors must not flip delivery outcome.
   }
   return {
     status: 'sent',
