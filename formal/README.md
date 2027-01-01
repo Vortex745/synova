@@ -17,7 +17,7 @@ TLC 违例时非零退出（不变量 12 / 活性 13），可接 CI。`formal/ve
 
 - tla2tools.jar **v1.8.0**（tlaplus/tlaplus release；仓库已从 `tla2tools` 改名 `tlaplus`）
 - 下载：`curl -fL --create-dirs -o formal/vendor/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar`
-- SHA-256：`9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1`（2026-12-24 更新的 release 资产）
+- SHA-256：`31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c`（2026-12-31 更新的 release 资产）
 - 运行时依赖系统 Java（本机 Eclipse Adoptium 25）
 
 ## 验证的性质（白话）
