@@ -133,13 +133,14 @@ StreamError ==
     /\ errorSeen' = TRUE
     /\ UNCHANGED <<runActive, compacting, disposed, currentIds, pendingBuffer, doneIds, finalCount, phase, sentIds>>
 
-(*** router.ts:761-777 failRun：prompt() promise 拒绝（或同步 throw）。
- *** 注意：代码里没有 disposed 守卫 —— startRun 的 promise 链在 dispose 后
- *** 仍存活，这是「发现 #1」的根源（见 README）。
+(*** router-machine.ts FAIL_RUN：prompt() promise 拒绝（或同步 throw）。
+ *** 由 routerLoopMachine 顶层 final 态 disposed 守卫（~disposed）：
+ *** 进入 disposed 后 Actor 停止并丢弃后续 FAIL_RUN，发现 #1 已闭环。
  *** phase="running" 守卫：终态事件已到后的拒绝不改变可达终态集合
  *** （currentIds 已空、缓冲最终同样被 complete），模型收敛在 running 档。
- *** 缓冲走的是正常 complete（router.ts:774），与 currentIds 的错误终结不同 ***)
+ *** 缓冲走的是正常 complete，与 currentIds 的错误终结不同 ***)
 FailRun ==
+    /\ ~disposed
     /\ runActive
     /\ phase = "running"
     /\ CompleteAll(currentIds \cup BufSet(pendingBuffer))
@@ -264,8 +265,7 @@ BufferIdsUnfinalized == BufSet(pendingBuffer) \cap doneIds = {}
 LivenessAllSettled ==
     \A id \in Messages : ((id \in sentIds) ~> ((id \in doneIds) \/ disposed))
 
-\* dispose 后不再发生任何终结（见 README 发现 #1 —— 当前预期违例，
- \* 违例轨迹：Send → Dispose → FailRun（promise 链在 dispose 后仍存活））
+\* dispose 后不再发生任何终结（已在 router-machine.ts 中由 disposed final 态结构性保证并纳入主 cfg）
 NoFinalAfterDispose ==
     \A id \in Messages : ((disposed /\ finalCount[id] = 0) ~> [](finalCount[id] = 0))
 

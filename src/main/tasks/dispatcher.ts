@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { SessionManager, type LoadSkillsResult } from '@earendil-works/pi-coding-agent'
+import { createActor, waitFor, type ActorRefFrom } from 'xstate'
 import type { AppDb } from '../db/client.ts'
 import type {
   ChatSubagentStepEvent,
@@ -14,7 +15,9 @@ import type {
 import { extractFirstUserPrompt } from '../chat/checkpoint.ts'
 import { errorMessageOf, TASK_REPORT_PREFIX, type AgentMode } from '../chat/pi-shared.ts'
 import type { ApprovalRequester } from '../sandbox/approval-broker.ts'
+import { getSharedStateInspector } from '../state/inspector.ts'
 import { ensureTasksTable, getTask, insertTask, listTasks, updateTask, type TaskRow } from './store.ts'
+import { createTaskMachine, type TaskMachineInput } from './task-machine.ts'
 import { runWorker } from './worker.ts'
 
 export const DEFAULT_IM_APPROVAL_TIMEOUT_MS = 5 * 60 * 1000
@@ -81,6 +84,8 @@ export interface TaskDispatcher {
   attachRouter: (router: RouterLike | null) => void
 }
 
+type TaskActorRef = ActorRefFrom<ReturnType<typeof createTaskMachine>>
+
 /** 校验并定位 Worker 会话 .jsonl 文件（严格限制在 agentDir/workers/<taskId>/ 顶层） */
 export function resolveWorkerSessionFile(
   agentDir: string | undefined,
@@ -115,10 +120,9 @@ export function resolveWorkerSessionFile(
 
 export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispatcher {
   ensureTasksTable(options.db)
+  const inspector = getSharedStateInspector()
   let router: RouterLike | null = null
-  const finalized = new Set<string>()
-  // 进行中的 Worker：叫停句柄（AbortController）+ 完成承诺（interrupt 要等 Worker 完全停下）+ 来源会话
-  const workers = new Map<string, { controller: AbortController; done: Promise<void>; sessionId?: string }>()
+  const actors = new Map<string, TaskActorRef>()
 
   function canResumeTask(row: Pick<TaskRow, 'id' | 'status' | 'sessionFile'>): boolean {
     if (row.status !== 'aborted' && row.status !== 'interrupted') return false
@@ -143,9 +147,14 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
     return !sessionId || !options.getDesktopSessionId || sessionId === options.getDesktopSessionId()
   }
 
-  function finalize(taskId: string, title: string, status: 'done' | 'failed' | 'aborted', report?: string): void {
-    if (finalized.has(taskId)) return
-    finalized.add(taskId)
+  function persistFinalizeAndNotify(params: {
+    taskId: string
+    title: string
+    status: 'done' | 'failed' | 'aborted'
+    report?: string
+    sessionId?: string
+  }): void {
+    const { taskId, title, status, report, sessionId } = params
     const row = getTask(options.db, taskId)
     const sessionFile = resolveWorkerSessionFile(options.agentDir, taskId, row?.sessionFile)
     updateTask(options.db, taskId, {
@@ -166,7 +175,7 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
     // aborted 不注回 Router（Worker 不再有任何产出或汇报）；done/failed 按来源 sessionId 精准回注，
     // 防止桌面切会话或多 IM 会话并行时任务结果串台到无关会话。
     if (status === 'done' || status === 'failed') {
-      const originSessionId = row?.sessionId ?? undefined
+      const originSessionId = sessionId ?? row?.sessionId ?? undefined
       if (originSessionId && options.resolveRouter) {
         void Promise.resolve(options.resolveRouter(originSessionId))
           .then((target) => injectTaskReport(target, title, status, report))
@@ -179,95 +188,131 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
     }
   }
 
-  function launchWorker(params: {
-    taskId: string
-    title: string
-    prompt: string
-    sessionId?: string
-    source?: ApprovalSource
-    resumeSessionFile?: string
-    initialTurns?: number
-  }): void {
-    const { taskId, title, prompt, sessionId, source, resumeSessionFile, initialTurns } = params
-    const controller = new AbortController()
-    const onActivity = options.onActivity
-    const onSubagentStep = options.onSubagentStep
-    let subagentSeq = 0
-    let activitySeq = 0
-    const sessionDir = options.agentDir ? join(options.agentDir, 'workers', taskId) : undefined
-    const taskRequestApproval: ApprovalRequester | undefined = options.requestApproval
-      ? (input) => {
-          const effectiveSource = input.source ?? source ?? 'desktop'
-          if (effectiveSource === 'automation') {
-            return Promise.resolve('deny')
-          }
-          const timeoutMs =
-            input.timeoutMs ??
-            (effectiveSource !== 'desktop'
-              ? (options.getImApprovalTimeoutMs?.() ?? DEFAULT_IM_APPROVAL_TIMEOUT_MS)
-              : undefined)
-          return options.requestApproval!({
-            ...input,
-            ...(sessionId ? { sessionId } : {}),
-            source: effectiveSource,
-            ...(timeoutMs && timeoutMs > 0 ? { timeoutMs } : {}),
-          })
-        }
-      : undefined
+  function spawnTaskActor(input: TaskMachineInput): TaskActorRef {
+    const actorId = `task-${input.taskId}-${randomUUID().slice(0, 8)}`
+    let currentWorkerDone: Promise<void> = Promise.resolve()
+    let actorRef: TaskActorRef | null = null
 
-    const done = (async () => {
-      try {
-        const outcome = await runWorker({
-          taskId,
-          taskTitle: title,
-          prompt,
+    const releaseActor = (): void => {
+      if (actors.get(input.taskId) === actorRef) {
+        actors.delete(input.taskId)
+      }
+      inspector.clearActor(actorId)
+    }
+
+    const machine = createTaskMachine({
+      runWorker: ({ context, signal }) => {
+        const onActivity = options.onActivity
+        let activitySeq = 0
+        let subagentSeq = 0
+        const sessionDir = options.agentDir ? join(options.agentDir, 'workers', context.taskId) : undefined
+        const taskRequestApproval: ApprovalRequester | undefined = options.requestApproval
+          ? (req) => {
+              const effectiveSource = req.source ?? context.source ?? 'desktop'
+              if (effectiveSource === 'automation') {
+                return Promise.resolve('deny')
+              }
+              const timeoutMs =
+                req.timeoutMs ??
+                (effectiveSource !== 'desktop'
+                  ? (options.getImApprovalTimeoutMs?.() ?? DEFAULT_IM_APPROVAL_TIMEOUT_MS)
+                  : undefined)
+              return options.requestApproval!({
+                ...req,
+                ...(context.sessionId ? { sessionId: context.sessionId } : {}),
+                source: effectiveSource,
+                ...(timeoutMs && timeoutMs > 0 ? { timeoutMs } : {}),
+              })
+            }
+          : undefined
+
+        let markDone!: () => void
+        currentWorkerDone = new Promise<void>((resolveDone) => {
+          markDone = resolveDone
+        })
+
+        const work = runWorker({
+          taskId: context.taskId,
+          taskTitle: context.title,
+          prompt: context.prompt,
           mode: options.workerMode,
           agentDir: options.agentDir,
           workspaceRoot: options.workspaceRoot,
           getSandboxMode: options.getSandboxMode,
           requestApproval: taskRequestApproval,
           sessionDir,
-          resumeSessionFile,
-          initialTurns,
+          resumeSessionFile: context.resumeSessionFile,
+          initialTurns: context.resumeSessionFile ? context.turnsUsed : undefined,
           realModelId: options.getWorkerModel?.() ?? options.workerModel,
           streamDelayMs: options.workerStreamDelayMs,
           maxTurns: options.workerMaxTurns,
           resolveSkills: options.resolveSkills,
-          signal: controller.signal,
+          signal,
           onNotice: options.onNotice,
           onTurnProgress: ({ turnsUsed, sessionFile }) => {
-            updateTask(options.db, taskId, {
+            actorRef?.send({
+              type: 'TURN_PROGRESS',
               turnsUsed,
-              ...(sessionFile ? { sessionFile: basename(sessionFile) } : {}),
+              sessionFile: sessionFile ? basename(sessionFile) : undefined,
             })
           },
           onActivity: onActivity
             ? (activity) => {
                 activitySeq += 1
-                if (visibleOnDesktop(sessionId))
-                  onActivity({ taskId, seq: activitySeq, kind: activity.kind, label: activity.label })
+                if (visibleOnDesktop(context.sessionId))
+                  onActivity({ taskId: context.taskId, seq: activitySeq, kind: activity.kind, label: activity.label })
               }
             : undefined,
-          onStep: onSubagentStep
+          onStep: options.onSubagentStep
             ? (step) => {
                 subagentSeq += 1
-                if (visibleOnDesktop(sessionId)) onSubagentStep({ taskId, seq: subagentSeq, ...step })
+                if (visibleOnDesktop(context.sessionId))
+                  options.onSubagentStep!({ taskId: context.taskId, seq: subagentSeq, ...step })
               }
             : undefined,
           onStart: () => {
-            if (finalized.has(taskId)) return
-            updateTask(options.db, taskId, { status: 'running', finishedAt: null })
-            if (visibleOnDesktop(sessionId)) options.onTaskEvent({ taskId, title, status: 'running' })
+            actorRef?.send({ type: 'WORKER_STARTED' })
           },
         })
-        finalize(taskId, title, outcome.status, outcome.status === 'aborted' ? undefined : outcome.report)
-      } catch (err) {
-        finalize(taskId, title, 'failed', `任务执行异常：${errorMessageOf(err)}`)
-      } finally {
-        workers.delete(taskId)
-      }
-    })()
-    workers.set(taskId, { controller, done, sessionId })
+
+        return work.finally(() => {
+          markDone()
+        })
+      },
+      awaitWorkerSettled: () => currentWorkerDone,
+      canResumeFile: (resumeSessionFile) => Boolean(resumeSessionFile) && existsSync(resumeSessionFile),
+      onStarted: (context) => {
+        updateTask(options.db, context.taskId, { status: 'running', finishedAt: null })
+        options.onTaskEvent({ taskId: context.taskId, title: context.title, status: 'running' })
+      },
+      onResumeStarted: (context) => {
+        updateTask(options.db, context.taskId, {
+          status: 'running',
+          finishedAt: null,
+          report: null,
+          ...(context.resumeSessionFile ? { sessionFile: basename(context.resumeSessionFile) } : {}),
+        })
+        options.onTaskEvent({ taskId: context.taskId, title: context.title, status: 'running' })
+      },
+      onTurnProgress: ({ taskId, turnsUsed, sessionFile }) => {
+        updateTask(options.db, taskId, {
+          turnsUsed,
+          ...(sessionFile ? { sessionFile } : {}),
+        })
+      },
+      onFinalize: (params) => {
+        persistFinalizeAndNotify(params)
+        releaseActor()
+      },
+    })
+
+    actorRef = createActor(machine, { id: actorId, input, inspect: inspector.inspect })
+    actors.set(input.taskId, actorRef)
+    actorRef.subscribe({
+      complete: () => releaseActor(),
+    })
+    actorRef.start()
+    return actorRef
   }
 
   function handleDispatch(input: DispatchTaskRequest): { taskId: string } {
@@ -280,12 +325,13 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
       prompt: input.prompt,
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     })
-    launchWorker({
+    spawnTaskActor({
       taskId,
       title: input.title,
       prompt: input.prompt,
       sessionId: input.sessionId,
       source: input.source,
+      initialStatus: 'queued',
     })
     return { taskId }
   }
@@ -305,22 +351,34 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
     if (row.status !== 'queued' && row.status !== 'running') {
       return { ok: false, message: `任务「${row.title}」已结束（${row.status}），无法中止` }
     }
-    const entry = workers.get(row.id)
-    if (entry) {
-      entry.controller.abort()
-      await entry.done
+    const actor = actors.get(row.id)
+    if (actor) {
+      actor.send({ type: 'INTERRUPT' })
+      await waitFor(actor, (snapshot) => !snapshot.matches('executing') && !snapshot.matches('aborting'))
     } else {
-      finalize(row.id, row.title, 'aborted')
+      persistFinalizeAndNotify({
+        taskId: row.id,
+        title: row.title,
+        status: 'aborted',
+        sessionId: row.sessionId ?? undefined,
+      })
     }
     return { ok: true, message: `任务「${row.title}」已中止` }
   }
 
   async function interruptSessionTasks(sessionId: string): Promise<number> {
-    const matching = [...workers.entries()].filter(([, entry]) => entry.sessionId === sessionId)
-    for (const [, entry] of matching) {
-      entry.controller.abort()
+    const matching = [...actors.entries()].filter(([, actor]) => {
+      const snap = actor.getSnapshot()
+      return snap.context.sessionId === sessionId && (snap.matches('executing') || snap.matches('aborting'))
+    })
+    for (const [, actor] of matching) {
+      actor.send({ type: 'INTERRUPT' })
     }
-    await Promise.all(matching.map(([, entry]) => entry.done))
+    await Promise.all(
+      matching.map(([, actor]) =>
+        waitFor(actor, (snapshot) => !snapshot.matches('executing') && !snapshot.matches('aborting'))
+      )
+    )
     return matching.length
   }
 
@@ -336,7 +394,7 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
         message: taskId !== undefined ? `任务不存在：${taskId}` : '当前没有可续跑的暂停或中断任务',
       }
     }
-    if (workers.has(row.id) || row.status === 'running' || row.status === 'queued') {
+    if (actors.has(row.id) || row.status === 'running' || row.status === 'queued') {
       return { ok: false, message: `任务「${row.title}」正在运行中，无需续跑` }
     }
     if (row.status !== 'aborted' && row.status !== 'interrupted') {
@@ -355,21 +413,22 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
         prompt = row.title
       }
     }
-    finalized.delete(row.id)
-    updateTask(options.db, row.id, {
-      status: 'running',
-      finishedAt: null,
-      report: null,
-      sessionFile: basename(sessionFile),
-    })
-    launchWorker({
+    const actor = spawnTaskActor({
       taskId: row.id,
       title: row.title,
       prompt,
       sessionId: row.sessionId ?? undefined,
       source: overrides?.source,
+      initialStatus: row.status,
       resumeSessionFile: sessionFile,
       initialTurns: row.turnsUsed,
+    })
+    actor.send({
+      type: 'RESUME',
+      resumeSessionFile: sessionFile,
+      initialTurns: row.turnsUsed,
+      prompt,
+      source: overrides?.source,
     })
     return { ok: true, message: `任务「${row.title}」已从断点继续执行（id: ${row.id}）` }
   }

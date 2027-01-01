@@ -15,6 +15,7 @@ import {
 } from '@earendil-works/pi-coding-agent'
 import type { Api, AssistantMessageEvent, ImageContent, Model, UserMessage } from '@earendil-works/pi-ai'
 import { Type } from 'typebox'
+import { createActor, type ActorRefFrom } from 'xstate'
 import {
   CHAT_IMAGE_DEFAULT_MAX_PER_MESSAGE,
   CHAT_IMAGE_MAX_BYTES,
@@ -29,7 +30,6 @@ import {
   type ChatInputCapabilities,
   type ChatInputModality,
   type ChatNoticeEvent,
-  type ChatStopReason,
   type ChatStreamEvent,
   type ChatThinkingEvent,
   type ThinkingLevel,
@@ -82,6 +82,8 @@ import { createLocalSandboxBackend } from '../sandbox/backend.ts'
 import { createSandboxGuardExtension } from '../sandbox/extension.ts'
 import { listTopics, readTopic, writeTopic } from '../memory/store.ts'
 import { searchTranscripts, type TranscriptSearchHit } from '../memory/transcript-search.ts'
+import { getSharedStateInspector } from '../state/inspector.ts'
+import { createRouterLoopMachine, type BufferedItem } from './router-machine.ts'
 
 const routerLog = createLogger('router')
 
@@ -299,12 +301,6 @@ const TASK_ID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 // pi 把压缩摘要注回上下文时的 user 消息前缀（pi 的 COMPACTION_SUMMARY_PREFIX 未从包根导出，按文本识别）：
 // 上下文出现该前缀即表示压缩前历史已被摘要取代
 const COMPACTION_SUMMARY_MARKER = 'The conversation history before this point was compacted into the following summary:'
-
-interface BufferedItem {
-  id: string
-  text: string
-  images?: ImageContent[]
-}
 
 // 单条直投原文（保持既有行为）；多条才拼信封，一次 LLM 调用覆盖全部，图片按入队顺序合并
 function mergeBufferItems(items: BufferedItem[]): { text: string; images?: ImageContent[] } {
@@ -1158,26 +1154,15 @@ class DeltaBatcher<T> {
 }
 
 class RouterLoop implements Router {
-  private currentIds: string[] = []
-  private pendingBuffer: BufferedItem[] = []
-  private readonly doneIds = new Set<string>()
-  private runActive = false
-  private compacting = false
-  private errorSeen: string | null = null
-  private disposed = false
   // 最近一次请求的模型侧上下文 token（input + cache + output）；缺省用会话内容估算
   private lastRequestTokens: number | null = null
-  // 用户叫停的 run 生命周期状态：stopRun 活跃时置位、settle 清空；settle 仍有未认领 id 则按 aborted 终结
-  private stopRequested = false
-  // 暂停存档点追踪：在 startRun 前记录回退目标，在 settle 持久化 paused custom 条目
+  // 暂停存档点写入前的回退目标 leafId（数据面元数据，控制流在 routerLoopMachine 中）
   private turnStartLeafId: string | null = null
-  private inToolExecution = false
-  private abortedInCurrentRun = false
-  private abortedPartialChars = 0
-  // 在途思考行（已 start 未 end）的 key：叫停时补发 end，思考行不得悬挂在流式态
-  private openThinkingKey: string | null = null
-  // 同一对 start/end 共用一个 seq；end 缺 start（防御）时取新 seq
-  private openCompactionSeq: number | null = null
+  // settle 期间落盘但尚待 isIdle() 确认后发出的暂停存档点
+  private pendingSavedCheckpoint: ChatCheckpointState | null = null
+  private readonly actorId = `router-${randomUUID()}`
+  private readonly inspector = getSharedStateInspector()
+  private readonly actor: ActorRefFrom<ReturnType<typeof createRouterLoopMachine>>
   private readonly deps: {
     session: AgentSession
     acpEnabled: boolean
@@ -1225,20 +1210,92 @@ class RouterLoop implements Router {
     getLLMCallCount: () => number
   }) {
     this.deps = deps
+    const machine = createRouterLoopMachine({
+      onStartRun: ({ items }) => this.launchPrompt(items),
+      onCompleteIds: ({ ids, stopReason }) => {
+        for (const id of ids) {
+          this.batcher.terminate(id, { messageId: id, delta: '', done: true, stopReason })
+        }
+      },
+      onErrorIds: ({ allIds, freshIds, message }) => {
+        const kind = isUnconfiguredError(message) ? 'model-not-configured' : 'router-error'
+        for (let i = 0; i < allIds.length; i += 1) {
+          this.deps.onNotice({ kind, message })
+        }
+        for (const id of freshIds) {
+          this.batcher.terminate(id, {
+            messageId: id,
+            delta: `模型调用失败：${message}`,
+            done: true,
+            stopReason: 'error',
+          })
+        }
+      },
+      onEmitNotice: (message) => {
+        this.deps.onNotice({ kind: isUnconfiguredError(message) ? 'model-not-configured' : 'router-error', message })
+      },
+      onCloseThinking: (key) => {
+        this.thinkingBatcher.terminate(key, { key, phase: 'end' })
+      },
+      onCloseActiveTools: () => this.closeActiveToolsAsError(),
+      onSavePauseCheckpoint: ({ stoppedDuring, partialChars }) => {
+        const sm = this.deps.session.sessionManager
+        const saved = appendPauseCheckpoint(sm, {
+          preTurnEntryId: this.turnStartLeafId,
+          pausedLeafId: sm.getLeafId(),
+          stoppedDuring,
+          partialChars,
+        })
+        this.pendingSavedCheckpoint = {
+          entryId: saved.entryId,
+          stoppedDuring: saved.stoppedDuring,
+          partialChars: saved.partialChars,
+          createdAt: saved.createdAt,
+        }
+      },
+      onSettledIdle: () => {
+        // 动作执行期间 actor.getSnapshot() 仍是旧快照，trulyIdle 已由状态机判定
+        const saved = this.pendingSavedCheckpoint
+        this.pendingSavedCheckpoint = null
+        if (saved) {
+          this.deps.onCheckpoint?.({ checkpoint: saved })
+        }
+        this.deps.onTurnSettled?.()
+      },
+      onEmitCompactionStart: (seq) => {
+        this.deps.onCompaction?.({ seq, phase: 'start' })
+      },
+      onEmitCompactionEnd: ({ seq, tokensBefore, error }) => {
+        this.deps.onCompaction?.({
+          seq: seq ?? ++compactionSeqCounter,
+          phase: 'end',
+          tokensBefore,
+          error,
+        })
+      },
+      onDisposeResources: () => this.cleanupResources(),
+    })
+    this.actor = createActor(machine, { id: this.actorId, inspect: this.inspector.inspect })
+    this.actor.start()
     this.unsubscribe = deps.session.subscribe((event: AgentSessionEvent) => this.onEvent(event))
   }
 
+  private isDisposed(): boolean {
+    return this.actor.getSnapshot().matches('disposed')
+  }
+
+  private getCurrentIds(): string[] {
+    return this.actor.getSnapshot().context.currentIds
+  }
+
   async send(text: string, images?: ImageContent[]): Promise<string> {
-    if (this.disposed) throw new Error('router disposed')
+    if (this.isDisposed()) throw new Error('router disposed')
     const id = randomUUID()
     const normalizedImages = images && images.length > 0 ? images : undefined
-    if (this.runActive || this.compacting || this.pendingBuffer.length > 0) {
-      // 忙碌（run 进行中 / 压缩中 / 已有排队）：入攒批缓冲，等 agent_settled 后合并为一次注入。
-      // 不走 followUp：它逐条开回合（多次 LLM 调用），且空闲时静默吞消息、顺序依赖队列 FIFO。
-      this.pendingBuffer.push({ id, text, ...(normalizedImages ? { images: normalizedImages } : {}) })
-    } else {
-      this.startRun(text, [id], normalizedImages)
-    }
+    this.actor.send({
+      type: 'SEND',
+      item: { id, text, ...(normalizedImages ? { images: normalizedImages } : {}) },
+    })
     return id
   }
 
@@ -1258,11 +1315,13 @@ class RouterLoop implements Router {
     }
   }
 
-  // 用户叫停：空闲时 no-op（不置位、不 abort，避免污染后续 run）；活跃时置位并 abort，
-  // pi 把在流中的消息以 message_end(stopReason='aborted') 收尾（errorSeen 保持空），settle 照常泵出缓冲
+  // 用户叫停：仅在 streaming/toolExecuting 时发 STOP_RUN 并 abort；空闲或终态已到时 no-op
   async stopRun(): Promise<void> {
-    if (!this.runActive) return
-    this.stopRequested = true
+    const snap = this.actor.getSnapshot()
+    if (!snap.matches({ active: { run: 'streaming' } }) && !snap.matches({ active: { run: 'toolExecuting' } })) {
+      return
+    }
+    this.actor.send({ type: 'STOP_RUN' })
     await this.deps.session.abort()
   }
 
@@ -1272,8 +1331,8 @@ class RouterLoop implements Router {
   // 时退化为 resetLeaf() 重开新根。会话树是 append-only 的：被放弃的分支（旧 user/reply/工具条目）
   // 原样留存，条目不删不改。
   async regenerate(): Promise<string> {
-    if (this.disposed) throw new Error('router disposed')
-    if (this.runActive || this.compacting || this.pendingBuffer.length > 0) {
+    if (this.isDisposed()) throw new Error('router disposed')
+    if (!this.isIdle()) {
       throw new Error('回复进行中，无法重新生成')
     }
     const entries = this.deps.session.sessionManager.getEntries()
@@ -1291,7 +1350,7 @@ class RouterLoop implements Router {
   }
 
   getCheckpoint(): ChatCheckpointState | null {
-    if (this.disposed || !this.isIdle()) return null
+    if (!this.isIdle()) return null
     const cp = readActivePauseCheckpoint(this.deps.session.sessionManager)
     if (!cp) return null
     return {
@@ -1303,7 +1362,7 @@ class RouterLoop implements Router {
   }
 
   async resumeCheckpoint(): Promise<string> {
-    if (this.disposed) throw new Error('router disposed')
+    if (this.isDisposed()) throw new Error('router disposed')
     if (!this.isIdle()) throw new Error('回复进行中，无法从暂停点继续')
     const cp = readActivePauseCheckpoint(this.deps.session.sessionManager)
     if (!cp) throw new Error('当前没有可继续的暂停存档点')
@@ -1325,7 +1384,7 @@ class RouterLoop implements Router {
   }
 
   rollbackCheckpoint(): { restoredDraft?: string } {
-    if (this.disposed) throw new Error('router disposed')
+    if (this.isDisposed()) throw new Error('router disposed')
     if (!this.isIdle()) throw new Error('回复进行中，无法回退暂停存档点')
     const sm = this.deps.session.sessionManager
     const cp = readActivePauseCheckpoint(sm)
@@ -1387,7 +1446,8 @@ class RouterLoop implements Router {
   }
 
   isIdle(): boolean {
-    return !this.runActive && !this.compacting && this.pendingBuffer.length === 0
+    const snap = this.actor.getSnapshot()
+    return snap.matches({ active: { run: 'idle', compaction: 'idle' } }) && snap.context.pendingBuffer.length === 0
   }
 
   getSystemPrompt(): string {
@@ -1395,8 +1455,12 @@ class RouterLoop implements Router {
   }
 
   dispose(): void {
-    if (this.disposed) return
-    this.disposed = true
+    if (this.isDisposed()) return
+    this.actor.send({ type: 'DISPOSE' })
+    this.inspector.clearActor(this.actorId)
+  }
+
+  private cleanupResources(): void {
     this.unsubscribe()
     this.batcher.dispose()
     this.thinkingBatcher.dispose()
@@ -1418,33 +1482,37 @@ class RouterLoop implements Router {
     }
   }
 
-  private startRun(text: string, ids: string[], images?: ImageContent[]): void {
-    this.runActive = true
-    this.currentIds = ids
-    this.errorSeen = null
+  private launchPrompt(items: BufferedItem[]): void {
+    this.pendingSavedCheckpoint = null
     this.turnStartLeafId = this.deps.session.sessionManager.getLeafId()
-    this.inToolExecution = false
-    this.abortedInCurrentRun = false
-    this.abortedPartialChars = 0
     this.deps.onCheckpoint?.({ checkpoint: null })
+    const merged = mergeBufferItems(items)
     try {
       const run = this.deps.session.prompt(
-        text,
-        images && images.length > 0 ? { expandPromptTemplates: false, images } : { expandPromptTemplates: false }
+        merged.text,
+        merged.images && merged.images.length > 0
+          ? { expandPromptTemplates: false, images: merged.images }
+          : { expandPromptTemplates: false }
       )
       void run.then(
         () => {},
-        (err: unknown) => this.failRun(err)
+        (err: unknown) => {
+          // 终态已到达 disposed 时不再派发事件，避免 XState 对已停止 Actor 打印噪声日志
+          if (this.isDisposed()) return
+          this.actor.send({ type: 'FAIL_RUN', message: errorMessageOf(err) })
+        }
       )
     } catch (err) {
-      this.failRun(err)
+      if (!this.isDisposed()) {
+        this.actor.send({ type: 'FAIL_RUN', message: errorMessageOf(err) })
+      }
     }
   }
 
   private onEvent(event: AgentSessionEvent): void {
     switch (event.type) {
       case 'tool_execution_start': {
-        this.inToolExecution = true
+        this.actor.send({ type: 'TOOL_EXEC_START' })
         this.emitToolExecutionStart(event.toolCallId, event.toolName, event.args)
         break
       }
@@ -1459,15 +1527,15 @@ class RouterLoop implements Router {
         break
       }
       case 'tool_execution_end': {
-        this.inToolExecution = false
+        this.actor.send({ type: 'TOOL_EXEC_END' })
         this.emitToolExecutionEnd(event.toolCallId, event.toolName, event.isError, event.durationMs, event.result)
         break
       }
       case 'message_update': {
         const a = event.assistantMessageEvent
-        if (a.type === 'text_delta' && this.currentIds.length > 0) {
-          // 合并回合的回复扇出给每条缓冲消息（对外契约不变：每条消息独立流式回复）
-          for (const id of this.currentIds) {
+        if (a.type === 'text_delta') {
+          // 高频流式旁路：直接读取 snapshot.context.currentIds 扇出合批，不经 actor.send
+          for (const id of this.getCurrentIds()) {
             this.batcher.push(id, a.delta)
           }
         } else if (a.type === 'toolcall_start' || a.type === 'toolcall_end') {
@@ -1475,7 +1543,7 @@ class RouterLoop implements Router {
         } else if (a.type === 'thinking_start' || a.type === 'thinking_delta' || a.type === 'thinking_end') {
           this.emitThinkingEvent(a)
         } else if (a.type === 'error') {
-          this.errorSeen = a.error.errorMessage ?? '模型返回错误'
+          this.actor.send({ type: 'STREAM_ERROR', message: a.error.errorMessage ?? '模型返回错误' })
         }
         break
       }
@@ -1488,52 +1556,35 @@ class RouterLoop implements Router {
           this.lastRequestTokens = usage.input + usage.cacheRead + usage.cacheWrite + usage.output
           this.deps.onContext?.(this.getContextStatus())
         }
-        if (this.currentIds.length === 0) break
+        if (this.getCurrentIds().length === 0) break
         // 工具调用只是回合中段：工具结果回来后还有面向用户的文本回复，messageId 保持不变
         if (event.message.stopReason === 'toolUse') break
         if (event.message.stopReason === 'error') {
-          this.errorSeen = event.message.errorMessage ?? this.errorSeen ?? '模型返回错误'
-          // pi 在流错误时正常结束 run（prompt 不抛错），错误只挂在这条 assistant 消息上。
-          // 必须当场收尾：先清空 currentIds 再等 settle，已经没人能认领这条错误，
-          // 表现就是「发了消息界面毫无反应」。
-          this.emitErrorForAll(this.currentIds)
+          this.actor.send({ type: 'MESSAGE_END_ERROR', message: event.message.errorMessage ?? '模型返回错误' })
         } else if (event.message.stopReason === 'aborted') {
-          // pi 的 abort 路径与 error 分道：被叫停的流以 message_end(stopReason='aborted') 正常终结，
-          // errorSeen 全程为空。按用户终结而非失败收尾——补关在途思考行（真实模型可 mid-thinking 被叫停），
-          // 所有当前 id 以 aborted 终结，无错误文本、无 router-error，settle 照常泵出缓冲。
-          this.abortedInCurrentRun = true
-          this.abortedPartialChars = textOf(event.message as { role: string; content: unknown }).length
-          this.terminateAsAborted(this.currentIds)
+          this.actor.send({
+            type: 'MESSAGE_END_ABORTED',
+            partialChars: textOf(event.message as { role: string; content: unknown }).length,
+          })
         } else {
-          this.completeAll(this.currentIds)
+          this.actor.send({ type: 'MESSAGE_END_STOP' })
         }
-        this.currentIds = []
         break
       }
       case 'compaction_start': {
-        // 压缩进行中 prompt() 会 throw（速查表第 4 节）：该状态下到达的事件进缓冲等 settled
-        this.compacting = true
-        const seq = ++compactionSeqCounter
-        this.openCompactionSeq = seq
-        this.deps.onCompaction?.({ seq, phase: 'start' })
+        this.actor.send({ type: 'COMPACTION_START', seq: ++compactionSeqCounter })
         break
       }
       case 'compaction_end': {
-        this.compacting = false
-        // 无 start 直接 end 的防御分支取新 seq；end 复用 start 已递增的 seq
-        const seq = this.openCompactionSeq ?? ++compactionSeqCounter
-        this.openCompactionSeq = null
-        this.deps.onCompaction?.({
-          seq,
-          phase: 'end',
+        this.actor.send({
+          type: 'COMPACTION_END',
           tokensBefore: event.result?.tokensBefore,
           error: event.aborted ? '压缩已中止' : event.errorMessage || undefined,
         })
-        this.pump()
         break
       }
       case 'agent_settled':
-        this.settle()
+        this.actor.send({ type: 'AGENT_SETTLED' })
         break
     }
   }
@@ -1544,24 +1595,25 @@ class RouterLoop implements Router {
   private emitThinkingEvent(
     a: Extract<AssistantMessageEvent, { type: 'thinking_start' | 'thinking_delta' | 'thinking_end' }>
   ): void {
-    const anchor = this.currentIds[0]
+    const anchor = this.getCurrentIds()[0]
     if (!anchor) return
     const key = `${anchor}:${a.contentIndex}`
     if (a.type === 'thinking_start') {
       this.deps.onThinking?.({ key, phase: 'start' })
-      this.openThinkingKey = key
+      this.actor.send({ type: 'THINKING_START', key })
     } else if (a.type === 'thinking_delta') {
+      // 高频思考增量直推合批器，不经 actor.send
       this.thinkingBatcher.push(key, a.delta)
     } else {
       this.thinkingBatcher.terminate(key, { key, phase: 'end' })
-      this.openThinkingKey = null
+      this.actor.send({ type: 'THINKING_END' })
     }
   }
 
   // 工具生命周期转发（低频，不合批）：key 主进程指派 = anchor 消息 id:toolCall id，start/end 稳定一致。
   // toolcall_start/end 先预告与刷新人可读标题，真正结单在 tool_execution_end（携带真实 isError 与 durationMs）。
   private emitToolEvent(a: Extract<AssistantMessageEvent, { type: 'toolcall_start' | 'toolcall_end' }>): void {
-    const anchor = this.currentIds[0]
+    const anchor = this.getCurrentIds()[0]
     if (!anchor) return
     if (a.type === 'toolcall_start') {
       const item = a.partial.content[a.contentIndex]
@@ -1609,7 +1661,7 @@ class RouterLoop implements Router {
   }
 
   private emitToolExecutionStart(callId: string, toolName: string, args: unknown): void {
-    const anchor = this.currentIds[0]
+    const anchor = this.getCurrentIds()[0]
     const existing = this.activeTools.get(callId)
     if (!existing && !anchor) return
     const key = existing?.key ?? `${anchor}:${callId}`
@@ -1641,7 +1693,7 @@ class RouterLoop implements Router {
   ): void {
     const existing = this.activeTools.get(callId)
     this.activeTools.delete(callId)
-    const anchor = this.currentIds[0]
+    const anchor = this.getCurrentIds()[0]
     const key = existing?.key ?? (anchor ? `${anchor}:${callId}` : null)
     if (!key) return
     const fallback = formatToolDisplay(toolName)
@@ -1677,119 +1729,6 @@ class RouterLoop implements Router {
       })
     }
     this.activeTools.clear()
-  }
-
-  // 一次 run 真正收尾：结清本 run 的 messageId，然后把攒批缓冲泵出为下一次（可能合并的）注入
-  private settle(): void {
-    this.closeActiveToolsAsError()
-    const wasStopped = this.stopRequested || this.abortedInCurrentRun
-    if (this.currentIds.length > 0) {
-      if (this.errorSeen !== null) this.emitErrorForAll(this.currentIds)
-      // 叫停后 run 可能不再产生新 assistant 消息就结束（如工具执行中被叫停）：遗留 id 也按 aborted 终结
-      else if (this.stopRequested) this.terminateAsAborted(this.currentIds)
-      else this.completeAll(this.currentIds)
-      this.currentIds = []
-    }
-    // 在 pump 之前把暂停存档点追加到本回合叶节点上（此时 pi 已在 message_end 后完成 appendMessage）
-    let savedCheckpoint: ChatCheckpointState | null = null
-    if (wasStopped && !this.disposed) {
-      const sm = this.deps.session.sessionManager
-      const saved = appendPauseCheckpoint(sm, {
-        preTurnEntryId: this.turnStartLeafId,
-        pausedLeafId: sm.getLeafId(),
-        stoppedDuring: this.inToolExecution ? 'tool' : 'stream',
-        partialChars: this.abortedPartialChars,
-      })
-      savedCheckpoint = {
-        entryId: saved.entryId,
-        stoppedDuring: saved.stoppedDuring,
-        partialChars: saved.partialChars,
-        createdAt: saved.createdAt,
-      }
-    }
-    this.errorSeen = null
-    this.stopRequested = false
-    this.inToolExecution = false
-    this.abortedInCurrentRun = false
-    this.abortedPartialChars = 0
-    this.runActive = false
-    this.pump()
-    if (!this.disposed && this.isIdle()) {
-      if (savedCheckpoint) {
-        this.deps.onCheckpoint?.({ checkpoint: savedCheckpoint })
-      }
-      this.deps.onTurnSettled?.()
-    }
-  }
-
-  // 缓冲非空且空闲时启动下一次 run：单条直投原文，多条合并成一条信封注入（一次 LLM 调用）
-  private pump(): void {
-    if (this.disposed || this.runActive || this.compacting || this.pendingBuffer.length === 0) return
-    const items = this.pendingBuffer.splice(0)
-    const merged = mergeBufferItems(items)
-    this.startRun(
-      merged.text,
-      items.map((item) => item.id),
-      merged.images
-    )
-  }
-
-  private failRun(err: unknown): void {
-    this.closeActiveToolsAsError()
-    const ids = this.currentIds
-    this.currentIds = []
-    this.runActive = false
-    this.errorSeen ??= errorMessageOf(err)
-    if (ids.length > 0) this.emitErrorForAll(ids)
-    else {
-      this.deps.onNotice({
-        kind: isUnconfiguredError(this.errorSeen) ? 'model-not-configured' : 'router-error',
-        message: this.errorSeen,
-      })
-    }
-    // 失败时缓冲一并终结（避免渲染层悬挂）；下一次 send 重新起步
-    for (const item of this.pendingBuffer) this.complete(item.id)
-    this.pendingBuffer = []
-    this.errorSeen = null
-  }
-
-  private emitErrorForAll(ids: string[]): void {
-    for (const id of ids) this.emitErrorFor(id)
-  }
-
-  private completeAll(ids: string[]): void {
-    for (const id of ids) this.complete(id)
-  }
-
-  // 用户叫停的终结（message_end:aborted 与 settle 兜底共用）：先补关在途思考行（end 先冲刷缓冲），
-  // 再以 aborted 终结全部 id；复用 complete 的 doneIds 守卫与冲刷逻辑
-  private terminateAsAborted(ids: string[]): void {
-    if (this.openThinkingKey !== null) {
-      this.thinkingBatcher.terminate(this.openThinkingKey, { key: this.openThinkingKey, phase: 'end' })
-      this.openThinkingKey = null
-    }
-    for (const id of ids) this.complete(id, 'aborted')
-  }
-
-  private emitErrorFor(id: string): void {
-    const message = this.errorSeen ?? '模型返回错误'
-    this.deps.onNotice({ kind: isUnconfiguredError(message) ? 'model-not-configured' : 'router-error', message })
-    if (!this.doneIds.has(id)) {
-      this.doneIds.add(id)
-      // 错误文本仍在 delta 里（human-readable 兜底不变），stopReason 显式标 error
-      this.batcher.terminate(id, {
-        messageId: id,
-        delta: `模型调用失败：${message}`,
-        done: true,
-        stopReason: 'error',
-      })
-    }
-  }
-
-  private complete(id: string, stopReason: ChatStopReason = 'stop'): void {
-    if (this.doneIds.has(id)) return
-    this.doneIds.add(id)
-    this.batcher.terminate(id, { messageId: id, delta: '', done: true, stopReason })
   }
 }
 

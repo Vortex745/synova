@@ -65,12 +65,13 @@ interface EarlyTurnBuffer {
   stopReason: ChatStopReason
 }
 
+type SessionHolder = 'desktop' | 'im' | 'automation'
+
 interface ManagedSession {
   sessionId: string
   router: Router
   source: ApprovalSource
-  isDesktop: boolean
-  isIm: boolean
+  holders: Set<SessionHolder>
   configRevision: number
   lastActiveAt: number
   awaitingSendIds: number
@@ -164,7 +165,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
 
   function handleChunk(entry: ManagedSession, event: ChatChunkEvent): void {
     entry.lastActiveAt = now()
-    if (entry.isDesktop && desktopSessionId === entry.sessionId) {
+    if (entry.holders.has('desktop') && desktopSessionId === entry.sessionId) {
       options.desktopCallbacks.onChunk(event)
     }
     const pending = entry.pendingTurns.get(event.messageId)
@@ -217,10 +218,20 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     }
   }
 
+  function releaseHolder(entry: ManagedSession, holder: SessionHolder): void {
+    entry.holders.delete(holder)
+    if (entry.holders.size === 0 && entry.pendingTurns.size === 0 && entry.awaitingSendIds === 0) {
+      if (sessions.get(entry.sessionId) === entry) {
+        sessions.delete(entry.sessionId)
+      }
+      entry.router.dispose()
+    }
+  }
+
   function evictOneIdleImSession(excludeSessionId?: string): boolean {
     let oldest: ManagedSession | null = null
     for (const entry of sessions.values()) {
-      if (!entry.isIm || entry.isDesktop) continue
+      if (!entry.holders.has('im') || entry.holders.has('desktop') || entry.holders.has('automation')) continue
       if (entry.sessionId === excludeSessionId) continue
       if (!entry.router.isIdle() || entry.pendingTurns.size > 0) continue
       if (!oldest || entry.lastActiveAt < oldest.lastActiveAt) {
@@ -236,7 +247,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
   function countImOnlySessions(): number {
     let count = 0
     for (const entry of sessions.values()) {
-      if (entry.isIm) count += 1
+      if (entry.holders.has('im')) count += 1
     }
     return count
   }
@@ -244,7 +255,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
   function evictIdleImSessions(currentNow = now()): string[] {
     const evicted: string[] = []
     for (const entry of [...sessions.values()]) {
-      if (!entry.isIm || entry.isDesktop) continue
+      if (!entry.holders.has('im') || entry.holders.has('desktop') || entry.holders.has('automation')) continue
       if (!entry.router.isIdle() || entry.pendingTurns.size > 0) continue
       if (currentNow - entry.lastActiveAt < imIdleTtlMs) continue
       sessions.delete(entry.sessionId)
@@ -256,55 +267,46 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
 
   async function spawnManagedSession(params: {
     source: ApprovalSource
-    isDesktop: boolean
-    isIm: boolean
+    holders: SessionHolder[]
     resumeSessionId?: string
     newSession?: boolean
     cwd?: string
     uiBlocksEnabled: boolean
     configRevision: number
   }): Promise<ManagedSession> {
-    if (params.isIm) {
+    const isDesktop = params.holders.includes('desktop')
+    const isIm = params.holders.includes('im')
+    if (isIm) {
       while (countImOnlySessions() >= maxActiveImRouters) {
         if (!evictOneIdleImSession(params.resumeSessionId)) break
       }
     }
     let entryRef: ManagedSession | null = null
     let boundSessionId: string | undefined = params.resumeSessionId
+    const isCurrentDesktop = (): boolean =>
+      entryRef ? entryRef.holders.has('desktop') && desktopSessionId === entryRef.sessionId : isDesktop
     const callbacks: DesktopSessionCallbacks & { onTurnSettled?: () => void } = {
       onChunk: (event) => {
         if (entryRef) handleChunk(entryRef, event)
-        else if (params.isDesktop) options.desktopCallbacks.onChunk(event)
+        else if (isDesktop) options.desktopCallbacks.onChunk(event)
       },
       onNotice: (event) => {
-        if (entryRef ? entryRef.isDesktop && desktopSessionId === entryRef.sessionId : params.isDesktop) {
-          options.desktopCallbacks.onNotice(event)
-        }
+        if (isCurrentDesktop()) options.desktopCallbacks.onNotice(event)
       },
       onStreamEvent: (event) => {
-        if (entryRef ? entryRef.isDesktop && desktopSessionId === entryRef.sessionId : params.isDesktop) {
-          options.desktopCallbacks.onStreamEvent(event)
-        }
+        if (isCurrentDesktop()) options.desktopCallbacks.onStreamEvent(event)
       },
       onThinking: (event) => {
-        if (entryRef ? entryRef.isDesktop && desktopSessionId === entryRef.sessionId : params.isDesktop) {
-          options.desktopCallbacks.onThinking(event)
-        }
+        if (isCurrentDesktop()) options.desktopCallbacks.onThinking(event)
       },
       onCompaction: (event) => {
-        if (entryRef ? entryRef.isDesktop && desktopSessionId === entryRef.sessionId : params.isDesktop) {
-          options.desktopCallbacks.onCompaction(event)
-        }
+        if (isCurrentDesktop()) options.desktopCallbacks.onCompaction(event)
       },
       onContext: (status) => {
-        if (entryRef ? entryRef.isDesktop && desktopSessionId === entryRef.sessionId : params.isDesktop) {
-          options.desktopCallbacks.onContext(status)
-        }
+        if (isCurrentDesktop()) options.desktopCallbacks.onContext(status)
       },
       onCheckpoint: (event) => {
-        if (entryRef ? entryRef.isDesktop && desktopSessionId === entryRef.sessionId : params.isDesktop) {
-          options.desktopCallbacks.onCheckpoint(event)
-        }
+        if (isCurrentDesktop()) options.desktopCallbacks.onCheckpoint(event)
       },
       onTurnSettled: () => {
         if (entryRef) entryRef.lastActiveAt = now()
@@ -328,8 +330,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
       sessionId: actualSessionId,
       router,
       source: params.source,
-      isDesktop: params.isDesktop,
-      isIm: params.isIm,
+      holders: new Set(params.holders),
       configRevision: params.configRevision,
       lastActiveAt: now(),
       awaitingSendIds: 0,
@@ -340,7 +341,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     }
     entryRef = entry
     sessions.set(actualSessionId, entry)
-    if (params.isIm && params.source !== 'desktop' && params.source !== 'automation') {
+    if (isIm && params.source !== 'desktop' && params.source !== 'automation') {
       knownImChannels.set(actualSessionId, params.source)
     }
     return entry
@@ -351,11 +352,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     const prev = sessions.get(desktopSessionId)
     desktopSessionId = nextSessionId
     if (!prev) return
-    prev.isDesktop = false
-    if (!prev.isIm && prev.pendingTurns.size === 0) {
-      sessions.delete(prev.sessionId)
-      prev.router.dispose()
-    }
+    releaseHolder(prev, 'desktop')
   }
 
   async function acquireDesktopRouter(params: {
@@ -388,7 +385,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
       if (resumeId && sessions.has(resumeId)) {
         const shared = sessions.get(resumeId)!
         detachPreviousDesktop(shared.sessionId)
-        shared.isDesktop = true
+        shared.holders.add('desktop')
         shared.lastActiveAt = now()
         desktopSessionId = shared.sessionId
         return shared.router
@@ -397,7 +394,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
       if (resumeId && creatingBySessionId.has(resumeId)) {
         const shared = await creatingBySessionId.get(resumeId)!
         detachPreviousDesktop(shared.sessionId)
-        shared.isDesktop = true
+        shared.holders.add('desktop')
         shared.lastActiveAt = now()
         desktopSessionId = shared.sessionId
         return shared.router
@@ -406,8 +403,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
       detachPreviousDesktop(null)
       const entry = await spawnManagedSession({
         source: 'desktop',
-        isDesktop: true,
-        isIm: false,
+        holders: ['desktop'],
         resumeSessionId: resumeId,
         newSession: isNew,
         uiBlocksEnabled: params.uiBlocksEnabled,
@@ -439,11 +435,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     }
     if (expected && entry.router !== expected) return
     desktopSessionId = null
-    entry.isDesktop = false
-    if (!entry.isIm && entry.pendingTurns.size === 0) {
-      sessions.delete(entry.sessionId)
-      entry.router.dispose()
-    }
+    releaseHolder(entry, 'desktop')
   }
 
   async function rebuildIdleDesktopRouter(params: {
@@ -454,14 +446,13 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     const current = sessions.get(desktopSessionId)
     if (!current || !current.router.isIdle() || current.pendingTurns.size > 0) return null
     const sessionId = current.sessionId
-    const wasIm = current.isIm
+    const nextHolders = [...current.holders]
     const source = current.source
     sessions.delete(sessionId)
     current.router.dispose()
     const rebuilt = await spawnManagedSession({
       source,
-      isDesktop: true,
-      isIm: wasIm,
+      holders: nextHolders,
       resumeSessionId: sessionId,
       newSession: false,
       uiBlocksEnabled: params.uiBlocksEnabled,
@@ -482,17 +473,18 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
       knownImChannels.set(resumeId, params.channel)
       const existing = sessions.get(resumeId)
       if (existing) {
-        // 若配置更新且 IM Router 处于空闲态（且不是桌面占用态），热重建以应用最新模型/技能/MCP
+        // 若配置更新且 IM Router 处于空闲态（且不是桌面或自动化占用态），热重建以应用最新模型/技能/MCP
         if (
           existing.configRevision !== params.configRevision &&
-          !existing.isDesktop &&
+          !existing.holders.has('desktop') &&
+          !existing.holders.has('automation') &&
           existing.router.isIdle() &&
           existing.pendingTurns.size === 0
         ) {
           sessions.delete(resumeId)
           existing.router.dispose()
         } else {
-          existing.isIm = true
+          existing.holders.add('im')
           existing.lastActiveAt = now()
           return { sessionId: existing.sessionId, router: existing.router }
         }
@@ -500,7 +492,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
       const inflight = creatingBySessionId.get(resumeId)
       if (inflight) {
         const created = await inflight
-        created.isIm = true
+        created.holders.add('im')
         created.lastActiveAt = now()
         return { sessionId: created.sessionId, router: created.router }
       }
@@ -508,8 +500,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
 
     const promise = spawnManagedSession({
       source: params.channel,
-      isDesktop: false,
-      isIm: true,
+      holders: ['im'],
       resumeSessionId: resumeId,
       newSession: params.newSession || !resumeId,
       uiBlocksEnabled: false,
@@ -598,8 +589,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
       if (!entry) {
         const promise = spawnManagedSession({
           source: 'automation',
-          isDesktop: false,
-          isIm: false,
+          holders: ['automation'],
           resumeSessionId: targetSessionId,
           newSession: false,
           uiBlocksEnabled: false,
@@ -613,12 +603,13 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
             creatingBySessionId.delete(targetSessionId)
           }
         }
+      } else {
+        entry.holders.add('automation')
       }
     } else {
       entry = await spawnManagedSession({
         source: 'automation',
-        isDesktop: false,
-        isIm: false,
+        holders: ['automation'],
         newSession: true,
         uiBlocksEnabled: false,
         configRevision: params.configRevision,
@@ -629,12 +620,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
       params.onSessionCreated?.(entry.sessionId)
       return await collectRouterTurn(entry, params.prompt)
     } finally {
-      if (!entry.isDesktop && !entry.isIm && entry.pendingTurns.size === 0 && entry.awaitingSendIds === 0) {
-        if (sessions.get(entry.sessionId) === entry) {
-          sessions.delete(entry.sessionId)
-        }
-        entry.router.dispose()
-      }
+      releaseHolder(entry, 'automation')
     }
   }
 

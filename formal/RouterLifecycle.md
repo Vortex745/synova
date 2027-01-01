@@ -26,7 +26,8 @@ npm run tlc:lifecycle
 | `SessionEnterQueue` / `SessionEnterWait` | ipc.ts:221-223 / 260-262：设 `nextRouterTarget`、`await routerSlot.current()`；已 resolve → 续体立即入队，pending → 挂成 waiter |
 | `QueueRebuildEntry` | memory/ipc.ts:106（整理完成的续体调用 `rebuildRouterIfIdle`；这是 microtask 入口，可插在已入队的会话续体前面） |
 | `DrainRebuildEntry` | ipc.ts:288-294：`await` 旧 promise 的入口与续体 |
-| `FinishCreate` | ipc.ts:150-172：`createRouter` resolve + `setSetting`；等同一个 promise 的续体按挂接顺序入队 |
+| `FinishCreate` | `session-hub-machine.ts` `acquiring.onDone`：`createRouter` resolve + 落账 `CHAT_CURRENT_SESSION_KEY`；若存在 `queuedTarget` 则覆盖丢弃中间态或直接合并推送 |
+| `FinishCreateFail` | `session-hub-machine.ts` `acquiring.onError`：失败清空当前引用并回到 `failed`（可重试），不留悬挂指针 |
 | `DrainSession` | ipc.ts:222-225 / 261-264：`routerSlot.release` 身份校验 → dispose + 清空 + `await getRouter()` |
 | `DrainRebuild` | ipc.ts:290-294：`isIdle` + `routerSlot.release` 身份校验 → dispose + 清空 + `await getRouter()` |
 
@@ -86,8 +87,8 @@ PASS fixed switch lands on the requested session B -- ALPHA=false BETA=true
 
 ## 覆盖记录
 
-- sync commit：**7bd7e86**（fix(chat): 用身份校验修掉 Router 生命周期双活竞态）。
-- 覆盖文件/函数：`src/main/chat/ipc.ts` 的 `registerChatIpc` 生命周期，`src/main/chat/router-slot.ts` 的 `release`，`src/main/memory/ipc.ts` 中调用 `rebuildRouterIfIdle` 的位置。
+- sync commit：**PR-3（session-hub-machine.ts 收口桌面生命周期并移除 router-slot.ts）**
+- 覆盖文件/函数：`src/main/chat/session-hub-machine.ts`（`desktopLifecycleMachine` 与 `deleteUndoMachine`）、`src/main/chat/session-hub.ts`（`holders` 集合）与 `src/main/chat/ipc.ts` 桌面生命周期接线；原 `router-slot.ts` 已在迁移后删除。
 - 改动上述代码后：重跑 `npm run tlc:lifecycle`；语义有意变化时先改规格再裁决，确认规格如实描述新代码后才前移 sync commit。
 
 ## 读结果
