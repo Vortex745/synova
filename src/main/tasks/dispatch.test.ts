@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createTestDb } from '../db/test-db.ts'
 import type { AppDb } from '../db/client.ts'
 import { test } from 'vitest'
 import type { ChatChunkEvent, ChatNoticeEvent, ChatTaskEvent } from '../../shared/protocol.ts'
-import { getTask } from './store.ts'
+import { getTask, insertTask, listSessionTasks, listTasks, updateTask } from './store.ts'
 import { createTaskDispatcher, type TaskDispatcher } from './dispatcher.ts'
 import { createRouter, type Router } from '../chat/router.ts'
+import type { RunWorkerOptions } from './worker.ts'
+import type { TaskWorkerOutcome } from './task-machine.ts'
 
 // worker-fake 固定产物内容（独立于实现里的同一字面量，作为期望值来源）
 const EXPECTED_ARTIFACT = "console.log('hello from worker');"
@@ -23,13 +25,20 @@ interface Harness {
   /** 与 taskEvents 一一对应的事件到达时间（并行时间线断言用） */
   taskEventTimes: number[]
   workspaceRoot: string
+  agentDir: string
 }
 
 function makeTempDir(): string {
   return mkdtempSync(join(tmpdir(), 't03-dispatch-'))
 }
 
-async function makeHarness(options?: { workerDelayMs?: number; workerMode?: 'fake' | 'real' }): Promise<Harness> {
+async function makeHarness(options?: {
+  workerDelayMs?: number
+  workerMode?: 'fake' | 'real'
+  maxConcurrent?: number
+  extraQueueCapacity?: number
+  runWorker?: (options: RunWorkerOptions) => Promise<TaskWorkerOutcome>
+}): Promise<Harness> {
   const dir = makeTempDir()
   const db = createTestDb()
   const chunks: ChatChunkEvent[] = []
@@ -43,6 +52,9 @@ async function makeHarness(options?: { workerDelayMs?: number; workerMode?: 'fak
     agentDir: dir,
     workerMode: options?.workerMode ?? 'fake',
     workerStreamDelayMs: options?.workerDelayMs,
+    ...(options?.maxConcurrent !== undefined ? { maxConcurrent: options.maxConcurrent } : {}),
+    ...(options?.extraQueueCapacity !== undefined ? { extraQueueCapacity: options.extraQueueCapacity } : {}),
+    ...(options?.runWorker ? { runWorker: options.runWorker } : {}),
     onTaskEvent: (event) => {
       taskEvents.push(event)
       taskEventTimes.push(Date.now())
@@ -54,11 +66,14 @@ async function makeHarness(options?: { workerDelayMs?: number; workerMode?: 'fak
     cwd: dir,
     agentDir: dir,
     onDispatchTask: (input) => dispatcher.handleDispatch(input),
+    onInterruptTask: (taskId) => dispatcher.interrupt(taskId),
+    onResumeTask: (taskId) => dispatcher.resume(taskId),
+    onTaskStatus: (taskId) => listTasks(db, taskId),
     onChunk: (event) => chunks.push(event),
     onNotice: (event) => notices.push(event),
   })
   dispatcher.attachRouter(router)
-  return { router, dispatcher, db, chunks, notices, taskEvents, taskEventTimes, workspaceRoot }
+  return { router, dispatcher, db, chunks, notices, taskEvents, taskEventTimes, workspaceRoot, agentDir: dir }
 }
 
 function untilDone(chunks: ChatChunkEvent[], messageId: string): Promise<void> {
@@ -154,9 +169,8 @@ test('full dispatch loop: user message -> worker artifact -> tasks table -> rout
   assert.ok(existsSync(artifact), `artifact must exist at ${artifact}`)
   assert.equal(readFileSync(artifact, 'utf8'), EXPECTED_ARTIFACT)
 
-  // 事件序列：running 先于 done
   const statuses = h.taskEvents.filter((e) => e.taskId === taskId).map((e) => e.status)
-  assert.deepEqual(statuses, ['running', 'done'])
+  assert.deepEqual(statuses, ['queued', 'running', 'done'])
 
   // tasks 表
   const row = getTask(h.db, taskId)
@@ -242,9 +256,8 @@ test('unconfigured real worker fails the task with a clear report', async () => 
   const row = getTask(h.db, failed.taskId)
   assert.equal(row?.status, 'failed')
   assert.ok(row?.report?.includes('未配置模型'), `session error path produces a clear report, got: ${row?.report}`)
-  // 会话没能启动：没有 running 事件，直接 failed
   const statuses = h.taskEvents.filter((e) => e.taskId === failed.taskId).map((e) => e.status)
-  assert.deepEqual(statuses, ['failed'])
+  assert.deepEqual(statuses, ['queued', 'failed'])
   h.router.dispose()
 })
 
@@ -272,7 +285,7 @@ test('two concurrent dispatches both complete without interfering', async () => 
 })
 
 test('two workers overlap in time and a user interjection during them is answered', async () => {
-  const h = await makeHarness({ workerDelayMs: 50 })
+  const h = await makeHarness({ workerDelayMs: 50, maxConcurrent: 2 })
   await h.router.send('写一个 alpha.js') // run 1：派发任务 A，Worker A 立即开工
   await h.router.send('写一个 beta.js') // Router 忙 → 攒批缓冲，settled 后派发任务 B
   await untilTaskEventCount(h.taskEvents, 'running', 2)
@@ -332,4 +345,570 @@ test('worker workspaces are isolated per task id and artifacts never cross', asy
   assert.ok(!existsSync(join(dirB, 'solo-a.js')), 'B must not see A artifact')
   assert.equal(h.notices.length, 0)
   h.router.dispose()
+})
+
+interface ManualWorker {
+  options: RunWorkerOptions
+  start: () => void
+  resolve: (outcome: TaskWorkerOutcome) => void
+  reject: (err: unknown) => void
+}
+
+function createManualRunner(): {
+  runWorker: (options: RunWorkerOptions) => Promise<TaskWorkerOutcome>
+  workers: ManualWorker[]
+  runningCount: () => number
+  maxConcurrentSeen: () => number
+} {
+  const workers: ManualWorker[] = []
+  let active = 0
+  let peak = 0
+  return {
+    workers,
+    runningCount: () => active,
+    maxConcurrentSeen: () => peak,
+    runWorker: (options) =>
+      new Promise<TaskWorkerOutcome>((resolve, reject) => {
+        let settled = false
+        active += 1
+        peak = Math.max(peak, active)
+        const finish = (fn: () => void): void => {
+          fn()
+          active -= 1
+        }
+        workers.push({
+          options,
+          start: () => {
+            options.onStart?.()
+          },
+          resolve: (outcome) => {
+            if (settled) return
+            settled = true
+            finish(() => resolve(outcome))
+          },
+          reject: (err) => {
+            if (settled) return
+            settled = true
+            finish(() => reject(err))
+          },
+        })
+      }),
+  }
+}
+
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
+async function flushQueue(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await nextTurn()
+}
+
+function terminalEventsOf(events: ChatTaskEvent[], taskId: string): ChatTaskEvent[] {
+  return events.filter(
+    (e) => e.taskId === taskId && (e.status === 'done' || e.status === 'failed' || e.status === 'aborted')
+  )
+}
+
+test('queue holds 1 running + 8 waiting and rejects the 10th without a task row; chat still answers', async () => {
+  const runner = createManualRunner()
+  const h = await makeHarness({ runWorker: runner.runWorker })
+  try {
+    const accepted: string[] = []
+    for (let i = 0; i < 9; i += 1) {
+      const { taskId } = h.dispatcher.handleDispatch({
+        title: `任务 ${i + 1}`,
+        prompt: `写一个 q${i + 1}.js`,
+        sessionId: 'sess-queue',
+      })
+      accepted.push(taskId)
+      assert.equal(getTask(h.db, taskId)?.status, 'queued', 'handleDispatch returns while row is still queued')
+    }
+    assert.equal(runner.workers.length, 0, 'no worker is initialized synchronously during handleDispatch')
+
+    await flushQueue()
+    assert.equal(runner.workers.length, 1, 'only 1 worker starts when default capacity is 1')
+    runner.workers[0]!.start()
+    assert.equal(getTask(h.db, accepted[0]!)?.status, 'running')
+    for (const id of accepted.slice(1)) {
+      assert.equal(getTask(h.db, id)?.status, 'queued', 'waiting tasks stay queued in SQLite')
+      assert.equal(existsSync(join(h.workspaceRoot, id)), false, 'waiting tasks must not create workspace dirs')
+    }
+
+    assert.throws(
+      () => h.dispatcher.handleDispatch({ title: '第 10 项', prompt: '写一个 q10.js', sessionId: 'sess-queue' }),
+      /后台任务已满，请稍后重试或取消排队任务/
+    )
+    assert.equal(listTasks(h.db).length, 9, 'rejected 10th task creates no row')
+
+    const replyId = await h.router.send('现在进展如何？')
+    await untilDone(h.chunks, replyId)
+
+    runner.workers[0]!.resolve({ status: 'done', report: 'first done' })
+    await flushQueue()
+    assert.equal(runner.workers.length, 2, 'finishing one task schedules the next queued task on a later turn')
+    runner.workers[1]!.start()
+    runner.workers[1]!.resolve({ status: 'done', report: 'done 1' })
+
+    for (let i = 2; i < 9; i += 1) {
+      await waitFor(() => runner.workers.length > i, `worker ${i} spawned`)
+      const w = runner.workers[i]!
+      w.start()
+      w.resolve({ status: 'done', report: `done ${i}` })
+    }
+    await waitFor(() => listTasks(h.db).every((r) => r.status === 'done'), 'all 9 tasks done')
+  } finally {
+    for (const w of runner.workers) w.resolve({ status: 'aborted', report: '' })
+    h.router.dispose()
+  }
+})
+
+test('dispatch_task tool reports queue-full receipt and queued receipt otherwise', async () => {
+  const runner = createManualRunner()
+  const h = await makeHarness({ runWorker: runner.runWorker })
+  try {
+    h.dispatcher.handleDispatch({ title: '占位', prompt: '写一个 hold.js' })
+    for (let i = 0; i < 8; i += 1) h.dispatcher.handleDispatch({ title: `等待 ${i}`, prompt: `写一个 w${i}.js` })
+    await flushQueue()
+    const running = runner.workers[0]!
+
+    const fullReplyId = await h.router.send('再写一个 overflow.js')
+    await untilDone(h.chunks, fullReplyId)
+    await waitFor(() => {
+      const t = h.chunks
+        .filter((c) => c.messageId === fullReplyId)
+        .map((c) => c.delta)
+        .join('')
+      return t.includes('后台任务已满，请稍后重试或取消排队任务')
+    }, 'router relays queue full receipt')
+    assert.equal(listTasks(h.db).length, 9)
+    running.start()
+    running.resolve({ status: 'done', report: 'hold done' })
+    await waitFor(() => runner.workers.length === 2, 'next queued worker starts')
+    runner.workers[1]!.start()
+    const queuedReplyId = await h.router.send('再写一个 accepted.js')
+    await untilDone(h.chunks, queuedReplyId)
+    await waitFor(() => {
+      const t = h.chunks
+        .filter((c) => c.messageId === queuedReplyId)
+        .map((c) => c.delta)
+        .join('')
+      return t.includes('任务已排队（id:')
+    }, 'router relays queued receipt when accepted')
+    for (const w of runner.workers) w.resolve({ status: 'done', report: 'done' })
+  } finally {
+    for (const w of runner.workers) w.resolve({ status: 'aborted', report: '' })
+    h.router.dispose()
+  }
+})
+
+test('cancelling a queued item removes it from queue without creating worker or directory', async () => {
+  const runner = createManualRunner()
+  const h = await makeHarness({ runWorker: runner.runWorker })
+  try {
+    const first = h.dispatcher.handleDispatch({ title: '先跑', prompt: '写一个 first.js', sessionId: 'sess-a' })
+    const second = h.dispatcher.handleDispatch({ title: '排队', prompt: '写一个 second.js', sessionId: 'sess-a' })
+    await flushQueue()
+    assert.equal(runner.workers.length, 1)
+
+    const cancelRes = await h.dispatcher.interrupt(second.taskId, 'sess-a')
+    assert.equal(cancelRes.ok, true)
+    assert.equal(getTask(h.db, second.taskId)?.status, 'aborted')
+    assert.equal(
+      existsSync(join(h.workspaceRoot, second.taskId)),
+      false,
+      'cancelled queued task never creates a directory'
+    )
+    assert.deepEqual(
+      h.taskEvents.filter((e) => e.taskId === second.taskId).map((e) => e.status),
+      ['queued', 'aborted']
+    )
+
+    runner.workers[0]!.start()
+    runner.workers[0]!.resolve({ status: 'done', report: 'ok' })
+    await flushQueue()
+    assert.equal(runner.workers.length, 1, 'cancelled queued item is never started later')
+    assert.equal(getTask(h.db, first.taskId)?.status, 'done')
+  } finally {
+    for (const w of runner.workers) w.resolve({ status: 'aborted', report: '' })
+    h.router.dispose()
+  }
+})
+
+test('continuous cancels, init failure and immediate completion each release exactly one slot', async () => {
+  const runner = createManualRunner()
+  const h = await makeHarness({ runWorker: runner.runWorker })
+  try {
+    const ids = Array.from(
+      { length: 6 },
+      (_, i) => h.dispatcher.handleDispatch({ title: `t${i}`, prompt: `写一个 s${i}.js` }).taskId
+    )
+    await flushQueue()
+    assert.equal(runner.workers.length, 1)
+
+    await h.dispatcher.interrupt(ids[5]!, undefined)
+    const w0 = runner.workers[0]!
+    w0.options.signal?.addEventListener('abort', () => {
+      w0.resolve({ status: 'aborted', report: '' })
+    })
+    await h.dispatcher.interrupt(ids[0]!)
+    await flushQueue()
+
+    await waitFor(() => runner.workers.length === 2, 'second worker spawned after abort settles')
+    assert.deepEqual(
+      h.taskEvents.filter((e) => e.taskId === ids[0]).map((e) => e.status),
+      ['queued', 'aborted']
+    )
+    runner.workers[1]!.reject(new Error('init boom'))
+    await flushQueue()
+    assert.deepEqual(
+      h.taskEvents.filter((e) => e.taskId === ids[1]).map((e) => e.status),
+      ['queued', 'failed']
+    )
+
+    await waitFor(() => runner.workers.length === 3, 'third worker spawned after init failure')
+    runner.workers[2]!.start()
+    runner.workers[2]!.resolve({ status: 'done', report: 'fast' })
+    for (let i = 2; i < 5; i += 1) {
+      await waitFor(() => runner.workers.length > i, `remaining worker ${i} spawned`)
+      runner.workers[i]!.start()
+      runner.workers[i]!.resolve({ status: 'done', report: 'ok' })
+    }
+    await flushQueue()
+
+    assert.equal(runner.maxConcurrentSeen(), 1, 'never more than 1 worker active at once')
+    for (const id of ids) {
+      assert.equal(terminalEventsOf(h.taskEvents, id).length, 1, `task ${id} has exactly one terminal event`)
+    }
+    assert.equal(
+      h.taskEvents.some((e) => e.taskId === ids[0] && e.status === 'running'),
+      false
+    )
+    assert.equal(
+      h.taskEvents.some((e) => e.taskId === ids[1] && e.status === 'running'),
+      false
+    )
+  } finally {
+    for (const w of runner.workers) w.resolve({ status: 'aborted', report: '' })
+    h.router.dispose()
+  }
+})
+
+test('resume reuses taskId, keeps turns and archive, queues FIFO once, keeps old status when full, and fails explicitly if archive vanishes', async () => {
+  const runner = createManualRunner()
+  const h = await makeHarness({ runWorker: runner.runWorker })
+  const seedResumable = (id: string, turns: number): string => {
+    const dir = join(h.agentDir, 'workers', id)
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, 'session.jsonl')
+    writeFileSync(file, '{"type":"session","id":"x"}\n')
+    insertTask(h.db, {
+      id,
+      title: `续跑 ${id}`,
+      status: 'aborted',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      prompt: '继续写文件',
+      sessionId: 'sess-r',
+    })
+    updateTask(h.db, id, { turnsUsed: turns, sessionFile: 'session.jsonl' })
+    return file
+  }
+  try {
+    h.dispatcher.handleDispatch({ title: '占位运行', prompt: '写一个 hold.js', sessionId: 'sess-r' })
+    await flushQueue()
+    assert.equal(runner.workers.length, 1)
+
+    seedResumable('resume-1', 4)
+    const r1 = await h.dispatcher.resume('resume-1', { sessionId: 'sess-r' })
+    assert.equal(r1.ok, true)
+    const r2 = await h.dispatcher.resume('resume-1', { sessionId: 'sess-r' })
+    assert.equal(r2.ok, false, 'double resume enqueues only once')
+
+    const nextNew = h.dispatcher.handleDispatch({ title: '后排新任务', prompt: '写一个 later.js', sessionId: 'sess-r' })
+
+    seedResumable('resume-vanish', 2)
+    assert.equal((await h.dispatcher.resume('resume-vanish', { sessionId: 'sess-r' })).ok, true)
+    seedResumable('resume-full', 3)
+
+    runner.workers[0]!.start()
+    for (let i = 0; i < 5; i += 1) {
+      h.dispatcher.handleDispatch({ title: `填充 ${i}`, prompt: `写一个 f${i}.js`, sessionId: 'sess-other' })
+    }
+    assert.equal(listTasks(h.db).filter((t) => t.status === 'queued' || t.status === 'running').length, 9)
+    const fullResume = await h.dispatcher.resume('resume-full', { sessionId: 'sess-r' })
+    assert.equal(fullResume.ok, false, 'resume rejected when queue is full')
+    assert.equal(getTask(h.db, 'resume-full')?.status, 'aborted', 'full queue leaves previous status untouched')
+
+    const vanishedFile = join(h.agentDir, 'workers', 'resume-vanish', 'session.jsonl')
+    rmSync(vanishedFile)
+
+    runner.workers[0]!.start()
+    runner.workers[0]!.resolve({ status: 'done', report: 'hold done' })
+
+    await waitFor(() => runner.workers.length >= 2, 'resume-1 starts after running task finishes')
+    assert.equal(runner.workers[1]!.options.taskId, 'resume-1', 'FIFO: resume-1 was enqueued before later new task')
+    assert.equal(runner.workers[1]!.options.resumeSessionFile, join(h.agentDir, 'workers', 'resume-1', 'session.jsonl'))
+    assert.equal(runner.workers[1]!.options.initialTurns, 4, 'turnsUsed preserved on resume')
+    runner.workers[1]!.start()
+    runner.workers[1]!.resolve({ status: 'done', report: 'resumed ok' })
+
+    await waitFor(() => runner.workers.length >= 3, 'next task starts')
+    assert.equal(runner.workers[2]!.options.taskId, nextNew.taskId, 'FIFO order preserved after resume')
+
+    const pump = setInterval(() => {
+      for (const w of runner.workers) {
+        w.start()
+        w.resolve({ status: 'done', report: 'ok' })
+      }
+    }, 10)
+    try {
+      await waitFor(
+        () => listTasks(h.db).every((t) => t.status !== 'queued' && t.status !== 'running'),
+        'all queued and running tasks settled'
+      )
+    } finally {
+      clearInterval(pump)
+    }
+    assert.equal(
+      runner.workers.some((w) => w.options.taskId === 'resume-vanish'),
+      false,
+      'missing archive at dequeue never falls back to a fresh worker run'
+    )
+    assert.match(getTask(h.db, 'resume-vanish')?.report ?? '', /存档/)
+    for (const t of listTasks(h.db)) {
+      if (t.id === 'resume-full') {
+        assert.equal(t.status, 'aborted')
+        assert.equal(h.taskEvents.filter((e) => e.taskId === t.id).length, 0)
+        continue
+      }
+      assert.equal(terminalEventsOf(h.taskEvents, t.id).length, 1, `single terminal event for ${t.id}`)
+    }
+    assert.equal(terminalEventsOf(h.taskEvents, 'resume-1')[0]?.status, 'done')
+    assert.equal(terminalEventsOf(h.taskEvents, 'resume-1').length, 1)
+  } finally {
+    for (const w of runner.workers) w.resolve({ status: 'aborted', report: '' })
+    h.router.dispose()
+  }
+})
+
+test('cancelling a queued resume keeps sessionFile and turns so it can be resumed again', async () => {
+  const runner = createManualRunner()
+  const h = await makeHarness({ runWorker: runner.runWorker })
+  try {
+    const dir = join(h.agentDir, 'workers', 'rq-1')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'session.jsonl'), '{"type":"session","id":"x"}\n')
+    insertTask(h.db, {
+      id: 'rq-1',
+      title: '排队的续跑',
+      status: 'interrupted',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      prompt: '继续',
+      sessionId: 'sess-rq',
+    })
+    updateTask(h.db, 'rq-1', { turnsUsed: 5, sessionFile: 'session.jsonl' })
+
+    h.dispatcher.handleDispatch({ title: '占用', prompt: '写一个 hold2.js', sessionId: 'sess-rq' })
+    await flushQueue()
+    assert.equal((await h.dispatcher.resume('rq-1', { sessionId: 'sess-rq' })).ok, true)
+    assert.equal(getTask(h.db, 'rq-1')?.status, 'queued')
+
+    const cancel = await h.dispatcher.interrupt('rq-1', 'sess-rq')
+    assert.equal(cancel.ok, true)
+    const row = getTask(h.db, 'rq-1')
+    assert.equal(row?.status, 'aborted')
+    assert.equal(row?.turnsUsed, 5)
+    assert.equal(row?.sessionFile, 'session.jsonl')
+
+    assert.equal((await h.dispatcher.resume('rq-1', { sessionId: 'sess-rq' })).ok, true)
+    await h.dispatcher.interrupt('rq-1', 'sess-rq')
+    assert.equal(getTask(h.db, 'rq-1')?.status, 'aborted')
+  } finally {
+    for (const w of runner.workers) w.resolve({ status: 'aborted', report: '' })
+    h.router.dispose()
+  }
+})
+
+test('interrupt, resume and status queries are scoped to the initiating session', async () => {
+  const runner = createManualRunner()
+  const h = await makeHarness({ runWorker: runner.runWorker })
+  try {
+    const a = h.dispatcher.handleDispatch({ title: 'A 的任务', prompt: '写一个 a.js', sessionId: 'sess-A' })
+    const b = h.dispatcher.handleDispatch({ title: 'B 的任务', prompt: '写一个 b.js', sessionId: 'sess-B' })
+
+    const crossCancel = await h.dispatcher.interrupt(b.taskId, 'sess-A')
+    assert.equal(crossCancel.ok, false)
+    assert.match(crossCancel.message, /任务不存在/)
+    assert.equal(getTask(h.db, b.taskId)?.status, 'queued')
+
+    const aLocalCancel = await h.dispatcher.interrupt(undefined, 'sess-A')
+    assert.equal(aLocalCancel.ok, true)
+    assert.equal(getTask(h.db, a.taskId)?.status, 'aborted')
+    assert.equal(getTask(h.db, b.taskId)?.status, 'queued')
+
+    assert.deepEqual(
+      listSessionTasks(h.db, 'sess-A').map((t) => t.id),
+      [a.taskId]
+    )
+    assert.deepEqual(listSessionTasks(h.db, 'sess-A', b.taskId), [])
+  } finally {
+    await h.dispatcher.interruptSessionTasks('sess-B')
+    for (const w of runner.workers) w.resolve({ status: 'aborted', report: '' })
+    h.router.dispose()
+  }
+})
+
+test('interruptSessionTasks removes session waiting items first then stops running items', async () => {
+  const runner = createManualRunner()
+  const h = await makeHarness({ runWorker: runner.runWorker })
+  try {
+    const a1 = h.dispatcher.handleDispatch({ title: 'A1', prompt: '写一个 a1.js', sessionId: 'sess-A' }).taskId
+    const a2 = h.dispatcher.handleDispatch({ title: 'A2', prompt: '写一个 a2.js', sessionId: 'sess-A' }).taskId
+    const b1 = h.dispatcher.handleDispatch({ title: 'B1', prompt: '写一个 b1.js', sessionId: 'sess-B' }).taskId
+    await flushQueue()
+    assert.equal(runner.workers.length, 1)
+    runner.workers[0]!.start()
+
+    const stopping = h.dispatcher.interruptSessionTasks('sess-A')
+    runner.workers[0]!.resolve({ status: 'aborted', report: '' })
+    const stopped = await stopping
+    assert.equal(stopped, 2, 'counts both removed queued item and stopped running item')
+    assert.equal(getTask(h.db, a1)?.status, 'aborted')
+    assert.equal(getTask(h.db, a2)?.status, 'aborted')
+    assert.equal(getTask(h.db, b1)?.status, 'queued', 'other session queue item untouched')
+    assert.equal(
+      h.taskEvents.some((e) => e.taskId === a2 && e.status === 'running'),
+      false
+    )
+
+    await waitFor(() => runner.workers.length >= 2, 'session B item now runs')
+    runner.workers[1]!.start()
+    runner.workers[1]!.resolve({ status: 'done', report: 'b1 ok' })
+    await waitFor(() => getTask(h.db, b1)?.status === 'done', 'b1 done')
+  } finally {
+    for (const w of runner.workers) w.resolve({ status: 'aborted', report: '' })
+    h.router.dispose()
+  }
+})
+
+test('session task queries stay fast over 10,000 history rows', () => {
+  const db = createTestDb()
+  const now = Date.now()
+  const stmt = db.$client.prepare('INSERT INTO tasks (id, title, status, created, prompt) VALUES (?, ?, ?, ?, ?)')
+  db.$client.exec('BEGIN')
+  try {
+    for (let i = 0; i < 10_000; i += 1) {
+      stmt.run(
+        `hist-${i}`,
+        `历史 ${i}`,
+        i % 5 === 0 ? 'done' : i % 3 === 0 ? 'failed' : 'done',
+        new Date(now - (10_000 - i) * 1000).toISOString(),
+        'p'
+      )
+    }
+    db.$client.exec('COMMIT')
+  } catch (err) {
+    db.$client.exec('ROLLBACK')
+    throw err
+  }
+  for (let i = 0; i < 5; i += 1) {
+    const id = `cur-${i}`
+    insertTask(db, {
+      id,
+      title: id,
+      status: i < 2 ? 'running' : 'done',
+      createdAt: new Date(now + i * 1000).toISOString(),
+      sessionId: 'sess-target',
+    })
+  }
+  const start = performance.now()
+  for (let i = 0; i < 50; i += 1) {
+    listSessionTasks(db, 'sess-target')
+  }
+  const elapsedMs = (performance.now() - start) / 50
+  assert.ok(elapsedMs < 100, `average session query over 10k rows took ${elapsedMs.toFixed(2)} ms (budget 100 ms)`)
+  assert.equal(listSessionTasks(db, 'sess-target').length, 5)
+  db.$client.close()
+})
+
+test('crashed executor reporting interrupted after start records interrupted with archive and releases slot to next task', async () => {
+  const dir = makeTempDir()
+  const db = createTestDb()
+  const events: ChatTaskEvent[] = []
+  const startedIds: string[] = []
+  const dispatcher = createTaskDispatcher({
+    db,
+    workspaceRoot: join(dir, 'workspace'),
+    agentDir: dir,
+    workerMode: 'fake',
+    onTaskEvent: (e) => events.push(e),
+    onNotice: () => {},
+    runWorker: async (opts) => {
+      startedIds.push(opts.taskId)
+      if (opts.taskId === firstId) {
+        opts.onStart?.()
+        const sdir = join(dir, 'workers', opts.taskId)
+        mkdirSync(sdir, { recursive: true })
+        writeFileSync(join(sdir, 's.jsonl'), '{"type":"session"}\n')
+        opts.onTurnProgress?.({ turnsUsed: 2, sessionFile: join(sdir, 's.jsonl') })
+        return { status: 'interrupted', report: 'Worker 进程退出时未收到最终结果' }
+      }
+      opts.onStart?.()
+      return { status: 'done', report: 'next task ok' }
+    },
+  })
+  const firstId = dispatcher.handleDispatch({ title: '会中断的任务', prompt: 'p1', sessionId: 'sess-i' }).taskId
+  const secondId = dispatcher.handleDispatch({ title: '下一个任务', prompt: 'p2', sessionId: 'sess-i' }).taskId
+  await waitFor(() => getTask(db, secondId)?.status === 'done', 'next task runs after interrupted task')
+  assert.deepEqual(startedIds, [firstId, secondId], 'FIFO order preserved across interrupted crash')
+  const r1 = getTask(db, firstId)
+  assert.equal(r1?.status, 'interrupted')
+  assert.match(r1?.report ?? '', /未收到最终结果/)
+  assert.equal(r1?.turnsUsed, 2)
+  assert.equal(r1?.sessionFile, 's.jsonl')
+  assert.equal(dispatcher.canResumeTask(r1!), true, 'archive checked and resumable')
+  assert.deepEqual(
+    events.filter((e) => e.taskId === firstId).map((e) => e.status),
+    ['queued', 'running', 'interrupted']
+  )
+  const lastEvent = events.filter((e) => e.taskId === firstId).at(-1)
+  assert.equal(lastEvent?.resumable, true)
+  db.$client.close()
+})
+
+test('dispatcher shutdown stops accepting and refilling, aborts active work and waits for settle once', async () => {
+  const dir = makeTempDir()
+  const db = createTestDb()
+  let releaseFirst!: () => void
+  const firstPromise = new Promise<void>((r) => {
+    releaseFirst = r
+  })
+  let spawnCount = 0
+  const dispatcher = createTaskDispatcher({
+    db,
+    workspaceRoot: join(dir, 'workspace'),
+    agentDir: dir,
+    workerMode: 'fake',
+    onTaskEvent: () => {},
+    onNotice: () => {},
+    runWorker: async (opts) => {
+      spawnCount += 1
+      opts.onStart?.()
+      opts.signal?.addEventListener('abort', () => releaseFirst())
+      await firstPromise
+      return { status: 'aborted', report: '已中止' }
+    },
+  })
+  const id1 = dispatcher.handleDispatch({ title: '运行项', prompt: 'a' }).taskId
+  const id2 = dispatcher.handleDispatch({ title: '排队项', prompt: 'b' }).taskId
+  await waitFor(() => spawnCount === 1, 'first task started')
+  const shutting = dispatcher.shutdown()
+  assert.throws(() => dispatcher.handleDispatch({ title: '不会收2', prompt: 'd' }), /已停止接单/)
+  releaseFirst()
+  await shutting
+  assert.equal(spawnCount, 1, 'queued item never spawned after shutdown')
+  assert.equal(getTask(db, id1)?.status, 'aborted')
+  assert.equal(getTask(db, id2)?.status, 'queued', 'never-started item left queued for restart recovery')
+  await dispatcher.shutdown()
+  db.$client.close()
 })

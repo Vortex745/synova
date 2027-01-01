@@ -10,6 +10,7 @@ export interface SandboxGuardOptions {
   profile: SandboxProfile
   cwd: string
   agentDir?: string
+  vaultDir?: string
   taskId?: string
   taskTitle?: string
   getSandboxMode?: () => SandboxMode
@@ -28,6 +29,7 @@ export function bindSandboxGuard(pi: ExtensionAPI, options: SandboxGuardOptions)
         profile: options.profile,
         cwd: options.cwd,
         agentDir: options.agentDir,
+        vaultDir: options.vaultDir,
       }
     )
 
@@ -76,6 +78,7 @@ export function bindSandboxGuard(pi: ExtensionAPI, options: SandboxGuardOptions)
       summary: decision.summary,
       commandOrPath: decision.commandOrPath,
       reason: decision.reason,
+      input,
       signal: options.signal,
     })
 

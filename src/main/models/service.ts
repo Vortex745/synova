@@ -1,5 +1,4 @@
-import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { eq } from 'drizzle-orm'
 import {
@@ -20,11 +19,22 @@ import {
 } from '../../shared/protocol.ts'
 import type { AppDb } from '../db/client.ts'
 import { settings } from '../db/schema.ts'
-import { createLogger } from '../logger.ts'
 import { MODEL_EMBED, MODEL_LLM, MODEL_OCR, MODEL_RERANK, SILICONFLOW_BASE_URL } from '../rag/config.ts'
 import { createSiliconFlowClient, readRagApiKey, type SiliconFlowClient } from '../rag/siliconflow.ts'
+import { getVault, modelApiKeyVaultKey } from '../secrets/vault.ts'
 
-const modelsLog = createLogger('models')
+export interface InMemoryModelProviderConfig {
+  providerId: string
+  providerName: string
+  baseUrl: string
+  apiKey: string
+  modelId: string
+  modelName: string
+  supportsVision: boolean
+  contextWindow: number
+  maxTokens: number
+  siliconFlowThinkingCompat?: boolean
+}
 
 const MODELS_CONFIG_SETTING_KEY = 'models.config'
 const ROUTER_MODEL_SETTING_KEY = 'router.model'
@@ -36,13 +46,6 @@ const ERROR_MESSAGE_MAX_CHARS = 240
 
 const TINY_TEST_PNG_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFElEQVR4nGP4TyJgGNUwqmH4agAAr639H708R/EAAAAASUVORK5CYII='
-
-const SILICONFLOW_THINKING_COMPAT = {
-  thinkingFormat: 'qwen',
-  supportsReasoningEffort: false,
-  thinkingTokenBudgetField: 'thinking_budget',
-  supportsDeveloperRole: false,
-} as const
 
 export interface ModelSlotSpec {
   slot: ModelSlotId
@@ -208,7 +211,21 @@ function writeStoredModelsMap(
   db: AppDb,
   map: Partial<Record<ModelSlotId, ModelSlotConfig | Record<string, unknown>>>
 ): void {
-  setSettingRaw(db, MODELS_CONFIG_SETTING_KEY, JSON.stringify(map))
+  const vault = getVault(db)
+  const scrubbed: Partial<Record<ModelSlotId, Record<string, unknown>>> = {}
+  for (const slot of MODEL_SLOT_IDS) {
+    const entry = map[slot]
+    if (!entry) continue
+    const copy: Record<string, unknown> = { ...entry }
+    if (typeof copy.apiKey === 'string') {
+      const trimmed = copy.apiKey.trim()
+      if (trimmed) vault.set(modelApiKeyVaultKey(slot), trimmed)
+      else vault.delete(modelApiKeyVaultKey(slot))
+      delete copy.apiKey
+    }
+    scrubbed[slot] = copy
+  }
+  setSettingRaw(db, MODELS_CONFIG_SETTING_KEY, JSON.stringify(scrubbed))
 }
 
 function normalizeSupportsVision(spec: ModelSlotSpec, raw: unknown): boolean {
@@ -217,13 +234,20 @@ function normalizeSupportsVision(spec: ModelSlotSpec, raw: unknown): boolean {
   return typeof raw === 'boolean' ? raw : spec.defaultVision
 }
 
-function hydrateFromStored(slot: ModelSlotId, raw: Record<string, unknown>, fallbackApiKey: string): ModelSlotConfig {
+function hydrateFromStored(
+  db: AppDb,
+  slot: ModelSlotId,
+  raw: Record<string, unknown>,
+  fallbackApiKey: string
+): ModelSlotConfig {
   const spec = MODEL_SLOT_SPECS[slot]
   const baseUrl =
     typeof raw.baseUrl === 'string' && raw.baseUrl.trim().length > 0
       ? normalizeBaseUrl(raw.baseUrl)
       : SILICONFLOW_BASE_URL
-  const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : fallbackApiKey
+  const vaultKey = getVault(db).get(modelApiKeyVaultKey(slot))
+  const apiKey =
+    vaultKey !== undefined ? vaultKey.trim() : typeof raw.apiKey === 'string' ? raw.apiKey.trim() : fallbackApiKey
   const model = typeof raw.model === 'string' && raw.model.trim().length > 0 ? raw.model.trim() : spec.defaultModel
   const supportsVision = normalizeSupportsVision(spec, raw.supportsVision)
   const contextWindow = spec.supportsContextWindowOption
@@ -338,7 +362,7 @@ export function getModelSlotConfig(db: AppDb, slot: ModelSlotId, agentDir?: stri
   if (spec.canFollowPrimary) {
     if (stored && stored.followPrimary === false) {
       return {
-        ...hydrateFromStored(slot, stored, readRagApiKey(db)),
+        ...hydrateFromStored(db, slot, stored, readRagApiKey(db)),
         followPrimary: false,
       }
     }
@@ -375,7 +399,7 @@ export function getModelSlotConfig(db: AppDb, slot: ModelSlotId, agentDir?: stri
   }
 
   if (stored) {
-    return hydrateFromStored(slot, stored, readRagApiKey(db))
+    return hydrateFromStored(db, slot, stored, readRagApiKey(db))
   }
 
   if (slot === 'chat' && agentDir) {
@@ -383,11 +407,12 @@ export function getModelSlotConfig(db: AppDb, slot: ModelSlotId, agentDir?: stri
     if (hydrated) return hydrated
   }
 
+  const slotVaultKey = getVault(db).get(modelApiKeyVaultKey(slot))?.trim()
   return {
     slot,
     protocol: 'openai-compatible',
     baseUrl: SILICONFLOW_BASE_URL,
-    apiKey: readRagApiKey(db),
+    apiKey: slotVaultKey || readRagApiKey(db),
     model: spec.defaultModel,
     supportsVision: spec.defaultVision,
     contextWindow: spec.defaultContextWindow,
@@ -411,20 +436,26 @@ function isSiliconFlowDeepSeek(config: Pick<ModelSlotConfig, 'baseUrl' | 'model'
   return model.includes('deepseek') && !model.includes('ocr')
 }
 
-function writeFileAtomic(filePath: string, content: string): void {
-  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
-  try {
-    writeFileSync(tmpPath, content, 'utf8')
-    renameSync(tmpPath, filePath)
-  } catch (err) {
-    try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath)
-    } catch {}
-    throw err
+export function buildInMemoryModelProvider(config: ModelSlotConfig): InMemoryModelProviderConfig {
+  const spec = MODEL_SLOT_SPECS[config.slot]
+  const providerId = spec.piProviderId ?? (config.slot === 'worker' ? 'synova-worker' : 'synova-chat')
+  const providerName = spec.piProviderName ?? (config.slot === 'worker' ? 'Synova Worker' : 'Synova Chat')
+  const maxTokens = Math.min(8192, Math.max(1024, Math.floor(config.contextWindow / 4)))
+  return {
+    providerId,
+    providerName,
+    baseUrl: config.baseUrl,
+    apiKey: config.apiKey || 'not-required',
+    modelId: config.model,
+    modelName: config.model,
+    supportsVision: config.supportsVision,
+    contextWindow: config.contextWindow,
+    maxTokens,
+    ...(isSiliconFlowDeepSeek(config) ? { siliconFlowThinkingCompat: true } : {}),
   }
 }
 
-export function syncPiModelsJson(db: AppDb, agentDir: string, slotsToSync?: readonly ('chat' | 'worker')[]): void {
+export function syncPiModelRefs(db: AppDb, agentDir?: string, slotsToSync?: readonly ('chat' | 'worker')[]): void {
   const storedMap = readStoredModelsMap(db)
   const targetSet = new Set<'chat' | 'worker'>()
 
@@ -439,68 +470,17 @@ export function syncPiModelsJson(db: AppDb, agentDir: string, slotsToSync?: read
     targetSet.add('worker')
   }
 
-  const targetSlots = (['chat', 'worker'] as const).filter((slot) => targetSet.has(slot))
-  if (targetSlots.length === 0) return
-
-  const modelsPath = join(agentDir, 'models.json')
-  const currentText = existsSync(modelsPath) ? readFileSync(modelsPath, 'utf8') : undefined
-  let file: Record<string, unknown> = {}
-  if (currentText !== undefined) {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(currentText)
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
-      throw new Error(`models.json 格式损坏，无法同步模型配置：${reason}`, { cause: err })
-    }
-    if (!isRecord(parsed)) {
-      throw new Error('models.json 顶层内容必须是 JSON 对象，无法同步模型配置')
-    }
-    file = { ...parsed }
-  }
-
-  const providers: Record<string, unknown> = isRecord(file.providers) ? { ...file.providers } : {}
-  file.providers = providers
-
-  for (const slot of targetSlots) {
+  for (const slot of (['chat', 'worker'] as const).filter((s) => targetSet.has(s))) {
     const spec = MODEL_SLOT_SPECS[slot]
-    if (!spec.piProviderId || !spec.piProviderName) continue
+    if (!spec.piProviderId) continue
     const config = getModelSlotConfig(db, slot, agentDir)
-    const maxTokens = Math.min(8192, Math.max(1024, Math.floor(config.contextWindow / 4)))
-    providers[spec.piProviderId] = {
-      name: spec.piProviderName,
-      api: 'openai-completions',
-      baseUrl: config.baseUrl,
-      apiKey: config.apiKey || 'not-required',
-      models: [
-        {
-          id: config.model,
-          name: config.model,
-          input: config.supportsVision ? ['text', 'image'] : ['text'],
-          contextWindow: config.contextWindow,
-          maxTokens,
-          ...(isSiliconFlowDeepSeek(config) ? { reasoning: true, compat: SILICONFLOW_THINKING_COMPAT } : {}),
-        },
-      ],
-    }
-
     const settingKey = slot === 'chat' ? ROUTER_MODEL_SETTING_KEY : WORKER_MODEL_SETTING_KEY
     setSettingRaw(db, settingKey, `${spec.piProviderId}/${config.model}`)
   }
-
-  const serialized = JSON.stringify(file, null, 2)
-  if (serialized !== currentText) {
-    mkdirSync(agentDir, { recursive: true })
-    writeFileAtomic(modelsPath, serialized)
-  }
 }
 
-export function syncConfiguredPiModels(db: AppDb, agentDir: string): void {
-  try {
-    syncPiModelsJson(db, agentDir)
-  } catch (err) {
-    modelsLog.warn('startup syncConfiguredPiModels skipped:', err)
-  }
+export function syncConfiguredPiModels(db: AppDb, agentDir?: string): void {
+  syncPiModelRefs(db, agentDir)
 }
 
 function scrubSecret(message: string, apiKey: string): string {
@@ -771,7 +751,7 @@ export async function saveModelSlotConfig(
     writeStoredModelsMap(db, storedMap)
 
     if (input.slot === 'worker') {
-      syncPiModelsJson(db, agentDir, ['worker'])
+      syncPiModelRefs(db, agentDir, ['worker'])
     }
 
     const effective = getModelSlotConfig(db, input.slot, agentDir)
@@ -812,7 +792,7 @@ export async function saveModelSlotConfig(
   writeStoredModelsMap(db, storedMap)
 
   if (input.slot === 'chat' || input.slot === 'worker') {
-    syncPiModelsJson(db, agentDir, [input.slot])
+    syncPiModelRefs(db, agentDir, [input.slot])
   }
 
   let appliedImmediately = true

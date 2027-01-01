@@ -24,6 +24,7 @@ import {
   listSkills,
   loadEnabledUserSkills,
   loadWorkerEffectiveSkills,
+  loadWorkerEffectiveSkillsWithMap,
   readSkillDetail,
   toggleSkill,
 } from './service.ts'
@@ -430,4 +431,34 @@ describe('skills service', () => {
       close()
     }
   })
+})
+
+it('loadWorkerEffectiveSkillsWithMap applies enable map without reading SQLite and includes builtins', () => {
+  const dir = makeTempDir()
+  const agentDir = join(dir, 'pi-agent')
+  const globalDir = join(dir, 'global-skills')
+  const { db, close } = makeTestDb()
+  try {
+    const sourceSkillDir = join(dir, 'source-skill')
+    writeSkill(sourceSkillDir, 'custom-demo-skill', '测试用户技能')
+    importSkill(db, agentDir, { sourcePath: sourceSkillDir }, globalDir)
+    const card = listSkills(db, agentDir, globalDir).skills.find((s) => s.name === 'custom-demo-skill')
+    assert.ok(card, 'skill imported and listed')
+    assert.equal(card.id, `imported:${card.name}`)
+
+    const enabledRes = loadWorkerEffectiveSkillsWithMap({ [card.id]: true }, dir, agentDir, globalDir)
+    assert.ok(
+      enabledRes.skills.some((s) => s.name === 'custom-demo-skill'),
+      'enabled user skill loaded from map'
+    )
+    assert.ok(
+      enabledRes.skills.some((s) => s.name === 'file-edit'),
+      'builtin worker skill present'
+    )
+
+    const disabledRes = loadWorkerEffectiveSkillsWithMap({ [card.id]: false }, dir, agentDir, globalDir)
+    assert.ok(!disabledRes.skills.some((s) => s.name === 'custom-demo-skill'), 'disabled user skill excluded from map')
+  } finally {
+    close()
+  }
 })

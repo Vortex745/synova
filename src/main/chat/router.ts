@@ -32,10 +32,12 @@ import {
   type ChatNoticeEvent,
   type ChatStreamEvent,
   type ChatThinkingEvent,
+  type ApprovalSource,
   type ThinkingLevel,
 } from '../../shared/protocol.ts'
 import {
   buildStructuredSystemPrompt,
+  createInMemoryRealModelRuntime,
   driveFakeAssistantStream,
   errorMessageOf,
   extractUserMetaBlocks,
@@ -64,8 +66,10 @@ import {
   USER_ENVELOPE_MARKER,
   type AgentMode,
   type PromptToolContribution,
+  type RuntimeProviderSpec,
   type ScriptedTurn,
 } from './pi-shared.ts'
+import type { SecretVault } from '../secrets/vault.ts'
 import {
   appendPauseCheckpoint,
   extractTurnUserPrompt,
@@ -92,6 +96,9 @@ type AgentSession = Awaited<ReturnType<typeof createAgentSession>>['session']
 export interface DispatchInput {
   title: string
   prompt: string
+  source?: ApprovalSource
+  dependsOn?: string[]
+  exclusive?: boolean
 }
 
 export type OnDispatchTask = (input: DispatchInput) => { taskId: string } | Promise<{ taskId: string }>
@@ -111,7 +118,7 @@ export type OnSearchKnowledge = (query: string, docId?: string) => Promise<strin
 
 export type OnInterruptTask = (taskId?: string) => Promise<{ ok: boolean; message: string }>
 
-export type OnResumeTask = (taskId?: string) => Promise<{ ok: boolean; message: string }>
+export type OnResumeTask = (taskId?: string, source?: ApprovalSource) => Promise<{ ok: boolean; message: string }>
 
 export interface RouterOptions {
   mode: AgentMode
@@ -119,6 +126,12 @@ export interface RouterOptions {
   /** 仅用于 SessionManager 会话发现与落盘目录分组，缺省跟随 cwd */
   sessionCwd?: string
   agentDir?: string
+  /** 集中加密仓库目录：硬拒绝智能体读写访问 */
+  vaultDir?: string
+  /** 提供时从 Vault 读取 MCP 配置（不落盘 pi-agent/mcp.json） */
+  mcpVault?: SecretVault
+  /** 零落盘内存模型配置：优先于 agentDir/models.json */
+  realModelConfig?: RuntimeProviderSpec
   /** 提供时启用持久会话（continueRecent：有则继续最近会话、无则新建，文件直接落在该目录）；缺省 inMemory */
   sessionDir?: string
   /** true 时强制新建会话（"新会话"功能）；缺省 false=continueRecent 续最近会话 */
@@ -168,8 +181,24 @@ export interface ThinkingStatus {
   availableLevels: ThinkingLevel[]
 }
 
+export interface RouterSendOptions {
+  messageId?: string
+  source?: ApprovalSource
+}
+
+export interface PendingInputInfo {
+  id: string
+  text: string
+  images?: ImageContent[]
+  source?: ApprovalSource
+}
+
 export interface Router {
-  send: (text: string, images?: ImageContent[]) => Promise<string>
+  send: (text: string, images?: ImageContent[], options?: RouterSendOptions) => Promise<string>
+  /** 尚未开始执行的缓冲输入（追问），用于切换前提示取消数量 */
+  getPendingInputs: (filter?: { source?: ApprovalSource }) => PendingInputInfo[]
+  /** 取消尚未执行的缓冲输入并保留正在生成的当前轮；返回被取消的原条目（含顺序） */
+  cancelPendingInputs: (filter?: { source?: ApprovalSource }) => PendingInputInfo[]
   /** 当前模型声明的输入模态与富输入限制（供 UI 门控图片入口与前端提示） */
   getInputCapabilities: () => ChatInputCapabilities
   /** 用户叫停当前 run：无活跃 run 时 no-op；被叫停的消息以 stopReason='aborted' 终结（非 error），缓冲照常泵出 */
@@ -592,7 +621,10 @@ function createRouterBashTool(cwd: string) {
 }
 
 // dispatch_task：把重活派给独立 Worker。taskId 由主进程生成，通过工具返回值回给模型
-function createDispatchTool(onDispatchTask: OnDispatchTask | undefined) {
+function createDispatchTool(
+  onDispatchTask: OnDispatchTask | undefined,
+  turnSourceRef: { get: () => ApprovalSource | undefined }
+) {
   return defineTool({
     name: 'dispatch_task',
     label: '派发任务',
@@ -601,18 +633,40 @@ function createDispatchTool(onDispatchTask: OnDispatchTask | undefined) {
     promptSnippet: '派发写文件、改代码、多步或并行执行任务给独立 Worker',
     promptGuidelines: [
       '问答、知识检索和单步只读命令直接完成；写文件、改代码、多步或并行任务用 dispatch_task 派发给独立 Worker，不要自己执行。',
+      '互不依赖的任务直接连续派发，不要填写 dependsOn，系统会根据本机可用内存与接口限流状态自动并行；后一步必须等前一步产物时填写 dependsOn（前置 taskId），涉及共享文件/配置修改或破坏性变更时设 exclusive: true。',
       '派发任务异步执行，完成后以 [task-report] 注回本会话，届时向用户简短转述；期间按需用 task_status 查询、interrupt_task 叫停或 resume_task 断点续跑。',
     ],
     parameters: Type.Object({
       title: Type.String({ description: '任务的简短标题' }),
       prompt: Type.String({ description: '给 Worker 的完整任务指令' }),
+      dependsOn: Type.Optional(
+        Type.Array(Type.String(), {
+          description: '可选：必须先完成（status=done）的前置 taskId 列表；互不相干的任务不要填写',
+        })
+      ),
+      exclusive: Type.Optional(
+        Type.Boolean({
+          description: '可选：设为 true 表示独占执行（如修改共享配置文件或破坏性变更），等其他运行项结束后单独运行',
+        })
+      ),
     }),
     execute: async (_toolCallId, params) => {
       if (!onDispatchTask) {
-        return { content: [{ type: 'text', text: '任务派发未配置，无法执行' }], details: undefined }
+        return { content: [{ type: 'text', text: '任务派发未配置，无法执行' }], details: undefined, isError: true }
       }
-      const { taskId } = await onDispatchTask({ title: params.title, prompt: params.prompt })
-      return { content: [{ type: 'text', text: `任务已启动（id: ${taskId}）` }], details: undefined }
+      try {
+        const turnSource = turnSourceRef.get()
+        const { taskId } = await onDispatchTask({
+          title: params.title,
+          prompt: params.prompt,
+          ...(turnSource ? { source: turnSource } : {}),
+          ...(params.dependsOn && params.dependsOn.length > 0 ? { dependsOn: params.dependsOn } : {}),
+          ...(params.exclusive ? { exclusive: true } : {}),
+        })
+        return { content: [{ type: 'text', text: `任务已排队（id: ${taskId}）` }], details: undefined }
+      } catch (err) {
+        return { content: [{ type: 'text', text: errorMessageOf(err) }], details: undefined, isError: true }
+      }
     },
   })
 }
@@ -622,7 +676,7 @@ function createTaskStatusTool(onTaskStatus: OnTaskStatus | undefined) {
   return defineTool({
     name: 'task_status',
     label: '任务状态',
-    description: '查询任务列表与状态（id/标题/状态/创建与结束时间）。不传 taskId 返回全部任务。',
+    description: '查询当前会话的任务列表与状态（id/标题/状态/创建与结束时间）。不传 taskId 返回本会话全部任务。',
     promptSnippet: '查询后台任务列表与状态',
     parameters: Type.Object({
       taskId: Type.Optional(Type.String({ description: '只查这一个任务' })),
@@ -633,7 +687,7 @@ function createTaskStatusTool(onTaskStatus: OnTaskStatus | undefined) {
       }
       const rows = await onTaskStatus(params.taskId || undefined)
       if (rows.length === 0) {
-        const message = params.taskId ? `任务不存在：${params.taskId}` : '当前没有任务'
+        const message = params.taskId ? `任务不存在：${params.taskId}` : '当前会话没有任务'
         return { content: [{ type: 'text', text: message }], details: undefined, isError: params.taskId !== undefined }
       }
       const lines = rows.map(
@@ -669,7 +723,10 @@ function createInterruptTool(onInterruptTask: OnInterruptTask | undefined) {
 }
 
 // resume_task：从断点续跑已中止或重启中断的 Worker 任务
-function createResumeTaskTool(onResumeTask: OnResumeTask | undefined) {
+function createResumeTaskTool(
+  onResumeTask: OnResumeTask | undefined,
+  turnSourceRef: { get: () => ApprovalSource | undefined }
+) {
   return defineTool({
     name: 'resume_task',
     label: '续跑任务',
@@ -683,7 +740,7 @@ function createResumeTaskTool(onResumeTask: OnResumeTask | undefined) {
       if (!onResumeTask) {
         return { content: [{ type: 'text', text: '任务续跑未配置' }], details: undefined, isError: true }
       }
-      const result = await onResumeTask(params.taskId || undefined)
+      const result = await onResumeTask(params.taskId || undefined, turnSourceRef.get())
       return { content: [{ type: 'text', text: result.message }], details: undefined, isError: !result.ok }
     },
   })
@@ -856,12 +913,12 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
   // 长期记忆（≤2000 字全局事实 + 专题目录）以独立低权威 <long_term_memory> 节在会话启动时冻结注入，保 KV 缓存不中途突变
   const memorySnapshot = agentDir ? readMemorySnapshot(agentDir) : undefined
   const memorySection = memorySnapshot ? formatMemorySnapshotSection(memorySnapshot) : undefined
-  // 内置 exec 四件套仍被 noTools:'builtin' 排除；bash 作为显式注册的自定义工具放行（见 router.test.ts 的工具集契约）
+  const turnSourceRef: { get: () => ApprovalSource | undefined } = { get: () => undefined }
   const customTools = [
     createRouterBashTool(toolCwd),
-    createDispatchTool(onDispatchTask),
+    createDispatchTool(onDispatchTask, turnSourceRef),
     createInterruptTool(onInterruptTask),
-    createResumeTaskTool(onResumeTask),
+    createResumeTaskTool(onResumeTask, turnSourceRef),
     createTaskStatusTool(onTaskStatus),
     createSearchKnowledgeTool(onSearchKnowledge),
     ...(agentDir
@@ -898,9 +955,9 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
   let session: AgentSession
   // MCP 配置与 skills 都随 Router 创建读定一次（配置变更不热载，随 Router 重建生效，同 models.json/AGENTS.md 语义）。
   // 启动期错误（mcp.json 解析/校验、skills 诊断）走 chat:notice，聊天里可见但不中断会话
-  const mcpConfig = agentDir ? await loadAppMcpConfig(agentDir) : { servers: [], errors: [] }
+  const mcpConfig = agentDir ? await loadAppMcpConfig(agentDir, options.mcpVault) : { servers: [], errors: [] }
   const mcpErrors = new Map<string, string>()
-  const mcpPathPrefix = agentDir ? `${join(agentDir, 'mcp.json')}: ` : ''
+  const mcpPathPrefix = options.mcpVault ? 'vault://mcp.config: ' : agentDir ? `${join(agentDir, 'mcp.json')}: ` : ''
   for (const message of mcpConfig.errors) {
     onNotice({ kind: 'extension-warning', message })
     const match = /(?:server|invalid server name)\s+"([^"]+)"/.exec(message)
@@ -939,6 +996,7 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
     profile: 'router-readonly',
     cwd: toolCwd,
     agentDir,
+    vaultDir: options.vaultDir,
   })
   // MCP 扩展随 Router 注入；pi-subagents 只挂 Worker（Router 不留重叠委派路径），此处不加载子代理扩展
   const extensions = await loadAppExtensions({
@@ -988,17 +1046,21 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
       customTools,
     }))
   } else {
-    if (agentDir && !hasModelConfig(agentDir)) {
-      onNotice({
-        kind: 'model-not-configured',
-        message: `未配置模型：请将 models.json 与 auth.json 放入 ${agentDir}（OpenAI 兼容 provider 格式），或改用 fake 模式`,
-      })
-    }
     let explicitModel: { model: Model<Api>; modelRuntime: ModelRuntime } | undefined
-    if (options.realModelId && agentDir) {
-      explicitModel = await resolveRealModel(agentDir, options.realModelId)
-      if (!explicitModel) {
-        routerLog.warn(`router.model "${options.realModelId}" not found, falling back to first available model`)
+    if (options.realModelConfig) {
+      explicitModel = await createInMemoryRealModelRuntime(options.realModelConfig)
+    } else {
+      if (agentDir && !hasModelConfig(agentDir)) {
+        onNotice({
+          kind: 'model-not-configured',
+          message: '未配置模型：请在设置中心的「模型」面板完成配置，或改用 fake 模式',
+        })
+      }
+      if (options.realModelId && agentDir) {
+        explicitModel = await resolveRealModel(agentDir, options.realModelId)
+        if (!explicitModel) {
+          routerLog.warn(`router.model "${options.realModelId}" not found, falling back to first available model`)
+        }
       }
     }
     ;({ session } = await createAgentSession({
@@ -1063,7 +1125,7 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
     },
   })
 
-  return new RouterLoop({
+  const loop = new RouterLoop({
     session,
     acpEnabled,
     mcpErrors,
@@ -1077,6 +1139,8 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
     onTurnSettled: options.onTurnSettled,
     getLLMCallCount: () => llmCalls,
   })
+  turnSourceRef.get = () => loop.getTurnSource()
+  return loop
 }
 
 // 压缩事件 seq 用进程级计数：切模式/新会话会重建 RouterLoop 而渲染层时间线不清空，
@@ -1288,15 +1352,44 @@ class RouterLoop implements Router {
     return this.actor.getSnapshot().context.currentIds
   }
 
-  async send(text: string, images?: ImageContent[]): Promise<string> {
+  async send(text: string, images?: ImageContent[], options?: RouterSendOptions): Promise<string> {
     if (this.isDisposed()) throw new Error('router disposed')
-    const id = randomUUID()
+    const id = options?.messageId ?? randomUUID()
+    const snap = this.actor.getSnapshot()
+    if (
+      snap.context.doneIds.has(id) ||
+      snap.context.currentIds.includes(id) ||
+      snap.context.pendingBuffer.some((item) => item.id === id)
+    ) {
+      throw new Error(`消息编号已使用：${id}`)
+    }
     const normalizedImages = images && images.length > 0 ? images : undefined
     this.actor.send({
       type: 'SEND',
-      item: { id, text, ...(normalizedImages ? { images: normalizedImages } : {}) },
+      item: {
+        id,
+        text,
+        ...(normalizedImages ? { images: normalizedImages } : {}),
+        ...(options?.source ? { source: options.source } : {}),
+      },
     })
     return id
+  }
+
+  getPendingInputs(filter?: { source?: ApprovalSource }): PendingInputInfo[] {
+    const buf = this.actor.getSnapshot().context.pendingBuffer
+    return filter?.source !== undefined ? buf.filter((item) => item.source === filter.source) : [...buf]
+  }
+
+  cancelPendingInputs(filter?: { source?: ApprovalSource }): PendingInputInfo[] {
+    const matched = this.getPendingInputs(filter)
+    if (matched.length > 0) {
+      this.actor.send({
+        type: 'CANCEL_PENDING',
+        ...(filter?.source !== undefined ? { source: filter.source } : {}),
+      })
+    }
+    return matched
   }
 
   getInputCapabilities(): ChatInputCapabilities {
@@ -1411,6 +1504,10 @@ class RouterLoop implements Router {
 
   getLLMCallCount(): number {
     return this.deps.getLLMCallCount()
+  }
+
+  getTurnSource(): ApprovalSource | undefined {
+    return this.actor.getSnapshot().context.currentSource
   }
 
   requestCompression(): Promise<string> {

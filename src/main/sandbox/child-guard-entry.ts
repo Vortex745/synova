@@ -21,6 +21,9 @@ export default function (pi: ExtensionAPI): void {
     get agentDir() {
       return lookupWorkerGuardBinding(boundCwd)?.agentDir ?? process.env.PI_CODING_AGENT_DIR
     },
+    get vaultDir() {
+      return lookupWorkerGuardBinding(boundCwd)?.vaultDir
+    },
     get taskId() {
       return lookupWorkerGuardBinding(boundCwd)?.taskId
     },

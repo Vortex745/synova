@@ -110,19 +110,19 @@ export function Sidebar({
 
   const createSession = () => {
     onSelectView?.('chat')
-    void window.api
-      .newChatSession()
-      .then(refresh)
-      .catch(() => {})
+    void useChatStore
+      .getState()
+      .startNewSession()
+      .then(() => refresh())
     onNavigate?.()
   }
 
   const openSession = (id: string) => {
     onSelectView?.('chat')
-    void window.api
-      .switchChatSession(id)
-      .then(refresh)
-      .catch(() => {})
+    void useChatStore
+      .getState()
+      .switchSession(id)
+      .then(() => refresh())
     onNavigate?.()
   }
 

@@ -4,7 +4,7 @@ import { createActor, waitFor } from 'xstate'
 import { createTaskMachine, type TaskWorkerOutcome } from './task-machine.ts'
 
 describe('taskMachine', () => {
-  it('progresses queued -> running -> done and finalizes once', async () => {
+  it('progresses initializing -> running (only after WORKER_STARTED) -> done and finalizes once', async () => {
     const events: string[] = []
     let resolveWorker!: (outcome: TaskWorkerOutcome) => void
     let workerDone = new Promise<void>(() => {})
@@ -20,18 +20,16 @@ describe('taskMachine', () => {
         return p
       },
       awaitWorkerSettled: () => workerDone,
-      canResumeFile: () => true,
       onStarted: () => events.push('running'),
-      onResumeStarted: () => events.push('resumed'),
       onTurnProgress: ({ turnsUsed }) => events.push(`turn:${turnsUsed}`),
       onFinalize: ({ status, report }) => events.push(`${status}:${report ?? ''}`),
     })
 
     const actor = createActor(machine, {
-      input: { taskId: 't1', title: 'Task 1', prompt: 'do it', initialStatus: 'queued' },
+      input: { taskId: 't1', title: 'Task 1', prompt: 'do it' },
     })
     actor.start()
-    assert.deepEqual(actor.getSnapshot().value, { executing: 'queued' })
+    assert.deepEqual(actor.getSnapshot().value, { executing: 'initializing' })
 
     actor.send({ type: 'WORKER_STARTED' })
     assert.deepEqual(actor.getSnapshot().value, { executing: 'running' })
@@ -43,9 +41,8 @@ describe('taskMachine', () => {
     assert.equal(actor.getSnapshot().value, 'done')
     assert.deepEqual(events, ['running', 'turn:2', 'done:all good'])
 
-    // Post-final INTERRUPT / RESUME are ignored
     actor.send({ type: 'INTERRUPT' })
-    actor.send({ type: 'RESUME', resumeSessionFile: 's.jsonl', initialTurns: 2, prompt: 'again' })
+    actor.send({ type: 'WORKER_STARTED' })
     assert.equal(actor.getSnapshot().value, 'done')
     assert.deepEqual(events, ['running', 'turn:2', 'done:all good'])
   })
@@ -68,19 +65,16 @@ describe('taskMachine', () => {
         })
       },
       awaitWorkerSettled: () => settled,
-      canResumeFile: () => true,
       onStarted: vi.fn<() => void>(),
-      onResumeStarted: vi.fn<() => void>(),
       onTurnProgress: vi.fn<() => void>(),
       onFinalize: ({ status }) => finalized.push(status),
     })
 
     const actor = createActor(machine, {
-      input: { taskId: 't2', title: 'Race', prompt: 'race', initialStatus: 'queued' },
+      input: { taskId: 't2', title: 'Race', prompt: 'race' },
     })
     actor.start()
     actor.send({ type: 'WORKER_STARTED' })
-    // Compete in the same tick
     actor.send({ type: 'INTERRUPT' })
     resolveWorker({ status: 'done', report: 'late done' })
     await Promise.resolve()
@@ -92,7 +86,7 @@ describe('taskMachine', () => {
     assert.deepEqual(finalized, ['aborted'])
   })
 
-  it('interrupting while queued settles directly to aborted without emitting running', async () => {
+  it('interrupting during initialization never emits running and settles to aborted', async () => {
     const started = vi.fn<() => void>()
     const finalized: string[] = []
     let resolveSettled!: () => void
@@ -108,17 +102,16 @@ describe('taskMachine', () => {
           })
         }),
       awaitWorkerSettled: () => settled,
-      canResumeFile: () => true,
       onStarted: started,
-      onResumeStarted: vi.fn<() => void>(),
       onTurnProgress: vi.fn<() => void>(),
       onFinalize: ({ status }) => finalized.push(status),
     })
 
     const actor = createActor(machine, {
-      input: { taskId: 't3', title: 'Queued abort', prompt: 'p', initialStatus: 'queued' },
+      input: { taskId: 't3', title: 'Init abort', prompt: 'p' },
     })
     actor.start()
+    assert.deepEqual(actor.getSnapshot().value, { executing: 'initializing' })
     actor.send({ type: 'INTERRUPT' })
     await waitFor(actor, (s) => s.matches('aborted'))
 
@@ -126,42 +119,64 @@ describe('taskMachine', () => {
     assert.deepEqual(finalized, ['aborted'])
   })
 
-  it('allows RESUME only when resume file guard passes and preserves initialTurns', async () => {
-    const resumedTurns: number[] = []
+  it('resume input preserves turns and archive and starts running only on WORKER_STARTED', async () => {
+    const seen: Array<{ turnsUsed: number; resumeSessionFile?: string }> = []
+    const started = vi.fn<() => void>()
     let resolveWorker!: (outcome: TaskWorkerOutcome) => void
     const machine = createTaskMachine({
       runWorker: ({ context }) => {
-        resumedTurns.push(context.turnsUsed)
+        seen.push({ turnsUsed: context.turnsUsed, resumeSessionFile: context.resumeSessionFile })
         return new Promise<TaskWorkerOutcome>((resolve) => {
           resolveWorker = resolve
         })
       },
       awaitWorkerSettled: async () => {},
-      canResumeFile: (path) => path.endsWith('.jsonl'),
-      onStarted: vi.fn<() => void>(),
-      onResumeStarted: vi.fn<() => void>(),
+      onStarted: started,
       onTurnProgress: vi.fn<() => void>(),
       onFinalize: vi.fn<() => void>(),
     })
 
     const actor = createActor(machine, {
-      input: { taskId: 't4', title: 'Resume', prompt: 'p', initialStatus: 'interrupted' },
+      input: {
+        taskId: 't4',
+        title: 'Resume',
+        prompt: 'continue',
+        resumeSessionFile: '/tmp/s.jsonl',
+        initialTurns: 3,
+      },
     })
     actor.start()
-    assert.equal(actor.getSnapshot().value, 'interrupted')
+    assert.deepEqual(actor.getSnapshot().value, { executing: 'initializing' })
+    assert.equal(started.mock.calls.length, 0)
+    assert.deepEqual(seen, [{ turnsUsed: 3, resumeSessionFile: '/tmp/s.jsonl' }])
 
-    // Missing/invalid file rejected by guard
-    actor.send({ type: 'RESUME', resumeSessionFile: '', initialTurns: 3, prompt: 'p' })
-    assert.equal(actor.getSnapshot().value, 'interrupted')
-    assert.equal(resumedTurns.length, 0)
-
-    // Valid .jsonl resumes into executing.running with turns preserved
-    actor.send({ type: 'RESUME', resumeSessionFile: '/tmp/s.jsonl', initialTurns: 3, prompt: 'p' })
+    actor.send({ type: 'WORKER_STARTED' })
     assert.deepEqual(actor.getSnapshot().value, { executing: 'running' })
-    assert.deepEqual(resumedTurns, [3])
+    assert.equal(started.mock.calls.length, 1)
 
     resolveWorker({ status: 'done', report: 'ok' })
     await waitFor(actor, (s) => s.status === 'done')
     assert.equal(actor.getSnapshot().value, 'done')
+  })
+})
+
+describe('taskMachine interrupted outcome', () => {
+  it('maps interrupted outcome from executor to interrupted state and single finalize', async () => {
+    const finalized: Array<{ status: string; report?: string }> = []
+    const machine = createTaskMachine({
+      runWorker: async () => ({ status: 'interrupted', report: '进程异常退出' }),
+      awaitWorkerSettled: async () => {},
+      onStarted: () => {},
+      onTurnProgress: () => {},
+      onFinalize: ({ status, report }) => finalized.push({ status, report }),
+    })
+    const actor = createActor(machine, {
+      input: { taskId: 'ti1', title: 'T', prompt: 'p' },
+    })
+    actor.start()
+    actor.send({ type: 'WORKER_STARTED' })
+    await waitFor(actor, (s) => s.status === 'done')
+    assert.equal(actor.getSnapshot().value, 'interrupted')
+    assert.deepEqual(finalized, [{ status: 'interrupted', report: '进程异常退出' }])
   })
 })

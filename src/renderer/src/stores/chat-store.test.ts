@@ -287,11 +287,11 @@ test('dropLastAssistantTurn enters the waiting state for the regenerated turn', 
   assert.equal(useChatStore.getState().awaitingReply, true, 'regenerate shows the dots until the new turn starts')
 })
 
-test('notice clears the waiting state', () => {
+test('ordinary notice never clears the waiting state', () => {
   reset()
   useChatStore.setState({ awaitingReply: true })
   useChatStore.getState().applyChatNotice({ kind: 'model-not-configured', message: '未配置模型' })
-  assert.equal(useChatStore.getState().awaitingReply, false)
+  assert.equal(useChatStore.getState().awaitingReply, true)
 })
 
 test('applyChatContext stores the model-side context status', () => {
@@ -732,7 +732,13 @@ test('sendMessage stores optimistic images/textFiles and forwards rich options t
     assert.equal(calls.length, 1)
     assert.equal(calls[0].text, '')
     assert.equal(calls[0].attachments, undefined)
-    assert.deepEqual(calls[0].options, { imageIds: ['img-1'], textFiles })
+    assert.deepEqual(calls[0].options, {
+      imageIds: ['img-1'],
+      textFiles,
+      clientMessageId: calls[0].options?.clientMessageId,
+      targetSessionId: 'sess-vision',
+    })
+    assert.ok(typeof calls[0].options?.clientMessageId === 'string' && calls[0].options.clientMessageId.length > 0)
   } finally {
     host.window = previous
   }
@@ -918,4 +924,269 @@ test('tool output stays on the matching row until session reset', () => {
   assert.equal(line.output, '完成')
   store.applyChatHistory({ reset: true, messages: [] })
   assert.deepEqual(useChatStore.getState().toolLinesByKey, {})
+})
+
+test('task events carry sessionId and report, update one row in place, and ignore other sessions', () => {
+  reset()
+  useChatStore.setState({ currentSessionId: 'sess-1' })
+  const store = useChatStore.getState()
+
+  store.applyChatTaskEvent({ taskId: 't1', title: '写文件', status: 'queued', sessionId: 'sess-1' })
+  store.applyChatTaskActivity({ taskId: 't1', seq: 1, kind: 'tool', label: '其他会话预览', sessionId: 'sess-2' })
+  store.applyChatTaskEvent({ taskId: 't2', title: '别的会话', status: 'running', sessionId: 'sess-2' })
+  store.applyChatTaskEvent({
+    taskId: 't1',
+    title: '写文件',
+    status: 'done',
+    report: '已完成写文件',
+    sessionId: 'sess-2',
+  })
+
+  let state = useChatStore.getState()
+  assert.deepEqual(state.taskLinesById, {
+    t1: { taskId: 't1', title: '写文件', status: 'queued', time: state.taskLinesById.t1!.time, resumable: false },
+  })
+  assert.deepEqual(state.activityByTaskId, {})
+
+  store.applyChatTaskEvent({ taskId: 't1', title: '写文件', status: 'running', sessionId: 'sess-1' })
+  store.applyChatTaskActivity({ taskId: 't1', seq: 1, kind: 'tool', label: '写 a.js', sessionId: 'sess-1' })
+  store.applyChatTaskEvent({
+    taskId: 't1',
+    title: '写文件',
+    status: 'done',
+    report: '已生成 a.js',
+    sessionId: 'sess-1',
+  })
+
+  state = useChatStore.getState()
+  assert.equal(state.taskLinesById.t1?.status, 'done')
+  assert.equal(state.taskLinesById.t1?.report, '已生成 a.js')
+  assert.equal(state.timelineRefs.filter((r) => r.kind === 'task').length, 1)
+  assert.deepEqual(state.activityByTaskId, {}, 'terminal task event clears activity preview')
+})
+
+test('history restore and reload merge session tasks by taskId without duplicates or stale regression', () => {
+  reset()
+  const store = useChatStore.getState()
+  const snap1 = {
+    taskId: 't1',
+    title: '任务一',
+    status: 'queued' as const,
+    sessionId: 's1',
+    created: '2026-01-01T00:00:01.000Z',
+  }
+  const snap2 = {
+    taskId: 't2',
+    title: '任务二',
+    status: 'interrupted' as const,
+    report: '执行中断',
+    resumable: true,
+    sessionId: 's1',
+    created: '2026-01-01T00:00:02.000Z',
+  }
+
+  store.applyChatHistory({ sessionId: 's1', messages: [], reset: true, tasks: [snap1, snap2] })
+  store.applyChatHistory({ sessionId: 's2', messages: [], reset: true, tasks: [] })
+  assert.equal(Object.keys(useChatStore.getState().taskLinesById).length, 0)
+  store.applyChatTaskEvent({ taskId: 't9', title: 's2 任务', status: 'running', sessionId: 's2' })
+
+  store.applyChatHistory({ sessionId: 's1', messages: [], reset: true, tasks: [snap1, snap2] })
+  useChatStore.getState().applyChatTaskEvent({
+    taskId: 't1',
+    title: '任务一',
+    status: 'done',
+    report: '刚完成',
+    sessionId: 's1',
+  })
+  store.applyChatHistory({
+    sessionId: 's1',
+    messages: [],
+    tasks: [
+      { ...snap1, status: 'queued' },
+      snap2,
+      {
+        taskId: 't3',
+        title: '无归属旧行',
+        status: 'done' as const,
+        created: '2026-01-01T00:00:03.000Z',
+      },
+    ],
+  })
+
+  const state = useChatStore.getState()
+  assert.equal(state.currentSessionId, 's1')
+  assert.equal(state.taskLinesById.t1?.status, 'done')
+  assert.equal(state.taskLinesById.t1?.report, '刚完成')
+  assert.equal(state.taskLinesById.t2?.resumable, true)
+  assert.equal(state.taskLinesById.t2?.report, '执行中断')
+  assert.equal(state.taskLinesById.t3, undefined, 'task without sessionId is not restored into a session view')
+  assert.equal(state.taskLinesById.t9, undefined)
+  assert.equal(state.timelineRefs.filter((r) => r.kind === 'task').length, 2)
+  const taskIds = state.timelineRefs.filter((r) => r.kind === 'task').map((r) => r.taskId)
+  assert.equal(new Set(taskIds).size, 2, 'no duplicate task refs after repeated history merges')
+})
+
+test('cancelTask calls preload bridge and surfaces failure message via toast path without throwing', async () => {
+  reset()
+  const calls: string[] = []
+  ;(globalThis as unknown as { window?: unknown }).window = {
+    api: {
+      cancelTask: async (taskId: string) => {
+        calls.push(taskId)
+        return { ok: taskId !== 'bad', message: taskId === 'bad' ? '任务不存在：bad' : '已中止' }
+      },
+    },
+  }
+  try {
+    await useChatStore.getState().cancelTask('t-ok')
+    await useChatStore.getState().cancelTask('bad')
+    assert.deepEqual(calls, ['t-ok', 'bad'])
+  } finally {
+    delete (globalThis as unknown as { window?: unknown }).window
+  }
+})
+
+test('interleaved A/B/C sends keep B/C waiting when A streams/finishes or notice arrives', async () => {
+  reset()
+  useChatStore.setState({ currentSessionId: 'sess-abc', pendingReplies: {}, awaitingReply: false })
+  const calls: Array<{ clientMessageId?: string; targetSessionId?: string }> = []
+  const pendingInvokes = new Map<string, (v: { messageId: string }) => void>()
+  ;(globalThis as unknown as { window?: unknown }).window = {
+    setTimeout,
+    clearTimeout,
+    api: {
+      sendChatMessage: (_text: string, _s?: string[], _a?: unknown, options?: { clientMessageId?: string }) =>
+        new Promise<{ messageId: string }>((resolve) => {
+          calls.push(options ?? {})
+          if (options?.clientMessageId) pendingInvokes.set(options.clientMessageId, resolve)
+        }),
+    },
+  }
+  try {
+    useChatStore.getState().sendMessage('A')
+    useChatStore.getState().sendMessage('B')
+    useChatStore.getState().sendMessage('C')
+    const ids = calls.map((c) => c.clientMessageId)
+    assert.equal(ids.length, 3)
+    assert.ok(ids.every((x) => typeof x === 'string' && x.length > 0))
+    assert.equal(new Set(ids).size, 3, 'each send preallocates a distinct reply id')
+    assert.ok(
+      calls.every((c) => c.targetSessionId === 'sess-abc'),
+      'target session id sent on each request'
+    )
+    const [idA, idB, idC] = ids as [string, string, string]
+    assert.deepEqual(Object.keys(useChatStore.getState().pendingReplies).sort(), [idA, idB, idC].sort())
+    assert.equal(useChatStore.getState().awaitingReply, true)
+
+    useChatStore.getState().applyChatChunk({ messageId: idA, delta: 'A 的回答', done: false })
+    useChatStore.getState().applyChatChunk({ messageId: idA, delta: '', done: true, stopReason: 'stop' })
+    useChatStore.getState().applyChatNotice({ kind: 'extension-warning', message: '扩展诊断提示' })
+    useChatStore.getState().applyChatStream({ key: `${idA}:t1`, phase: 'start', toolName: 'bash' })
+    useChatStore.getState().applyChatThinking({ key: `${idA}:0`, phase: 'start' })
+
+    let st = useChatStore.getState()
+    assert.equal(st.pendingReplies[idA], undefined, 'A first output clears only A')
+    assert.ok(st.pendingReplies[idB] && st.pendingReplies[idC], 'B and C still waiting')
+    assert.equal(st.awaitingReply, true)
+
+    useChatStore.getState().applyChatThinking({ key: `${idB}:0`, phase: 'start' })
+    st = useChatStore.getState()
+    assert.equal(st.pendingReplies[idB], undefined, 'B own thinking clears B')
+    assert.ok(st.pendingReplies[idC], 'C still waiting after B starts')
+    assert.equal(st.awaitingReply, true)
+
+    useChatStore.getState().applyChatChunk({ messageId: idC, delta: '', done: true, stopReason: 'stop' })
+    st = useChatStore.getState()
+    assert.deepEqual(st.pendingReplies, {})
+    assert.equal(st.awaitingReply, false)
+
+    for (const [id, resolve] of pendingInvokes) {
+      resolve({ messageId: id })
+    }
+    await new Promise((r) => setTimeout(r, 5))
+    st = useChatStore.getState()
+    assert.deepEqual(st.pendingReplies, {})
+    assert.equal(st.awaitingReply, false)
+  } finally {
+    delete (globalThis as unknown as { window?: unknown }).window
+  }
+})
+
+test('first chunk or done before send confirmation never resurrects pending state; one failure only fails itself', async () => {
+  reset()
+  useChatStore.setState({ currentSessionId: 'sess-f', pendingReplies: {}, awaitingReply: false })
+  const invokers = new Map<string, { resolve: (v: { messageId: string }) => void; reject: (e: Error) => void }>()
+  ;(globalThis as unknown as { window?: unknown }).window = {
+    setTimeout,
+    clearTimeout,
+    api: {
+      sendChatMessage: (_t: string, _s?: string[], _a?: unknown, options?: { clientMessageId?: string }) =>
+        new Promise<{ messageId: string }>((resolve, reject) => {
+          if (options?.clientMessageId) invokers.set(options.clientMessageId, { resolve, reject })
+        }),
+    },
+  }
+  try {
+    useChatStore.getState().sendMessage('早到终态')
+    useChatStore.getState().sendMessage('稍后失败')
+    const [idA, idB] = [...invokers.keys()]
+    useChatStore.getState().applyChatChunk({ messageId: idA, delta: '完整回复', done: true, stopReason: 'stop' })
+    invokers.get(idA)!.resolve({ messageId: idA })
+    invokers.get(idB)!.reject(new Error('会话已切换，消息未发送'))
+    await new Promise((r) => setTimeout(r, 5))
+
+    const st = useChatStore.getState()
+    assert.deepEqual(st.pendingReplies, {}, 'late confirmation and failed invoke both clean only their own entry')
+    assert.equal(st.awaitingReply, false)
+  } finally {
+    delete (globalThis as unknown as { window?: unknown }).window
+  }
+})
+
+test('one send rejection leaves later sends pending; switchSession asks confirmation with count and confirms via action', async () => {
+  reset()
+  useChatStore.setState({ currentSessionId: 'sess-c', pendingReplies: {}, awaitingReply: false })
+  const invokers = new Map<string, { resolve: (v: { messageId: string }) => void; reject: (e: Error) => void }>()
+  const switchArgs: Array<[string, boolean | undefined]> = []
+  ;(globalThis as unknown as { window?: unknown }).window = {
+    setTimeout,
+    clearTimeout,
+    api: {
+      sendChatMessage: (_t: string, _s?: string[], _a?: unknown, options?: { clientMessageId?: string }) =>
+        new Promise<{ messageId: string }>((resolve, reject) => {
+          if (options?.clientMessageId) invokers.set(options.clientMessageId, { resolve, reject })
+        }),
+      switchChatSession: async (id: string, confirmCancelPending?: boolean) => {
+        switchArgs.push([id, confirmCancelPending])
+        if (!confirmCancelPending) return { switched: false, pendingCount: 2 }
+        return { switched: true }
+      },
+    },
+  }
+  try {
+    useChatStore.getState().sendMessage('会失败的')
+    useChatStore.getState().sendMessage('继续等的')
+    const [badId, goodId] = [...invokers.keys()]
+    invokers.get(badId)!.reject(new Error('网络中断'))
+    await new Promise((r) => setTimeout(r, 5))
+    let st = useChatStore.getState()
+    assert.equal(st.pendingReplies[badId], undefined)
+    assert.ok(st.pendingReplies[goodId], 'later send remains pending after earlier failure')
+    assert.equal(st.awaitingReply, true)
+
+    await useChatStore.getState().switchSession('target-sess')
+    assert.equal(useChatStore.getState().currentSessionId, 'sess-c', 'stays on current session before confirmation')
+    const { useToastStore } = await import('@/components/motion/toast')
+    const toastRec = useToastStore.getState().active
+    assert.ok(toastRec && toastRec.kind === 'action', 'action toast shown for pending confirmation')
+    assert.ok(toastRec.message.includes('2'), 'toast states how many follow-ups will be cancelled')
+    if (toastRec.kind === 'action') await toastRec.action.onClick()
+    await new Promise((r) => setTimeout(r, 5))
+    assert.deepEqual(switchArgs, [
+      ['target-sess', undefined],
+      ['target-sess', true],
+    ])
+  } finally {
+    delete (globalThis as unknown as { window?: unknown }).window
+  }
 })

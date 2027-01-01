@@ -24,6 +24,7 @@ import {
   type ChatSubagentStepEvent,
   type ChatTaskActivityEvent,
   type ChatTaskEvent,
+  type ChatTaskSnapshot,
   type ChatTaskStatus,
   type ChatTextFileAttachment,
   type ChatTextFileSummary,
@@ -142,6 +143,56 @@ export interface TaskLine {
   status: ChatTaskStatus
   time: string
   resumable?: boolean
+  report?: string
+}
+
+export interface PendingReplyEntry {
+  userMessageId: string
+  sessionId: string | null
+  confirmed: boolean
+}
+
+function withoutPendingReply(
+  pending: Record<string, PendingReplyEntry>,
+  id: string | null | undefined
+): Record<string, PendingReplyEntry> {
+  if (!id || !(id in pending)) return pending
+  const next = { ...pending }
+  delete next[id]
+  return next
+}
+
+function nextWaitingFlag(pending: Record<string, PendingReplyEntry>): boolean {
+  return Object.keys(pending).length > 0
+}
+
+function errorMessageText(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : fallback
+  return raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+}
+
+function showPendingSwitchConfirm(count: number, runConfirmed: () => Promise<unknown>): void {
+  toast(`切换会话将取消 ${count} 条待处理追问，原文会保留在原会话草稿`, {
+    kind: 'action',
+    durationMs: 10000,
+    sheen: false,
+    action: {
+      label: '取消追问并切换',
+      testId: 'confirm-switch-cancel-pending',
+      onClick: async () => {
+        try {
+          await runConfirmed()
+        } catch (err: unknown) {
+          toast(errorMessageText(err, '切换失败') || '切换失败', {
+            kind: 'status',
+            tone: 'error',
+            durationMs: 4000,
+            sheen: false,
+          })
+        }
+      },
+    },
+  })
 }
 
 // Worker 活动预览：每任务一条有界单行（非转录），seq 单调递增
@@ -196,6 +247,33 @@ export type TimelineRef =
 
 function nowTime(): string {
   return new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+}
+
+function snapshotToTaskLine(snap: ChatTaskSnapshot): TaskLine {
+  const parsed = Date.parse(snap.created)
+  const time = Number.isNaN(parsed)
+    ? nowTime()
+    : new Date(parsed).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+  return {
+    taskId: snap.taskId,
+    title: snap.title,
+    status: snap.status,
+    time,
+    resumable: snap.status === 'aborted' || snap.status === 'interrupted' ? Boolean(snap.resumable) : false,
+    ...(snap.report !== undefined ? { report: snap.report } : {}),
+  }
+}
+
+function taskLinesFromSnapshots(
+  snapshots: ChatTaskSnapshot[] | undefined,
+  sessionId?: string
+): Record<string, TaskLine> {
+  const out: Record<string, TaskLine> = {}
+  for (const snap of snapshots ?? []) {
+    if (sessionId && snap.sessionId !== sessionId) continue
+    out[snap.taskId] = snapshotToTaskLine(snap)
+  }
+  return out
 }
 
 function anchorMessageIdOf(key: string): string | null {
@@ -295,6 +373,8 @@ interface ChatState {
   notice: { kind: Exclude<ChatNoticeKind, 'model-not-configured'>; message: string } | null
   // 等待回复中（发送/重新生成后、首个 chunk 前）：水纹点阵挂时间线末尾
   awaitingReply: boolean
+  /** 按预分配回复编号跟踪的待首段等待项：确认回包、其它回复首段、普通通知都不误清其它项 */
+  pendingReplies: Record<string, PendingReplyEntry>
   // 暂停存档点：主对话中止且空闲时有值，新发送/续写/回退/切会话时清零
   checkpoint: ChatCheckpointState | null
   // 回退草稿注入：由 rollbackCheckpoint 写入，Composer 消费后清零
@@ -312,6 +392,9 @@ interface ChatState {
   resumeCheckpoint: () => Promise<void>
   rollbackCheckpoint: () => Promise<void>
   resumeTask: (taskId: string) => Promise<void>
+  cancelTask: (taskId: string) => Promise<void>
+  switchSession: (id: string) => Promise<void>
+  startNewSession: () => Promise<void>
   consumeDraftInjection: (seq: number) => void
   hydrateStatus: () => Promise<ChatStatusResponse | null>
   changeThinkingTier: (tier: ThinkingTier) => void
@@ -371,26 +454,32 @@ export const useChatStore = create<ChatState>((set, get) => ({
   setupNotice: null,
   notice: null,
   awaitingReply: false,
+  pendingReplies: {},
   checkpoint: null,
   draftInjection: null,
   historyLoaded: false,
   historyRevision: 0,
   sendMessage: (text, skillIds, attachments, rich) => {
     const id = crypto.randomUUID()
+    const replyId = crypto.randomUUID()
     const cleanAttachments = attachments && attachments.length > 0 ? attachments : undefined
     const cleanSkills = skillNamesFromIds(skillIds)
     const cleanImageIds = rich?.imageIds && rich.imageIds.length > 0 ? rich.imageIds : undefined
     const cleanImages = rich?.images && rich.images.length > 0 ? rich.images : undefined
     const cleanTextFiles = rich?.textFiles && rich.textFiles.length > 0 ? rich.textFiles : undefined
-    const sendOptions =
-      cleanImageIds || cleanTextFiles
-        ? {
-            ...(cleanImageIds ? { imageIds: cleanImageIds } : {}),
-            ...(cleanTextFiles ? { textFiles: cleanTextFiles } : {}),
-          }
-        : undefined
+    const sendOptions = {
+      ...(cleanImageIds ? { imageIds: cleanImageIds } : {}),
+      ...(cleanTextFiles ? { textFiles: cleanTextFiles } : {}),
+      clientMessageId: replyId,
+      ...(get().currentSessionId ? { targetSessionId: get().currentSessionId! } : {}),
+    }
+    const targetSessionId = get().currentSessionId
     set((state) => ({
       timelineRefs: [...state.timelineRefs, { kind: 'message', id }],
+      pendingReplies: {
+        ...state.pendingReplies,
+        [replyId]: { userMessageId: id, sessionId: targetSessionId, confirmed: false },
+      },
       messagesById: {
         ...state.messagesById,
         [id]: {
@@ -408,22 +497,42 @@ export const useChatStore = create<ChatState>((set, get) => ({
       awaitingReply: true,
       checkpoint: null,
     }))
-    void window.api.sendChatMessage(text, skillIds, cleanAttachments, sendOptions).catch((err: unknown) => {
-      const raw = err instanceof Error ? err.message : '发送失败'
-      const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
-      useChatStore.setState({ awaitingReply: false })
-      toast(`发送失败：${message}`, { kind: 'status', tone: 'error', durationMs: 4500, sheen: false })
-    })
+    void window.api
+      .sendChatMessage(text, skillIds, cleanAttachments, sendOptions)
+      .then(() =>
+        set((state) => {
+          const entry = state.pendingReplies[replyId]
+          if (!entry) return state
+          return {
+            pendingReplies: { ...state.pendingReplies, [replyId]: { ...entry, confirmed: true } },
+          }
+        })
+      )
+      .catch((err: unknown) => {
+        set((state) => {
+          const nextPending = withoutPendingReply(state.pendingReplies, replyId)
+          return { pendingReplies: nextPending, awaitingReply: nextWaitingFlag(nextPending) }
+        })
+        toast(`发送失败：${errorMessageText(err, '发送失败')}`, {
+          kind: 'status',
+          tone: 'error',
+          durationMs: 4500,
+          sheen: false,
+        })
+      })
   },
   resumeCheckpoint: async () => {
     set({ awaitingReply: true, checkpoint: null })
     try {
       await window.api.resumeChatCheckpoint()
     } catch (err: unknown) {
-      const raw = err instanceof Error ? err.message : '继续失败'
-      const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
-      useChatStore.setState({ awaitingReply: false })
-      toast(message || '继续失败', { kind: 'status', tone: 'error', durationMs: 4000, sheen: false })
+      set((state) => ({ awaitingReply: nextWaitingFlag(state.pendingReplies) }))
+      toast(errorMessageText(err, '继续失败') || '继续失败', {
+        kind: 'status',
+        tone: 'error',
+        durationMs: 4000,
+        sheen: false,
+      })
     }
   },
   rollbackCheckpoint: async () => {
@@ -454,6 +563,48 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const raw = err instanceof Error ? err.message : '续跑任务失败'
       const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
       toast(message || '续跑任务失败', { kind: 'status', tone: 'error', durationMs: 4000, sheen: false })
+    }
+  },
+  cancelTask: async (taskId) => {
+    try {
+      const result = await window.api.cancelTask(taskId)
+      if (!result.ok) {
+        toast(result.message || '取消任务失败', { kind: 'status', tone: 'error', durationMs: 4000, sheen: false })
+      }
+    } catch (err: unknown) {
+      const raw = err instanceof Error ? err.message : '取消任务失败'
+      const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+      toast(message || '取消任务失败', { kind: 'status', tone: 'error', durationMs: 4000, sheen: false })
+    }
+  },
+  switchSession: async (id) => {
+    try {
+      const res = await window.api.switchChatSession(id)
+      if (!res.switched && res.pendingCount && res.pendingCount > 0) {
+        showPendingSwitchConfirm(res.pendingCount, () => window.api.switchChatSession(id, true))
+      }
+    } catch (err: unknown) {
+      toast(errorMessageText(err, '切换会话失败') || '切换会话失败', {
+        kind: 'status',
+        tone: 'error',
+        durationMs: 4000,
+        sheen: false,
+      })
+    }
+  },
+  startNewSession: async () => {
+    try {
+      const res = await window.api.newChatSession()
+      if (!res.switched && res.pendingCount && res.pendingCount > 0) {
+        showPendingSwitchConfirm(res.pendingCount, () => window.api.newChatSession(true))
+      }
+    } catch (err: unknown) {
+      toast(errorMessageText(err, '新建会话失败') || '新建会话失败', {
+        kind: 'status',
+        tone: 'error',
+        durationMs: 4000,
+        sheen: false,
+      })
     }
   },
   consumeDraftInjection: (seq) =>
@@ -601,7 +752,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }))
   },
   // chunk 高频路径只写 messagesById 单 entry，不触碰 timelineRefs；未知 id 才追加 ref（懒 upsert，
-  // 流式推送与 invoke 回复顺序不保证）。任何 chunk（含 done）都终结等待态
   applyChatChunk: (event) => {
     set((state) => {
       const prev = state.messagesById[event.messageId]
@@ -623,10 +773,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 收到正常回复块时清掉模型未配置横幅
       const clearTurnErrorNotice = event.done && event.stopReason === 'error' && state.notice?.kind === 'router-error'
       const clearSetupNotice = (!event.done || event.stopReason !== 'error') && state.setupNotice !== null
+      const nextPending = withoutPendingReply(state.pendingReplies, event.messageId)
       return {
         timelineRefs: prev ? state.timelineRefs : [...state.timelineRefs, { kind: 'message', id: event.messageId }],
         messagesById: { ...state.messagesById, [event.messageId]: entry },
-        awaitingReply: false,
+        pendingReplies: nextPending,
+        awaitingReply: nextWaitingFlag(nextPending),
         ...(clearTurnErrorNotice ? { notice: null } : {}),
         ...(clearSetupNotice ? { setupNotice: null } : {}),
       }
@@ -655,10 +807,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const timelineRefs = prev
         ? state.timelineRefs
         : insertBeforeAnchor(state.timelineRefs, { kind: 'thinking', key: event.key })
+      const nextPending = withoutPendingReply(state.pendingReplies, anchorMessageIdOf(event.key))
       return {
         timelineRefs,
         thinkingByKey: { ...state.thinkingByKey, [event.key]: line },
-        awaitingReply: false,
+        pendingReplies: nextPending,
+        awaitingReply: nextWaitingFlag(nextPending),
       }
     }),
   // 工具事件按主进程指派的 key 懒 upsert，start 可多次刷新摘要，end 就地替换为真实终态；
@@ -697,12 +851,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
               ...(output ? { output } : {}),
               ...(typeof event.durationMs === 'number' ? { durationMs: event.durationMs } : {}),
             }
+      const nextPending =
+        event.phase === 'start'
+          ? withoutPendingReply(state.pendingReplies, anchorMessageIdOf(event.key))
+          : state.pendingReplies
       return {
         timelineRefs: prev
           ? state.timelineRefs
           : insertBeforeAnchor(state.timelineRefs, { kind: 'tool', key: event.key }),
         toolLinesByKey: { ...state.toolLinesByKey, [event.key]: line },
-        awaitingReply: false,
+        pendingReplies: nextPending,
+        awaitingReply: nextWaitingFlag(nextPending),
       }
     }),
   // 活动预览 seq 门卫：seq <= 已见值丢弃（seq 单调不密集，按比较去重）
@@ -739,8 +898,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   closeSubagentDetail: () => set({ detailSubagentKey: null }),
   dismissRecentSubagent: () => set({ recentSubagentKey: null }),
   // 活动预览 seq 门卫：seq <= 已见值丢弃（seq 单调不密集，按比较去重）
+
   applyChatTaskActivity: (event) =>
     set((state) => {
+      if (event.sessionId && state.currentSessionId && event.sessionId !== state.currentSessionId) return state
       const seen = state.activityByTaskId[event.taskId]
       if (seen && event.seq <= seen.seq) return state
       return {
@@ -752,24 +913,31 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }),
   applyChatNotice: (event) => {
     if (event.kind === 'model-not-configured') {
-      set({ setupNotice: event.message, awaitingReply: false })
+      set({ setupNotice: event.message })
       return
     }
-    set({ notice: { kind: event.kind, message: event.message }, awaitingReply: false })
+    set({ notice: { kind: event.kind, message: event.message } })
   },
-  // 任务事件落时间线：一任务一行就地更新，未知 taskId 追加到末尾（到达顺序）；
-  // 任务终态时清空该任务的活动预览
   applyChatTaskEvent: (event) =>
     set((state) => {
+      if (event.sessionId && state.currentSessionId && event.sessionId !== state.currentSessionId) return state
       const prev = state.taskLinesById[event.taskId]
-      const resumable = event.status === 'running' ? false : Boolean(event.resumable)
-      const line: TaskLine = prev
-        ? { ...prev, status: event.status, time: nowTime(), resumable }
-        : { taskId: event.taskId, title: event.title, status: event.status, time: nowTime(), resumable }
+      const resumable = event.status === 'running' || event.status === 'queued' ? false : Boolean(event.resumable)
+      const report = event.report ?? prev?.report
+      const line: TaskLine = {
+        taskId: event.taskId,
+        title: event.title,
+        status: event.status,
+        time: nowTime(),
+        resumable,
+        ...(report !== undefined ? { report } : {}),
+      }
       const activityByTaskId = { ...state.activityByTaskId }
       if (event.status !== 'running') delete activityByTaskId[event.taskId]
+      const hasRef =
+        prev !== undefined || state.timelineRefs.some((r) => r.kind === 'task' && r.taskId === event.taskId)
       return {
-        timelineRefs: prev ? state.timelineRefs : [...state.timelineRefs, { kind: 'task', taskId: event.taskId }],
+        timelineRefs: hasRef ? state.timelineRefs : [...state.timelineRefs, { kind: 'task', taskId: event.taskId }],
         taskLinesById: { ...state.taskLinesById, [event.taskId]: line },
         activityByTaskId,
       }
@@ -814,10 +982,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
         return {
           currentSessionId: event.sessionId ?? state.currentSessionId,
-          timelineRefs: pendingApprovalRefs,
+          timelineRefs: [
+            ...pendingApprovalRefs,
+            ...(event.tasks ?? [])
+              .filter((snap) => !event.sessionId || snap.sessionId === event.sessionId)
+              .map((snap) => ({ kind: 'task' as const, taskId: snap.taskId })),
+          ],
           messagesById: {},
           toolLinesByKey: {},
-          taskLinesById: {},
+          taskLinesById: taskLinesFromSnapshots(event.tasks, event.sessionId),
           approvalsById: pendingApprovals,
           compactionsBySeq: {},
           subagentRunsByKey: {},
@@ -828,6 +1001,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           uiBlocksByKey: {},
           uiStateByKey: {},
           awaitingReply: false,
+          pendingReplies: {},
           checkpoint: null,
           historyLoaded: true,
         }
@@ -867,18 +1041,44 @@ export const useChatStore = create<ChatState>((set, get) => ({
         refs.push({ kind: 'message', id: m.id })
       }
       const knownThinking = new Set(Object.keys(restoredThinking))
+      const mergedRefs = [
+        ...refs,
+        ...state.timelineRefs.filter(
+          (ref) =>
+            !(ref.kind === 'message' && known.has(ref.id)) && !(ref.kind === 'thinking' && knownThinking.has(ref.key))
+        ),
+      ]
+      const nextTaskLines: Record<string, TaskLine> = { ...state.taskLinesById }
+      for (const snap of event.tasks ?? []) {
+        if (event.sessionId && snap.sessionId !== event.sessionId) continue
+        const prevLine = nextTaskLines[snap.taskId]
+        if (
+          prevLine &&
+          prevLine.status !== 'queued' &&
+          prevLine.status !== 'running' &&
+          (snap.status === 'queued' || snap.status === 'running')
+        ) {
+          continue
+        }
+        nextTaskLines[snap.taskId] = snapshotToTaskLine(snap)
+      }
+      const presentTaskIds = new Set(
+        mergedRefs.filter((r) => r.kind === 'task').map((r) => (r.kind === 'task' ? r.taskId : ''))
+      )
+      for (const taskId of Object.keys(nextTaskLines)) {
+        if (!presentTaskIds.has(taskId)) {
+          mergedRefs.push({ kind: 'task', taskId })
+          presentTaskIds.add(taskId)
+        }
+      }
       return {
         currentSessionId: event.sessionId ?? state.currentSessionId,
-        timelineRefs: [
-          ...refs,
-          ...state.timelineRefs.filter(
-            (ref) =>
-              !(ref.kind === 'message' && known.has(ref.id)) && !(ref.kind === 'thinking' && knownThinking.has(ref.key))
-          ),
-        ],
+        timelineRefs: mergedRefs,
+        taskLinesById: nextTaskLines,
         messagesById: { ...state.messagesById, ...history },
         thinkingByKey: { ...state.thinkingByKey, ...restoredThinking },
         uiBlocksByKey: { ...state.uiBlocksByKey, ...restoredUiBlocks },
+        ...(event.draft ? { draftInjection: { seq: (state.draftInjection?.seq ?? 0) + 1, text: event.draft } } : {}),
         historyLoaded: true,
         historyRevision: state.historyRevision + 1,
       }

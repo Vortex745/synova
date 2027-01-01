@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { extractPastedImageFiles, shouldSubmitComposerKey, type ComposerKeyEvent } from './composer.tsx'
+import {
+  extractPastedImageFiles,
+  resolveComposerButtonMode,
+  shouldSubmitComposerKey,
+  type ComposerKeyEvent,
+} from './composer.tsx'
 
 function keyEvent(overrides: Partial<ComposerKeyEvent> = {}): ComposerKeyEvent {
   return {
@@ -43,6 +48,23 @@ test('shouldSubmitComposerKey blocks submit while slash menu is open across shor
     )
     assert.equal(shouldSubmitComposerKey(keyEvent({ isComposing: true, slashMenuOpen: true }), shortcut), false)
   }
+})
+
+test('resolveComposerButtonMode shows stop while generating unless a message can be sent right now', () => {
+  assert.equal(resolveComposerButtonMode({ generating: false, hasStopHandler: true, canSend: false }), 'send')
+  assert.equal(resolveComposerButtonMode({ generating: false, hasStopHandler: true, canSend: true }), 'send')
+  assert.equal(resolveComposerButtonMode({ generating: true, hasStopHandler: false, canSend: false }), 'send')
+  assert.equal(resolveComposerButtonMode({ generating: true, hasStopHandler: true, canSend: false }), 'stop')
+  assert.equal(resolveComposerButtonMode({ generating: true, hasStopHandler: true, canSend: true }), 'send')
+  assert.equal(resolveComposerButtonMode({ generating: true, hasStopHandler: true, canSend: false }), 'stop')
+})
+
+test('resolveComposerButtonMode keeps stop clickable when sendBlocked prevents sending a non-empty draft', () => {
+  const hasDraft = true
+  const sendBlocked = true
+  const canSend = hasDraft && !sendBlocked
+  assert.equal(canSend, false)
+  assert.equal(resolveComposerButtonMode({ generating: true, hasStopHandler: true, canSend }), 'stop')
 })
 
 test('extractPastedImageFiles reads image files from clipboardData.files and falls back to items', () => {

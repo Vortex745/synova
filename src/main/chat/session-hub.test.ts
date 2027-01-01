@@ -297,3 +297,186 @@ describe('session hub multi-session routing and eviction', () => {
     }
   })
 })
+
+describe('session hub pending desktop inputs and idle-merged task reports', () => {
+  function makeReportHub(delayMs = 45) {
+    const dir = makeTempDir()
+    const desktopChunks: Array<{ messageId: string; delta: string; done: boolean; time: number }> = []
+    const desktopNotices: string[] = []
+    const hub = createSessionHub({
+      desktopCallbacks: {
+        onChunk: (ev) =>
+          desktopChunks.push({ messageId: ev.messageId, delta: ev.delta, done: ev.done, time: Date.now() }),
+        onNotice: (ev) => desktopNotices.push(ev.message),
+        onStreamEvent: () => {},
+        onThinking: () => {},
+        onCompaction: () => {},
+        onContext: () => {},
+        onCheckpoint: () => {},
+      },
+      buildRouterOptions: ({ sessionId, newSession, uiBlocksEnabled, callbacks }) => ({
+        mode: 'fake',
+        cwd: dir,
+        agentDir: dir,
+        sessionDir: dir,
+        resumeSessionId: sessionId,
+        newSession,
+        uiBlocksEnabled,
+        fakeStreamDelayMs: delayMs,
+        onChunk: callbacks.onChunk,
+        onNotice: callbacks.onNotice,
+        onStreamEvent: callbacks.onStreamEvent,
+        onThinking: callbacks.onThinking,
+        onCompaction: callbacks.onCompaction,
+        onContext: callbacks.onContext,
+        onCheckpoint: callbacks.onCheckpoint,
+        onTurnSettled: callbacks.onTurnSettled,
+      }),
+    })
+    return { hub, desktopChunks, desktopNotices }
+  }
+
+  function until(predicate: () => boolean, what: string, timeoutMs = 10000): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const started = Date.now()
+      const check = (): void => {
+        if (predicate()) resolve()
+        else if (Date.now() - started > timeoutMs) reject(new Error(`timeout waiting for ${what}`))
+        else setTimeout(check, 15)
+      }
+      check()
+    })
+  }
+
+  it('desktop task reports wait for queued user turns and merge into one summary bubble when idle', async () => {
+    const { hub, desktopChunks, desktopNotices } = makeReportHub(40)
+    try {
+      const router = await hub.acquireDesktopRouter({
+        target: { new: true },
+        uiBlocksEnabled: false,
+        configRevision: 1,
+      })
+      const sid = router.getSessionId()
+      const userA = await router.send('用户问题A', undefined, { source: 'desktop', messageId: 'uA' })
+      const userB = await router.send('用户追问B', undefined, { source: 'desktop', messageId: 'uB' })
+      assert.equal(router.getPendingInputs({ source: 'desktop' }).length, 1, 'user B queued behind running A')
+
+      hub.notifyTaskReport({ sessionId: sid, taskId: 't1', text: '[task-report] 任务「甲」已完成：artifact-one.js' })
+      hub.notifyTaskReport({ sessionId: sid, taskId: 't2', text: '[task-report] 任务「乙」已完成：artifact-two.js' })
+
+      await until(
+        () =>
+          desktopChunks.some((c) => c.messageId === userA && c.done) &&
+          desktopChunks.some((c) => c.messageId === userB && c.done),
+        'user A and B turns finished first'
+      )
+      assert.equal(
+        desktopChunks.some((c) => c.delta.includes('artifact-one.js') || c.delta.includes('artifact-two.js')),
+        false,
+        'report summary must not start before queued user follow-ups finish'
+      )
+
+      await until(() => {
+        const byId = new Map<string, string>()
+        for (const c of desktopChunks) byId.set(c.messageId, (byId.get(c.messageId) ?? '') + c.delta)
+        return [...byId.values()].some((t) => t.includes('artifact-one.js') && t.includes('artifact-two.js'))
+      }, 'merged summary containing both reports')
+      const summaryTexts = new Map<string, string>()
+      for (const c of desktopChunks) summaryTexts.set(c.messageId, (summaryTexts.get(c.messageId) ?? '') + c.delta)
+      const summaryIds = [...summaryTexts.entries()]
+        .filter(([, text]) => text.includes('artifact-one.js') || text.includes('artifact-two.js'))
+        .map(([id]) => id)
+      assert.deepEqual(summaryIds.length, 1, 'both same-window reports merge into exactly one summary message')
+      const summaryId = [...summaryIds][0]!
+      assert.notEqual(summaryId, userA)
+      assert.notEqual(summaryId, userB)
+      assert.equal(router.getLLMCallCount(), 3, 'two user turns + one merged summary call, no auto re-dispatch')
+      assert.equal(desktopNotices.length, 0)
+    } finally {
+      hub.disposeAll()
+    }
+  })
+
+  it('off-screen desktop summaries are dropped and never fall back to current desktop; IM keeps targeted push', async () => {
+    const { hub, desktopChunks } = makeReportHub(10)
+    try {
+      const r1 = await hub.acquireDesktopRouter({ target: { new: true }, uiBlocksEnabled: false, configRevision: 1 })
+      const s1 = r1.getSessionId()
+      const r2 = await hub.acquireDesktopRouter({ target: { new: true }, uiBlocksEnabled: false, configRevision: 1 })
+      const s2 = r2.getSessionId()
+      assert.notEqual(s1, s2)
+
+      hub.notifyTaskReport({ sessionId: s1, taskId: 'off1', text: '[task-report] 离屏完成标记 OFFSCREEN_MARK_991' })
+      hub.notifyTaskReport({
+        sessionId: undefined,
+        taskId: 'no-owner',
+        text: '[task-report] 无目标标记 NO_OWNER_MARK_991',
+      })
+      await new Promise((res) => setTimeout(res, 250))
+      const allDesktopText = desktopChunks.map((c) => c.delta).join('')
+      assert.ok(
+        !allDesktopText.includes('OFFSCREEN_MARK_991'),
+        'off-screen desktop report never injected into current desktop'
+      )
+      assert.ok(!allDesktopText.includes('NO_OWNER_MARK_991'), 'report without target never falls back to desktop')
+
+      const im = await hub.acquireImSession({ channel: 'wechat', configRevision: 1 })
+      const imReplies: SessionReplyResult[] = []
+      hub.subscribeSessionReplies(im.sessionId, (r) => imReplies.push(r))
+      hub.notifyTaskReport({
+        sessionId: im.sessionId,
+        taskId: 'imt1',
+        text: '[task-report] 任务「IM活」已完成：IM-DONE-MARK',
+      })
+      await until(
+        () => imReplies.some((r) => r.text.includes('IM-DONE-MARK')),
+        'IM targeted task report reply delivered'
+      )
+    } finally {
+      hub.disposeAll()
+    }
+  })
+
+  it('cancelDesktopPendingInputs removes only desktop waiting items, saves draft in order, keeps in-flight turn', async () => {
+    const { hub } = makeReportHub(60)
+    try {
+      const router = await hub.acquireDesktopRouter({
+        target: { new: true },
+        uiBlocksEnabled: false,
+        configRevision: 1,
+      })
+      const sid = router.getSessionId()
+      await router.send('首句落盘', undefined, { source: 'desktop' })
+      await until(() => router.isIdle(), 'first turn idle')
+
+      await router.send('正在生成的主回答', undefined, { source: 'desktop', messageId: 'inflight-1' })
+      await router.send('排队追问一', undefined, { source: 'desktop', messageId: 'pend-d1' })
+      await router.send('排队追问二', undefined, { source: 'desktop', messageId: 'pend-d2' })
+      await router.send('IM 追问不被误删', undefined, { source: 'qq', messageId: 'pend-qq' })
+
+      assert.equal(hub.getPendingDesktopInputCount(sid), 2)
+      const cancelled = hub.cancelDesktopPendingInputs(sid)
+      assert.deepEqual(
+        cancelled.map((c) => c.text),
+        ['排队追问一', '排队追问二']
+      )
+      assert.deepEqual(router.getPendingInputs({ source: 'desktop' }), [])
+      assert.deepEqual(
+        router.getPendingInputs({ source: 'qq' }).map((i) => i.id),
+        ['pend-qq'],
+        'IM waiting item untouched'
+      )
+
+      const draft = hub.consumeSessionDraft(sid)
+      assert.equal(draft, '排队追问一\n\n排队追问二', 'cancelled texts preserved in memory draft in order')
+      assert.equal(hub.consumeSessionDraft(sid), undefined, 'draft consumed once')
+
+      await until(
+        () => router.getHistory().some((m) => m.role === 'assistant' && m.content.length > 0),
+        'in-flight answer produced'
+      )
+    } finally {
+      hub.disposeAll()
+    }
+  })
+})

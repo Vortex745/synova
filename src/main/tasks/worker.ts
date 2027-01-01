@@ -1,13 +1,4 @@
-import {
-  accessSync,
-  constants,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  statSync,
-  writeFileSync,
-  type Dirent,
-} from 'node:fs'
+import { accessSync, constants, existsSync, mkdirSync, readdirSync, statSync, type Dirent } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import {
   createAgentSession,
@@ -27,12 +18,14 @@ import {
 import { Type } from 'typebox'
 import {
   DEFAULT_SANDBOX_MODE,
+  type ApprovalSource,
   type ChatNoticeEvent,
   type ChatSubagentProgress,
   type ChatSubagentStepEvent,
   type SandboxMode,
 } from '../../shared/protocol.ts'
 import { createLogger } from '../logger.ts'
+import { writeFileIfAbsentAtomic } from '../fs-atomic.ts'
 import type { ApprovalRequester } from '../sandbox/approval-broker.ts'
 import { createLocalSandboxBackend, type SandboxBackend } from '../sandbox/backend.ts'
 import { createSandboxGuardExtension } from '../sandbox/extension.ts'
@@ -43,6 +36,7 @@ import {
   buildStructuredSystemPrompt,
   asRecord,
   boundText,
+  createInMemoryRealModelRuntime,
   stringField,
   SUBAGENT_LINE_LIMIT,
   SUBAGENT_RECENT_LINES,
@@ -58,6 +52,7 @@ import {
   workerResourceLoader,
   type AgentMode,
   type PromptToolContribution,
+  type RuntimeProviderSpec,
   type ScriptedTurn,
 } from '../chat/pi-shared.ts'
 import { resolveSubagentExtension } from '../chat/subagent-extension.ts'
@@ -149,6 +144,7 @@ export interface RunWorkerOptions {
   prompt: string
   mode: AgentMode
   agentDir?: string
+  vaultDir?: string
   workspaceRoot: string
   /** 实时读取当前沙箱权限模式（review=高危需审批，full-access=高危直接放行）；缺省 review */
   getSandboxMode?: () => SandboxMode
@@ -164,6 +160,8 @@ export interface RunWorkerOptions {
   onTurnProgress?: (progress: { turnsUsed: number; sessionFile?: string }) => void
   /** real 模式：settings 键 worker.model 的值（"provider/model"），缺省取第一个可用模型 */
   realModelId?: string
+  /** 零落盘内存/代理模型配置：优先于 agentDir/models.json（Worker 子进程仅持短命令牌） */
+  proxyModel?: RuntimeProviderSpec
   streamDelayMs?: number
   /** 外部叫停信号：触发后立即 session.abort() 并等空闲，Worker 不再有产出 */
   signal?: AbortSignal
@@ -179,6 +177,11 @@ export interface RunWorkerOptions {
   maxTurns?: number
   /** 可选技能加载器：提供时覆盖默认的 loadWorkerSkills */
   resolveSkills?: (taskDir: string) => LoadSkillsResult
+  /** 归属会话与来源：由调度器注入给主进程执行器（进程审批裁决绑定会话/来源用） */
+  sessionId?: string
+  source?: ApprovalSource
+  /** remote=隔离子进程：本地门禁只硬拒绝并把 ask 一律交主进程裁决；local=同进程按本地实时模式 */
+  sandboxDecision?: 'local' | 'remote'
 }
 
 export const WORKER_MAX_TURNS = 12
@@ -316,9 +319,7 @@ export function ensureWorkerSkills(agentDir: string): void {
   const skillsDir = join(agentDir, 'skills')
   for (const [name, content] of Object.entries(SKILL_FILES)) {
     const filePath = join(skillsDir, name, 'SKILL.md')
-    if (existsSync(filePath)) continue
-    mkdirSync(join(skillsDir, name), { recursive: true })
-    writeFileSync(filePath, content, 'utf8')
+    writeFileIfAbsentAtomic(filePath, content)
   }
 }
 
@@ -532,6 +533,8 @@ async function createFakeWorkerModelRuntime(prompt: string, streamDelayMs: numbe
 function resolveChildGuardExtensionPath(): string | undefined {
   const candidates = [
     join(import.meta.dirname, 'child-guard.mjs'),
+    // 多入口 Rollup 共享 chunk 位于 out/main/chunks/ 时回退上一级
+    join(import.meta.dirname, '..', 'child-guard.mjs'),
     join(import.meta.dirname, '../sandbox/child-guard-entry.ts'),
   ]
   return candidates.find((candidate) => existsSync(candidate))
@@ -545,6 +548,7 @@ async function createWorkerSession(options: {
   sessionDir?: string
   resumeSessionFile?: string
   realModelId?: string
+  proxyModel?: RuntimeProviderSpec
   streamDelayMs: number
   skills: LoadSkillsResult
   extensions: LoadExtensionsResult
@@ -559,6 +563,7 @@ async function createWorkerSession(options: {
     sessionDir,
     resumeSessionFile,
     realModelId,
+    proxyModel,
     streamDelayMs,
     skills,
     extensions,
@@ -599,10 +604,17 @@ async function createWorkerSession(options: {
     const { session } = await createAgentSession({ ...base, model, modelRuntime })
     return { session, resumePlan }
   }
+  if (proxyModel) {
+    const resolved = await createInMemoryRealModelRuntime(proxyModel)
+    const { session } = await createAgentSession({
+      ...base,
+      model: resolved.model,
+      modelRuntime: resolved.modelRuntime,
+    })
+    return { session, resumePlan }
+  }
   if (!agentDir || !hasModelConfig(agentDir)) {
-    throw new Error(
-      `Worker 未配置模型：请将 models.json 与 auth.json 放入 ${agentDir ?? '(未设置 agentDir)'}（OpenAI 兼容 provider 格式），或改用 fake 模式`
-    )
+    throw new Error('Worker 未配置模型：请在设置中心的「模型」面板完成配置，或改用 fake 模式')
   }
   if (realModelId) {
     const resolved = await resolveRealModel(agentDir, realModelId)
@@ -675,6 +687,7 @@ export async function runWorker(options: RunWorkerOptions): Promise<WorkerOutcom
   })
 
   const getSandboxMode = options.getSandboxMode ?? (() => DEFAULT_SANDBOX_MODE)
+  const guardMode = options.sandboxDecision === 'remote' ? () => DEFAULT_SANDBOX_MODE : getSandboxMode
   const taskTitle = options.taskTitle ?? '后台任务'
   const backend = createLocalSandboxBackend(taskDir)
   const unregisterGuardBinding = registerWorkerGuardBinding({
@@ -682,7 +695,8 @@ export async function runWorker(options: RunWorkerOptions): Promise<WorkerOutcom
     taskTitle,
     taskDir,
     agentDir: options.agentDir,
-    getSandboxMode,
+    vaultDir: options.vaultDir,
+    getSandboxMode: guardMode,
     requestApproval: options.requestApproval,
     signal: options.signal,
   })
@@ -781,9 +795,10 @@ export async function runWorker(options: RunWorkerOptions): Promise<WorkerOutcom
       profile: 'worker',
       cwd: taskDir,
       agentDir: options.agentDir,
+      vaultDir: options.vaultDir,
       taskId: options.taskId,
       taskTitle,
-      getSandboxMode,
+      getSandboxMode: guardMode,
       requestApproval: options.requestApproval,
       signal: options.signal,
     })
@@ -805,6 +820,7 @@ export async function runWorker(options: RunWorkerOptions): Promise<WorkerOutcom
       sessionDir,
       resumeSessionFile: options.resumeSessionFile,
       realModelId: options.realModelId,
+      proxyModel: options.proxyModel,
       streamDelayMs: options.streamDelayMs ?? 0,
       skills,
       extensions,

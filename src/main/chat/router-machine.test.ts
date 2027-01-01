@@ -176,22 +176,141 @@ describe('routerLoopMachine', () => {
     assert.equal(h.actor.getSnapshot().context.doneIds.has('m1'), true)
   })
 
-  it('FAIL_RUN errors currentIds, completes pendingBuffer, and recovers for next SEND', () => {
+  it('FAIL_RUN errors only currentIds, keeps remaining buffer, and pumps it in order', () => {
     const h = makeHarness()
-    h.actor.send({ type: 'SEND', item: item('m1') })
-    h.actor.send({ type: 'SEND', item: item('m2') })
+    h.actor.send({ type: 'SEND', item: { id: 'm1', text: 'm1', source: 'desktop' } })
+    h.actor.send({ type: 'SEND', item: { id: 'm2', text: 'm2', source: 'desktop' } })
+    h.actor.send({ type: 'SEND', item: { id: 'm3', text: 'm3', source: 'desktop' } })
     h.actor.send({ type: 'FAIL_RUN', message: 'boom' })
 
-    assert.deepEqual(h.actor.getSnapshot().value, { active: { run: 'idle', compaction: 'idle' } })
     assert.deepEqual(h.errored, [{ allIds: ['m1'], freshIds: ['m1'], message: 'boom' }])
-    assert.deepEqual(h.completed, [{ ids: ['m2'], stopReason: 'stop' }])
-    assert.equal(h.actor.getSnapshot().context.pendingBuffer.length, 0)
+    assert.deepEqual(h.completed, [], 'buffered follow-ups must never be completed as if answered on failure')
+    assert.deepEqual(
+      h.started.map((s) => s.items.map((i) => i.id)),
+      [['m1'], ['m2']],
+      'FAIL_RUN immediately continues with next queued batch instead of dropping it'
+    )
+    assert.deepEqual(
+      h.actor.getSnapshot().context.pendingBuffer.map((i) => i.id),
+      ['m3']
+    )
+    assert.equal(h.actor.getSnapshot().context.doneIds.has('m2'), false)
 
-    h.actor.send({ type: 'SEND', item: item('m3') })
-    assert.deepEqual(h.actor.getSnapshot().value, { active: { run: 'streaming', compaction: 'idle' } })
+    h.actor.send({ type: 'MESSAGE_END_STOP' })
+    h.actor.send({ type: 'AGENT_SETTLED' })
+    assert.deepEqual(
+      h.started[2]?.items.map((i) => i.id),
+      ['m3']
+    )
+    assert.equal(h.actor.getSnapshot().context.pendingBuffer.length, 0)
+  })
+
+  it('desktop source items pump strictly one by one in FIFO order with their own images', () => {
+    const h = makeHarness()
+    h.actor.send({ type: 'SEND', item: { id: 'a', text: 'A', source: 'desktop' } })
+    const img = { type: 'image', data: 'AAAA', mimeType: 'image/png' } as never
+    h.actor.send({ type: 'SEND', item: { id: 'b', text: 'B', images: [img], source: 'desktop' } })
+    h.actor.send({ type: 'SEND', item: { id: 'c', text: 'C', source: 'desktop' } })
+    h.actor.send({ type: 'SEND', item: { id: 'd', text: 'D', source: 'desktop' } })
+
+    for (let step = 0; step < 4; step += 1) {
+      assert.deepEqual(
+        h.started.map((s) => s.items.map((i) => i.id)),
+        step === 0 ? [['a']] : ['a', 'b', 'c', 'd'].slice(0, step + 1).map((x) => [x]),
+        'each desktop turn must run separately in send order'
+      )
+      h.actor.send({ type: 'MESSAGE_END_STOP' })
+      h.actor.send({ type: 'AGENT_SETTLED' })
+    }
     assert.deepEqual(
       h.started[1]?.items.map((i) => i.id),
-      ['m3']
+      ['b']
+    )
+    assert.equal(h.started[1]?.items[0]?.images?.length, 1, 'images stay attached to their own item')
+    assert.equal(h.started[2]?.items[0]?.images, undefined)
+    assert.equal(h.actor.getSnapshot().context.pendingBuffer.length, 0)
+  })
+
+  it('non-desktop items merge only with contiguous same-source items and never cross sources', () => {
+    const h = makeHarness()
+    h.actor.send({ type: 'SEND', item: { id: 'd0', text: 'd0', source: 'desktop' } })
+    const seq: Array<[string, string | undefined]> = [
+      ['q1', 'qq'],
+      ['q2', 'qq'],
+      ['d1', 'desktop'],
+      ['q3', 'qq'],
+      ['w1', 'wechat'],
+      ['w2', 'wechat'],
+    ]
+    for (const [id, source] of seq) {
+      h.actor.send({ type: 'SEND', item: { id, text: id, source } as BufferedItem })
+    }
+    for (let step = 0; step < 6; step += 1) {
+      h.actor.send({ type: 'MESSAGE_END_STOP' })
+      h.actor.send({ type: 'AGENT_SETTLED' })
+    }
+    assert.deepEqual(
+      h.started.map((s) => s.items.map((i) => i.id)),
+      [['d0'], ['q1', 'q2'], ['d1'], ['q3'], ['w1', 'w2']]
+    )
+  })
+
+  it('CANCEL_PENDING with source filter removes only matching waiting items and aborts their ids once', () => {
+    const h = makeHarness()
+    h.actor.send({ type: 'SEND', item: { id: 'cur', text: 'cur', source: 'desktop' } })
+    h.actor.send({ type: 'SEND', item: { id: 'db1', text: 'db1', source: 'desktop' } })
+    h.actor.send({ type: 'SEND', item: { id: 'qq1', text: 'qq1', source: 'qq' } })
+    h.actor.send({ type: 'SEND', item: { id: 'db2', text: 'db2', source: 'desktop' } })
+
+    h.actor.send({ type: 'CANCEL_PENDING', source: 'desktop' } as never)
+    assert.deepEqual(
+      h.actor.getSnapshot().context.pendingBuffer.map((i) => i.id),
+      ['qq1']
+    )
+    assert.deepEqual(h.completed, [{ ids: ['db1', 'db2'], stopReason: 'aborted' }])
+    assert.equal(h.actor.getSnapshot().context.doneIds.has('db1'), true)
+    assert.equal(h.actor.getSnapshot().context.doneIds.has('qq1'), false)
+    assert.equal(
+      h.actor.getSnapshot().context.currentIds.includes('cur'),
+      true,
+      'in-flight answer is not cancelled by CANCEL_PENDING'
+    )
+
+    h.actor.send({ type: 'MESSAGE_END_STOP' })
+    h.actor.send({ type: 'AGENT_SETTLED' })
+    assert.deepEqual(
+      h.started.at(-1)?.items.map((i) => i.id),
+      ['qq1']
+    )
+    assert.equal(
+      h.completed.filter((c) => c.ids.some((id) => id === 'db1' || id === 'db2')).length,
+      1,
+      'cancelled ids are never finalized a second time'
+    )
+  })
+
+  it('FAIL_RUN during compaction keeps remaining messages and pumps them after COMPACTION_END', () => {
+    const h = makeHarness()
+    h.actor.send({ type: 'SEND', item: { id: 'm1', text: 'm1', source: 'desktop' } })
+    h.actor.send({ type: 'COMPACTION_START', seq: 3 })
+    h.actor.send({ type: 'SEND', item: { id: 'm2', text: 'm2', source: 'desktop' } })
+    h.actor.send({ type: 'FAIL_RUN', message: 'compact race' })
+
+    assert.deepEqual(h.completed, [])
+    assert.deepEqual(
+      h.errored.map((e) => e.allIds),
+      [['m1']]
+    )
+    assert.deepEqual(
+      h.actor.getSnapshot().context.pendingBuffer.map((i) => i.id),
+      ['m2']
+    )
+    assert.equal(h.started.length, 1, 'must not start a new prompt while compaction is still running')
+
+    h.actor.send({ type: 'COMPACTION_END', tokensBefore: 5000 })
+    assert.deepEqual(
+      h.started[1]?.items.map((i) => i.id),
+      ['m2']
     )
   })
 })

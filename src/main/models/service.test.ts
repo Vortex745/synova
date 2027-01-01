@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { eq } from 'drizzle-orm'
@@ -8,7 +8,9 @@ import { MODEL_SLOT_IDS, type ModelSlotConfig } from '../../shared/protocol.ts'
 import { settings } from '../db/schema.ts'
 import { createTestDb } from '../db/test-db.ts'
 import { MODEL_EMBED, MODEL_LLM, MODEL_OCR, MODEL_RERANK, SILICONFLOW_BASE_URL } from '../rag/config.ts'
+import { getVault, modelApiKeyVaultKey } from '../secrets/vault.ts'
 import {
+  buildInMemoryModelProvider,
   checkModelAvailability,
   detectOpenAiModels,
   getModelSlotConfig,
@@ -509,33 +511,32 @@ describe('saveModelSlotConfig, recheckModelSlot & syncConfiguredPiModels', () =>
       assert.equal(workerSetting, `synova-worker/${MODEL_LLM}`)
 
       const modelsFile = JSON.parse(readFileSync(join(agentDir, 'models.json'), 'utf8')) as {
-        providers: Record<
-          string,
-          {
-            baseUrl: string
-            apiKey: string
-            models: Array<{
-              id: string
-              input: string[]
-              contextWindow: number
-              maxTokens: number
-              reasoning?: boolean
-              compat?: Record<string, unknown>
-            }>
-          }
-        >
+        providers: Record<string, { baseUrl: string }>
       }
       assert.equal(modelsFile.providers.untouched?.baseUrl, 'https://untouched.example/v1')
-      assert.equal(modelsFile.providers['synova-chat']?.baseUrl, 'https://api.openai.com/v1')
-      assert.equal(modelsFile.providers['synova-chat']?.apiKey, 'sk-chat-key')
-      assert.deepEqual(modelsFile.providers['synova-chat']?.models[0]?.input, ['text', 'image'])
-      assert.equal(modelsFile.providers['synova-chat']?.models[0]?.contextWindow, 128000)
-      assert.equal(modelsFile.providers['synova-chat']?.models[0]?.maxTokens, 8192)
-      assert.equal(modelsFile.providers['synova-chat']?.models[0]?.reasoning, undefined)
-      assert.equal(modelsFile.providers['synova-worker']?.apiKey, 'not-required')
-      assert.deepEqual(modelsFile.providers['synova-worker']?.models[0]?.input, ['text'])
-      assert.equal(modelsFile.providers['synova-worker']?.models[0]?.reasoning, true)
-      assert.equal(modelsFile.providers['synova-worker']?.models[0]?.compat?.supportsDeveloperRole, false)
+      assert.equal(modelsFile.providers['synova-chat'], undefined, 'must not write secrets to agentDir/models.json')
+      assert.equal(modelsFile.providers['synova-worker'], undefined, 'must not write secrets to agentDir/models.json')
+
+      const chatCfg = getModelSlotConfig(db, 'chat', agentDir)
+      const chatSpec = buildInMemoryModelProvider(chatCfg)
+      assert.equal(chatSpec.baseUrl, 'https://api.openai.com/v1')
+      assert.equal(chatSpec.apiKey, 'sk-chat-key')
+      assert.equal(chatSpec.supportsVision, true)
+      assert.equal(chatSpec.contextWindow, 128000)
+      assert.equal(chatSpec.maxTokens, 8192)
+      assert.equal(chatSpec.siliconFlowThinkingCompat, undefined)
+      assert.equal(getVault(db).get(modelApiKeyVaultKey('chat')), 'sk-chat-key')
+      const rawModelsCfg = db
+        .select({ value: settings.value })
+        .from(settings)
+        .where(eq(settings.key, 'models.config'))
+        .get()?.value
+      assert.equal((rawModelsCfg ?? '').includes('sk-chat-key'), false, 'app.db must not store plaintext apiKey')
+
+      const workerSpec = buildInMemoryModelProvider(getModelSlotConfig(db, 'worker', agentDir))
+      assert.equal(workerSpec.apiKey, 'not-required')
+      assert.equal(workerSpec.supportsVision, false)
+      assert.equal(workerSpec.siliconFlowThinkingCompat, true)
 
       const failFetch = makeMockFetch(() => jsonResponse({ error: { message: 'rate limit' } }, 429))
       const rechecked = await recheckModelSlot(db, agentDir, 'chat', { fetchImpl: failFetch.fetchImpl })
@@ -683,43 +684,12 @@ describe('saveModelSlotConfig, recheckModelSlot & syncConfiguredPiModels', () =>
         .where(eq(settings.key, 'worker.model'))
         .get()?.value
       assert.equal(workerRef1, 'synova-worker/gpt-4.1')
+      assert.equal(existsSync(join(agentDir, 'models.json')), false, 'must not write models.json to disk')
 
-      const modelsFile1: unknown = JSON.parse(readFileSync(join(agentDir, 'models.json'), 'utf8'))
-      const synovaWorker =
-        typeof modelsFile1 === 'object' &&
-        modelsFile1 !== null &&
-        'providers' in modelsFile1 &&
-        typeof modelsFile1.providers === 'object' &&
-        modelsFile1.providers !== null &&
-        'synova-worker' in modelsFile1.providers
-          ? modelsFile1.providers['synova-worker']
-          : undefined
-      assert.deepEqual(
-        synovaWorker && typeof synovaWorker === 'object' && 'baseUrl' in synovaWorker
-          ? synovaWorker.baseUrl
-          : undefined,
-        'https://api.primary.example/v1'
-      )
-      const workerModels =
-        synovaWorker &&
-        typeof synovaWorker === 'object' &&
-        'models' in synovaWorker &&
-        Array.isArray(synovaWorker.models)
-          ? synovaWorker.models
-          : []
-      const firstWorkerModel: unknown = workerModels[0]
-      assert.equal(
-        typeof firstWorkerModel === 'object' && firstWorkerModel !== null && 'id' in firstWorkerModel
-          ? firstWorkerModel.id
-          : undefined,
-        'gpt-4.1'
-      )
-      assert.deepEqual(
-        typeof firstWorkerModel === 'object' && firstWorkerModel !== null && 'input' in firstWorkerModel
-          ? firstWorkerModel.input
-          : undefined,
-        ['text', 'image']
-      )
+      const workerSpec1 = buildInMemoryModelProvider(getModelSlotConfig(db, 'worker', agentDir))
+      assert.equal(workerSpec1.baseUrl, 'https://api.primary.example/v1')
+      assert.equal(workerSpec1.modelId, 'gpt-4.1')
+      assert.equal(workerSpec1.supportsVision, true)
 
       const detached = await saveModelSlotConfig(
         db,

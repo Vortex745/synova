@@ -8,6 +8,7 @@ import { createSessionHub } from '../chat/session-hub.ts'
 import { createTestDb } from '../db/test-db.ts'
 import { createApprovalBroker } from '../sandbox/approval-broker.ts'
 import { createTaskDispatcher } from '../tasks/dispatcher.ts'
+import { getTask } from '../tasks/store.ts'
 import { createSqlWechatStorage } from './adapters/wechat.ts'
 import { createImGateway } from './gateway.ts'
 import { parseApprovalCommand, splitTextChunks } from './markdown.ts'
@@ -434,6 +435,119 @@ describe('im gateway end-to-end behavior', () => {
       await h.gateway.stopAll()
       h.hub.disposeAll()
       h.db.$client.close()
+    }
+  })
+})
+
+describe('im /stop command path session scoping', () => {
+  it('/stop clears session queued+running tasks and pending approvals without touching other sessions', async () => {
+    const h = makeHarness()
+    const qq = createMockAdapter('qq')
+    h.gateway.registerAdapter(qq.adapter)
+    const cfg = getImConfig(h.db)
+    cfg.allowlist.qq = ['u-one', 'u-two']
+    saveImConfig(h.db, cfg)
+
+    try {
+      for (const uid of ['u-one', 'u-two']) {
+        await h.gateway.handleInbound({
+          channel: 'qq',
+          messageId: `init-${uid}`,
+          chatId: uid,
+          senderId: uid,
+          isGroup: false,
+          mentionedBot: true,
+          text: '建立绑定会话',
+          replyContext: { msgId: `init-${uid}`, receivedAt: new Date().toISOString() },
+          receivedAt: new Date().toISOString(),
+        })
+      }
+      const s1 = getImBinding(h.db, 'qq', 'u-one')!.sessionId
+      const s2 = getImBinding(h.db, 'qq', 'u-two')!.sessionId
+      assert.notEqual(s1, s2)
+
+      const t1 = h.dispatcher.handleDispatch({
+        title: '会话一运行长任务',
+        prompt: '长任务 slow-stop-a',
+        sessionId: s1,
+        source: 'qq',
+      }).taskId
+      const t2 = h.dispatcher.handleDispatch({
+        title: '会话一排队任务',
+        prompt: '写一个 queued-stop-a.js',
+        sessionId: s1,
+        source: 'qq',
+      }).taskId
+      const tOther = h.dispatcher.handleDispatch({
+        title: '会话二排队任务',
+        prompt: '写一个 queued-stop-b.js',
+        sessionId: s2,
+        source: 'qq',
+      }).taskId
+
+      const started = Date.now()
+      while (getTask(h.db, t1)?.status !== 'running' && Date.now() - started < 10000) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.equal(getTask(h.db, t1)?.status, 'running')
+
+      const p1 = h.approvalBroker.requestApproval({
+        taskId: t1,
+        taskTitle: '会话一运行长任务',
+        toolName: 'bash',
+        risk: 'high',
+        summary: '会话一待审批',
+        commandOrPath: 'echo s1',
+        reason: '测试',
+        sessionId: s1,
+        source: 'qq',
+        timeoutMs: 60_000,
+      })
+      const pOther = h.approvalBroker.requestApproval({
+        taskId: tOther,
+        taskTitle: '会话二排队任务',
+        toolName: 'bash',
+        risk: 'high',
+        summary: '会话二待审批',
+        commandOrPath: 'echo s2',
+        reason: '测试',
+        sessionId: s2,
+        source: 'qq',
+        timeoutMs: 60_000,
+      })
+      assert.equal(h.approvalBroker.listPending(s1).length, 1)
+      assert.equal(h.approvalBroker.listPending(s2).length, 1)
+
+      await h.gateway.handleInbound({
+        channel: 'qq',
+        messageId: 'stop-one',
+        chatId: 'u-one',
+        senderId: 'u-one',
+        isGroup: false,
+        mentionedBot: true,
+        text: '/stop',
+        replyContext: { msgId: 'stop-one', receivedAt: new Date().toISOString() },
+        receivedAt: new Date().toISOString(),
+      })
+
+      assert.equal(getTask(h.db, t1)?.status, 'aborted', '/stop aborts running task of session 1')
+      assert.equal(getTask(h.db, t2)?.status, 'aborted', '/stop cancels queued task of session 1')
+      assert.equal(h.approvalBroker.listPending(s1).length, 0, '/stop clears session 1 approvals')
+      assert.equal(await p1, 'deny')
+      assert.equal(
+        getTask(h.db, tOther)?.status === 'queued' || getTask(h.db, tOther)?.status === 'running',
+        true,
+        'other session task must not be aborted by session 1 /stop'
+      )
+      assert.equal(h.approvalBroker.listPending(s2).length, 1, 'other session approvals untouched')
+      assert.ok(qq.sent.some((m) => m.chatId === 'u-one' && m.text.includes('已停止当前回复')))
+      assert.ok(qq.sent.some((m) => m.chatId === 'u-one' && m.text.includes('后台任务')))
+
+      await h.dispatcher.interruptSessionTasks(s2)
+      h.approvalBroker.abortSessionPending(s2)
+      await pOther
+    } finally {
+      await h.gateway.stopAll()
     }
   })
 })

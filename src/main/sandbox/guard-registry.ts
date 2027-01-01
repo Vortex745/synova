@@ -7,6 +7,7 @@ export interface WorkerGuardBinding {
   taskTitle: string
   taskDir: string
   agentDir?: string
+  vaultDir?: string
   getSandboxMode: () => SandboxMode
   requestApproval?: ApprovalRequester
   signal?: AbortSignal

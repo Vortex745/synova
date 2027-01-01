@@ -435,3 +435,108 @@ test.skipIf(!bashReadsWindowsPaths)(
     router.dispose()
   }
 )
+
+test('desktop interleaved sends A/B/C each get exactly one distinct reply in send order', async () => {
+  const dir = makeTempDir()
+  const chunks: ChatChunkEvent[] = []
+  const notices: ChatNoticeEvent[] = []
+  const router = await createRouter({
+    mode: 'fake',
+    cwd: dir,
+    agentDir: dir,
+    fakeStreamDelayMs: 50,
+    onChunk: (e) => chunks.push(e),
+    onNotice: (e) => notices.push(e),
+  })
+  try {
+    const a = await router.send('问甲', undefined, { source: 'desktop', messageId: 'reply-A' })
+    const b = await router.send('问乙', undefined, { source: 'desktop', messageId: 'reply-B' })
+    const c = await router.send('问丙', undefined, { source: 'desktop', messageId: 'reply-C' })
+    assert.deepEqual([a, b, c], ['reply-A', 'reply-B', 'reply-C'])
+    await Promise.all([untilDone(chunks, a), untilDone(chunks, b), untilDone(chunks, c)])
+
+    const textOf = (id: string) =>
+      chunks
+        .filter((x) => x.messageId === id)
+        .map((x) => x.delta)
+        .join('')
+    assert.equal(textOf(a), 'OK: 问甲')
+    assert.ok(textOf(b).startsWith('OK: 问乙') && !textOf(b).includes('问丙'), `B own reply, got ${textOf(b)}`)
+    assert.ok(textOf(c).startsWith('OK: 问丙') && !textOf(c).includes('问乙'), `C own reply, got ${textOf(c)}`)
+    for (const id of [a, b, c]) {
+      assert.equal(chunks.filter((x) => x.messageId === id && x.done).length, 1)
+    }
+    assert.equal(
+      chunks.filter((x) => x.done).length,
+      3,
+      'exactly three assistant replies, no duplicate fan-out bubbles'
+    )
+    const firstIdx = (id: string) => chunks.findIndex((x) => x.messageId === id)
+    assert.ok(firstIdx(a) < firstIdx(b) && firstIdx(b) < firstIdx(c), 'replies start in A, B, C order')
+    assert.equal(router.getLLMCallCount(), 3, 'desktop turns are answered one by one, not merged')
+    assert.equal(notices.length, 0)
+  } finally {
+    router.dispose()
+  }
+})
+
+test('stopping desktop reply A still answers queued desktop B and C in order', async () => {
+  const dir = makeTempDir()
+  const chunks: ChatChunkEvent[] = []
+  const router = await createRouter({
+    mode: 'fake',
+    cwd: dir,
+    agentDir: dir,
+    fakeStreamDelayMs: 60,
+    onChunk: (e) => chunks.push(e),
+    onNotice: () => {},
+  })
+  try {
+    const a = await router.send('第一条长回复', undefined, { source: 'desktop', messageId: 'stop-A' })
+    const b = await router.send('第二条插话', undefined, { source: 'desktop', messageId: 'stop-B' })
+    const c = await router.send('第三条插话', undefined, { source: 'desktop', messageId: 'stop-C' })
+    await new Promise((r) => setTimeout(r, 30))
+    await router.stopRun()
+    await Promise.all([untilDone(chunks, a), untilDone(chunks, b), untilDone(chunks, c)])
+
+    const stopA = chunks.find((x) => x.messageId === a && x.done)
+    assert.equal(stopA?.stopReason, 'aborted')
+    const textOf = (id: string) =>
+      chunks
+        .filter((x) => x.messageId === id)
+        .map((x) => x.delta)
+        .join('')
+    assert.ok(textOf(b).includes('OK: 第二条插话'), `B answered, got ${textOf(b)}`)
+    assert.ok(textOf(c).includes('OK: 第三条插话'), `C answered, got ${textOf(c)}`)
+    assert.equal(chunks.filter((x) => x.messageId === b && x.done).length, 1)
+    assert.equal(chunks.filter((x) => x.messageId === c && x.done).length, 1)
+  } finally {
+    router.dispose()
+  }
+})
+
+test('tools receive the source of the currently executing turn rather than a fixed router creation source', async () => {
+  const dir = makeTempDir()
+  const chunks: ChatChunkEvent[] = []
+  const seenSources: Array<string | undefined> = []
+  const router = await createRouter({
+    mode: 'fake',
+    cwd: dir,
+    agentDir: dir,
+    onDispatchTask: (input) => {
+      seenSources.push((input as { source?: string }).source)
+      return { taskId: 'task-fixed-1' }
+    },
+    onChunk: (e) => chunks.push(e),
+    onNotice: () => {},
+  })
+  try {
+    const t1 = await router.send('写一个 auto-probe.js', undefined, { source: 'automation' })
+    await untilDone(chunks, t1)
+    const t2 = await router.send('写一个 desk-probe.js', undefined, { source: 'desktop' })
+    await untilDone(chunks, t2)
+    assert.deepEqual(seenSources, ['automation', 'desktop'])
+  } finally {
+    router.dispose()
+  }
+})

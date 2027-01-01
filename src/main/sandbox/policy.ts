@@ -29,6 +29,7 @@ export interface PolicyContext {
   profile: SandboxProfile
   cwd: string
   agentDir?: string
+  vaultDir?: string
 }
 
 export interface ToolCallPolicyInput {
@@ -94,20 +95,27 @@ function resolveCandidatePath(cwd: string, rawPath: string): string {
   return resolve(cwd, expanded)
 }
 
-function getSensitivePaths(agentDir?: string): Array<{ label: string; path: string }> {
+function getSensitivePaths(
+  agentDir?: string,
+  vaultDir?: string
+): Array<{ label: string; path: string; hardDeny?: boolean }> {
   const home = homedir()
-  const list: Array<{ label: string; path: string }> = [
+  const list: Array<{ label: string; path: string; hardDeny?: boolean }> = [
     { label: 'SSH 密钥目录 (~/.ssh)', path: join(home, '.ssh') },
     { label: 'AWS 凭据目录 (~/.aws)', path: join(home, '.aws') },
     { label: 'GPG 密钥目录 (~/.gnupg)', path: join(home, '.gnupg') },
   ]
+  if (vaultDir) {
+    list.push({ label: '集中加密密钥仓库 (.vault)', path: vaultDir, hardDeny: true })
+  }
   if (agentDir) {
-    list.push(
-      { label: '模型认证文件 (auth.json)', path: join(agentDir, 'auth.json') },
-      { label: '模型配置文件 (models.json)', path: join(agentDir, 'models.json') }
-    )
     const userDataDir = dirname(agentDir)
+    if (!vaultDir) {
+      list.push({ label: '集中加密密钥仓库 (.vault)', path: join(userDataDir, '.vault'), hardDeny: true })
+    }
     list.push(
+      { label: '模型认证文件 (auth.json)', path: join(agentDir, 'auth.json'), hardDeny: true },
+      { label: '模型配置文件 (models.json)', path: join(agentDir, 'models.json'), hardDeny: true },
       { label: '应用数据库 (app.db)', path: join(userDataDir, 'app.db') },
       { label: '应用数据库日志 (app.db-wal)', path: join(userDataDir, 'app.db-wal') },
       { label: '应用数据库共享内存 (app.db-shm)', path: join(userDataDir, 'app.db-shm') }
@@ -116,13 +124,18 @@ function getSensitivePaths(agentDir?: string): Array<{ label: string; path: stri
   return list
 }
 
-function matchSensitivePath(targetPath: string, agentDir?: string): string | undefined {
+function matchSensitivePath(
+  targetPath: string,
+  agentDir?: string,
+  vaultDir?: string
+): { label: string; hardDeny: boolean } | undefined {
   const targetNorm = normalizeForCompare(canonicalizePath(targetPath))
-  for (const entry of getSensitivePaths(agentDir)) {
+  for (const entry of getSensitivePaths(agentDir, vaultDir)) {
     const entryNorm = normalizeForCompare(canonicalizePath(entry.path))
-    if (targetNorm === entryNorm) return entry.label
+    if (targetNorm === entryNorm) return { label: entry.label, hardDeny: entry.hardDeny === true }
     const rel = relative(entryNorm, targetNorm)
-    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) return entry.label
+    if (rel && !rel.startsWith('..') && !isAbsolute(rel))
+      return { label: entry.label, hardDeny: entry.hardDeny === true }
   }
   return undefined
 }
@@ -407,8 +420,11 @@ const READONLY_BLOCKED_COMMANDS = new Set([
   'stop-process',
 ])
 
-const SENSITIVE_COMMAND_MARKERS = [
-  { re: /(?:^|[\\/\s'"])auth\.json(?=$|[\s'":;,])/i, label: 'auth.json' },
+const SENSITIVE_COMMAND_MARKERS: Array<{ re: RegExp; label: string; hardDeny?: boolean }> = [
+  { re: /(?:^|[\\/\s'"])\.vault(?:[\\/\s'"]|$)/i, label: '.vault', hardDeny: true },
+  { re: /(?:^|[\\/\s'"])secrets\.enc\.json(?=$|[\s'":;,])/i, label: 'secrets.enc.json', hardDeny: true },
+  { re: /(?:^|[\\/\s'"])models\.json(?=$|[\s'":;,])/i, label: 'models.json', hardDeny: true },
+  { re: /(?:^|[\\/\s'"])auth\.json(?=$|[\s'":;,])/i, label: 'auth.json', hardDeny: true },
   { re: /(?:^|[\\/\s'"])app\.db(?:-wal|-shm)?(?=$|[\s'":;,])/i, label: 'app.db' },
   { re: /(?:~|[\\/])\.ssh(?:[\\/]|$|\s)/i, label: '~/.ssh' },
   { re: /(?:~|[\\/])\.aws(?:[\\/]|$|\s)/i, label: '~/.aws' },
@@ -429,17 +445,20 @@ function evaluateReadTool(input: Record<string, unknown>, ctx: PolicyContext): P
   const rawPath = typeof input.path === 'string' ? input.path.trim() : ''
   if (!rawPath) return { verdict: 'allow' }
   const resolved = resolveCandidatePath(ctx.cwd, rawPath)
-  const sensitive = matchSensitivePath(resolved, ctx.agentDir)
+  const sensitive = matchSensitivePath(resolved, ctx.agentDir, ctx.vaultDir)
   if (!sensitive) return { verdict: 'allow' }
+  if (sensitive.hardDeny) {
+    return { verdict: 'deny', reason: `集中密钥隔离策略禁止访问：${sensitive.label}` }
+  }
   if (ctx.profile === 'router-readonly') {
-    return { verdict: 'deny', reason: `主对话只读策略禁止读取敏感文件：${sensitive}` }
+    return { verdict: 'deny', reason: `主对话只读策略禁止读取敏感文件：${sensitive.label}` }
   }
   return askDecision(
     'high',
     'sensitive-path',
-    `读取敏感文件：${sensitive}`,
+    `读取敏感文件：${sensitive.label}`,
     rawPath,
-    `目标路径命中敏感凭据或数据库：${sensitive}`
+    `目标路径命中敏感凭据或数据库：${sensitive.label}`
   )
 }
 
@@ -447,17 +466,20 @@ function evaluateWriteOrEditTool(toolName: string, input: Record<string, unknown
   const rawPath = typeof input.path === 'string' ? input.path.trim() : ''
   if (!rawPath) return { verdict: 'allow' }
   const resolved = resolveCandidatePath(ctx.cwd, rawPath)
-  const sensitive = matchSensitivePath(resolved, ctx.agentDir)
+  const sensitive = matchSensitivePath(resolved, ctx.agentDir, ctx.vaultDir)
   if (sensitive) {
+    if (sensitive.hardDeny) {
+      return { verdict: 'deny', reason: `集中密钥隔离策略禁止修改：${sensitive.label}` }
+    }
     if (ctx.profile === 'router-readonly') {
-      return { verdict: 'deny', reason: `主对话只读策略禁止修改敏感文件：${sensitive}` }
+      return { verdict: 'deny', reason: `主对话只读策略禁止修改敏感文件：${sensitive.label}` }
     }
     return askDecision(
       'critical',
       'sensitive-path',
-      `修改敏感文件：${sensitive}`,
+      `修改敏感文件：${sensitive.label}`,
       rawPath,
-      `${toolName} 试图修改敏感文件（${sensitive}）`
+      `${toolName} 试图修改敏感文件（${sensitive.label}）`
     )
   }
   if (!isPathInside(ctx.cwd, resolved)) {
@@ -520,6 +542,9 @@ function evaluateBashCommand(command: string, ctx: PolicyContext): PolicyDecisio
   // 检测直接读写敏感凭据/数据库文件
   for (const marker of SENSITIVE_COMMAND_MARKERS) {
     if (marker.re.test(trimmed)) {
+      if (marker.hardDeny) {
+        return { verdict: 'deny', reason: `集中密钥隔离策略禁止命令访问（${marker.label}）` }
+      }
       if (ctx.profile === 'router-readonly') {
         return { verdict: 'deny', reason: `主对话只读策略禁止访问敏感路径（${marker.label}）` }
       }
@@ -551,14 +576,17 @@ function evaluateBashCommand(command: string, ctx: PolicyContext): PolicyDecisio
         )
       }
       const resolvedTarget = resolveCandidatePath(ctx.cwd, target)
-      const sensitive = matchSensitivePath(resolvedTarget, ctx.agentDir)
+      const sensitive = matchSensitivePath(resolvedTarget, ctx.agentDir, ctx.vaultDir)
       if (sensitive) {
+        if (sensitive.hardDeny) {
+          return { verdict: 'deny', reason: `集中密钥隔离策略禁止重定向写入（${sensitive.label}）` }
+        }
         return askDecision(
           'critical',
           'sensitive-path',
-          `重定向写入敏感文件（${sensitive}）`,
+          `重定向写入敏感文件（${sensitive.label}）`,
           trimmed,
-          `重定向目标命中受保护路径：${sensitive}`
+          `重定向目标命中受保护路径：${sensitive.label}`
         )
       }
       if (!isPathInside(ctx.cwd, resolvedTarget)) {
@@ -749,14 +777,17 @@ function evaluateBashCommand(command: string, ctx: PolicyContext): PolicyDecisio
           )
         }
         const resolved = resolveCandidatePath(ctx.cwd, target)
-        const sensitive = matchSensitivePath(resolved, ctx.agentDir)
+        const sensitive = matchSensitivePath(resolved, ctx.agentDir, ctx.vaultDir)
         if (sensitive) {
+          if (sensitive.hardDeny) {
+            return { verdict: 'deny', reason: `集中密钥隔离策略禁止删除（${sensitive.label}）` }
+          }
           return askDecision(
             'critical',
             'sensitive-path',
-            `删除敏感路径：${sensitive}`,
+            `删除敏感路径：${sensitive.label}`,
             trimmed,
-            `删除目标命中受保护路径：${sensitive}`
+            `删除目标命中受保护路径：${sensitive.label}`
           )
         }
         if (!isPathInside(ctx.cwd, resolved)) {

@@ -13,6 +13,7 @@ import {
   type ChatHistoryEvent,
 } from '../../shared/protocol.ts'
 import type { Router, RouterOptions } from './router.ts'
+import { runWorker } from '../tasks/worker.ts'
 
 const tempUserData = mkdtempSync(join(tmpdir(), 'chat-ipc-switch-'))
 const handlers = new Map<string, (event: unknown, request?: unknown) => unknown>()
@@ -81,7 +82,7 @@ describe('chat ipc rapid consecutive session switching', () => {
       const { CHAT_CURRENT_SESSION_KEY, getSetting, openDb } = await import('../db.ts')
       const db = openDb()
 
-      registerChatIpc(() => fakeWindow as never)
+      registerChatIpc(() => fakeWindow as never, {}, { taskWorkerRunner: runWorker })
 
       const send = handlers.get(CHAT_SEND_CHANNEL)!
       const newSession = handlers.get(CHAT_NEW_SESSION_CHANNEL)!

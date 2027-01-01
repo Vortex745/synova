@@ -1,6 +1,7 @@
 import { eq } from 'drizzle-orm'
 import type { AppDb } from '../db/client.ts'
 import { settings } from '../db/schema.ts'
+import { VAULT_KEYS, getVault } from '../secrets/vault.ts'
 import { SILICONFLOW_BASE_URL } from './config.ts'
 
 // SiliconFlow HTTP 客户端（零依赖，fetch 注入便于测试）：camelCase 入参 → snake_case API 字段
@@ -174,8 +175,9 @@ function itemIndex(item: unknown): number {
   return typeof index === 'number' ? index : 0
 }
 
-// settings 行直接查（不 import ../db.ts——它拉 electron 进来，测试跑不了）
 export function readRagApiKey(db: AppDb): string {
+  const fromVault = getVault(db).get(VAULT_KEYS.ragApiKey)?.trim()
+  if (fromVault) return fromVault
   const row = db.select({ value: settings.value }).from(settings).where(eq(settings.key, 'rag.apiKey')).get()
   return row?.value?.trim() || process.env.SILICONFLOW_API_KEY?.trim() || ''
 }

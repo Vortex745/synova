@@ -1,11 +1,14 @@
-import { asc, eq, inArray, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm'
 import type { AppDb } from '../db/client.ts'
 import { tasks } from '../db/schema.ts'
-import type { ChatTaskEvent } from '../../shared/protocol.ts'
+import type { ChatTaskEvent, ChatTaskSnapshot } from '../../shared/protocol.ts'
 
-// tasks 表唯一落账点：id/title/status/report/created/finished（票据 03 定义的列）
-// interrupted：重启恢复时仍处于 running/queued 的任务（子代理随进程消亡，不会再有终态事件来；区别于用户主动中止的 aborted）
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'aborted' | 'interrupted'
+
+const TERMINAL_STATUSES: readonly TaskStatus[] = ['done', 'failed', 'aborted', 'interrupted']
+
+export const RECOVERY_QUEUED_REPORT = '上次未确认启动（应用重启时仍在排队）'
+export const RECOVERY_RUNNING_REPORT = '执行中断（应用重启时仍在运行，请核对已产生的文件）'
 
 export interface TaskRow {
   id: string
@@ -33,7 +36,6 @@ export function ensureTasksTable(db: AppDb): void {
     session_file TEXT,
     session_id TEXT
   )`)
-  // 幂等增量列迁移：老库无感知补齐断点续跑与会话归属列
   const columns = new Set(
     (db.$client.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>).map((col) => col.name)
   )
@@ -86,16 +88,55 @@ export function getTask(db: AppDb, id: string): TaskRow | undefined {
   return { ...row, status: row.status as TaskStatus }
 }
 
-// 任务列表（按创建时间升序，同刻按 rowid）；给定 taskId 时只返回该任务
 export function listTasks(db: AppDb, taskId?: string): TaskRow[] {
   const query = taskId !== undefined ? db.select().from(tasks).where(eq(tasks.id, taskId)) : db.select().from(tasks)
   const rows = query.orderBy(asc(tasks.created), sql`rowid`).all()
   return rows.map((row) => ({ ...row, status: row.status as TaskStatus }))
 }
 
-// 启动恢复：子代理随进程消亡，重启时 running/queued 都是幽灵（不会再有终态事件到达），
-// 批量改为 interrupted 并对每条发出 task-event 行；done/failed/aborted 原样保留。
-// 返回被恢复的任务数（幂等：再次调用为 0）。
+export function listSessionTasks(db: AppDb, sessionId: string, taskId?: string): TaskRow[] {
+  const condition =
+    taskId !== undefined ? and(eq(tasks.sessionId, sessionId), eq(tasks.id, taskId)) : eq(tasks.sessionId, sessionId)
+  const rows = db
+    .select()
+    .from(tasks)
+    .where(condition)
+    .orderBy(asc(tasks.created), sql`rowid`)
+    .all()
+  return rows.map((row) => ({ ...row, status: row.status as TaskStatus }))
+}
+
+export function listSessionTasksForHistory(db: AppDb, sessionId: string, terminalLimit = 20): TaskRow[] {
+  const active = db
+    .select()
+    .from(tasks)
+    .where(and(eq(tasks.sessionId, sessionId), inArray(tasks.status, ['queued', 'running'])))
+    .orderBy(asc(tasks.created), sql`rowid`)
+    .all()
+  const terminal = db
+    .select()
+    .from(tasks)
+    .where(and(eq(tasks.sessionId, sessionId), inArray(tasks.status, [...TERMINAL_STATUSES])))
+    .orderBy(desc(tasks.created), desc(sql`rowid`))
+    .limit(terminalLimit)
+    .all()
+  return [...active, ...terminal]
+    .sort((a, b) => (a.created === b.created ? a.id.localeCompare(b.id) : a.created.localeCompare(b.created)))
+    .map((row) => ({ ...row, status: row.status as TaskStatus }))
+}
+
+export function taskRowToSnapshot(row: TaskRow, resumable?: boolean): ChatTaskSnapshot {
+  return {
+    taskId: row.id,
+    title: row.title,
+    status: row.status,
+    created: row.created,
+    ...(row.report !== null ? { report: row.report } : {}),
+    ...(row.sessionId !== null ? { sessionId: row.sessionId } : {}),
+    ...(resumable !== undefined ? { resumable } : {}),
+  }
+}
+
 export function recoverInterruptedTasks(
   db: AppDb,
   onTaskEvent: (event: ChatTaskEvent) => void,
@@ -108,14 +149,22 @@ export function recoverInterruptedTasks(
     .all()
   const finishedAt = new Date().toISOString()
   for (const raw of rows) {
-    const row: TaskRow = { ...raw, status: 'interrupted', finished: finishedAt }
-    updateTask(db, row.id, { status: 'interrupted', finishedAt })
-    const resumable = options?.canResume ? options.canResume(row) : undefined
+    const report = raw.status === 'queued' ? RECOVERY_QUEUED_REPORT : RECOVERY_RUNNING_REPORT
+    updateTask(db, raw.id, { status: 'interrupted', report, finishedAt })
+    const row: TaskRow = {
+      ...raw,
+      status: 'interrupted',
+      report,
+      finished: finishedAt,
+    }
+    const resumable = options?.canResume ? options.canResume(row) : false
     onTaskEvent({
       taskId: row.id,
       title: row.title,
       status: 'interrupted',
+      report,
       ...(resumable ? { resumable: true } : {}),
+      ...(row.sessionId ? { sessionId: row.sessionId } : {}),
     })
   }
   return rows.length

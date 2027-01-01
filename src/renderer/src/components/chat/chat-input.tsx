@@ -120,7 +120,7 @@ export function ChatInput({
   const awaitingReply = useChatStore((s) => s.awaitingReply)
   const streamingActive = useChatStore(selectStreamingActive)
   const streamActive = useStreamActivity()
-  const loading = awaitingReply || streamingActive || streamActive
+  const generating = awaitingReply || streamingActive || streamActive
   const thinkingTier = useChatStore((s) => s.thinkingTier)
   const availableTiers = useChatStore((s) => s.availableTiers)
   const changeThinkingTier = useChatStore((s) => s.changeThinkingTier)
@@ -255,7 +255,7 @@ export function ChatInput({
       <ContextMeter
         segments={[{ key: 'messages', label: '对话', tokens: context.tokens }]}
         limit={context.window}
-        onCompact={context.acpEnabled && !loading ? requestCompression : undefined}
+        onCompact={context.acpEnabled && !generating ? requestCompression : undefined}
         labels={CONTEXT_LABELS}
         data-test="context-meter"
       />
@@ -335,7 +335,7 @@ export function ChatInput({
           hasAttachments={hasSendableAttachments}
           onPasteImages={handlePasteImages}
           onLargePaste={handleLargePaste}
-          loading={loading}
+          generating={generating}
           sendBlocked={hasUploadingPdf}
           sendBlockedLabel="等待 PDF 解析完成"
           onStop={() => void window.api.stopChat()}

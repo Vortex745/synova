@@ -44,6 +44,7 @@ export function AgentDisclosure({
   const offset = tokens.accordion.offset;
 
   useLayoutEffect(() => {
+    if (!open) return;
     const node = contentRef.current;
     if (!node) return;
     const measure = () => setMeasured(node.offsetHeight);
@@ -52,7 +53,7 @@ export function AgentDisclosure({
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, []);
+  }, [open]);
 
   // Pause thread FLIP while a toggle glides so rows below follow the layout
   // change instead of being pulled back by a compensating transform. Mount is

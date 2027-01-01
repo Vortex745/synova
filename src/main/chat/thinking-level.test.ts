@@ -2,9 +2,17 @@ import { test } from 'vitest'
 import assert from 'node:assert/strict'
 import { createTestDb } from '../db/test-db.ts'
 import type { AppDb } from '../db/client.ts'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  createMemorySecretVault,
+  bindVault,
+  migrateLegacySecretsToVault,
+  modelApiKeyVaultKey,
+} from '../secrets/vault.ts'
+import { buildInMemoryModelProvider, getModelSlotConfig } from '../models/service.ts'
+import { MODEL_LLM } from '../rag/config.ts'
 import { ensurePiProviderSeed } from '../rag/pi-seed.ts'
 import {
   parseThinkingTier,
@@ -23,54 +31,24 @@ function setupAgentDir(): string {
   return mkdtempSync(join(tmpdir(), 'thinking-level-'))
 }
 
-function readModels(agentDir: string): {
-  providers: Record<string, { models: Array<Record<string, unknown>>; [k: string]: unknown }>
-} {
-  return JSON.parse(readFileSync(join(agentDir, 'models.json'), 'utf8'))
-}
-
-// 已存在的 models.json 必须被升级：不写 reasoning 时 SDK 把任何档位 clamp 成 off，档位功能等于没做。
-// 这是本任务最不确定的一步，单独用回归测试锁住。
-test('existing siliconflow provider is upgraded with reasoning capability and SiliconFlow compat', () => {
+test('buildInMemoryModelProvider enables SiliconFlow thinking compat without writing models.json', () => {
   const db = setupDb()
   const agentDir = setupAgentDir()
-  const legacy = {
-    providers: {
-      siliconflow: {
-        name: 'SiliconFlow',
-        baseUrl: 'https://api.siliconflow.cn/v1',
-        apiKey: 'sk-legacy',
-        api: 'openai-completions',
-        models: [
-          {
-            id: 'deepseek-ai/DeepSeek-V4.1-Flash',
-            name: 'DeepSeek V4.1 Flash',
-            contextWindow: 131072,
-            maxTokens: 8192,
-          },
-        ],
-      },
-    },
-  }
-  writeFileSync(join(agentDir, 'models.json'), JSON.stringify(legacy, null, 2))
-
+  const vault = bindVault(db, createMemorySecretVault())
+  vault.set(modelApiKeyVaultKey('chat'), 'sk-legacy')
   ensurePiProviderSeed(db, agentDir)
 
-  const model = readModels(agentDir).providers.siliconflow!.models[0]!
-  assert.equal(model.reasoning, true, 'existing model must gain reasoning:true')
-  const compat = model.compat as Record<string, unknown> | undefined
-  assert.equal(compat?.thinkingFormat, 'qwen', 'SiliconFlow needs enable_thinking, not reasoning_effort')
-  assert.equal(compat?.supportsReasoningEffort, false, 'must not send reasoning_effort')
-  assert.equal(compat?.thinkingTokenBudgetField, 'thinking_budget', 'must send the official budget field')
-  // pi 只在 reasoning 模型上用 developer 角色，而 SiliconFlow 对它回 400 20015：这条一旦丢失真实链路全哑
-  assert.equal(compat?.supportsDeveloperRole, false, 'must keep the instruction role as system')
-  assert.equal(readModels(agentDir).providers.siliconflow!.apiKey, 'sk-legacy', 'existing key must not be overwritten')
+  assert.equal(existsSync(join(agentDir, 'models.json')), false)
+  const spec = buildInMemoryModelProvider(getModelSlotConfig(db, 'chat', agentDir))
+  assert.equal(spec.modelId, MODEL_LLM)
+  assert.equal(spec.apiKey, 'sk-legacy')
+  assert.equal(spec.siliconFlowThinkingCompat, true)
 })
 
-// 手写的 reasoning/compat 是用户配置，升级只能补缺失字段，不能覆盖。
-test('upgrade preserves user-authored reasoning fields and other providers', () => {
+test('legacy models.json key migrates into vault and removes models.json cleanly', () => {
   const db = setupDb()
   const agentDir = setupAgentDir()
+  const vault = bindVault(db, createMemorySecretVault())
   const custom = { name: 'Custom', baseUrl: 'https://example.com/v1', apiKey: 'k', models: [{ id: 'x' }] }
   writeFileSync(
     join(agentDir, 'models.json'),
@@ -86,8 +64,6 @@ test('upgrade preserves user-authored reasoning fields and other providers', () 
             models: [
               {
                 id: 'deepseek-ai/DeepSeek-V4.1-Flash',
-                reasoning: true,
-                compat: { thinkingFormat: 'deepseek' },
                 contextWindow: 131072,
                 maxTokens: 8192,
               },
@@ -100,21 +76,17 @@ test('upgrade preserves user-authored reasoning fields and other providers', () 
     )
   )
 
-  ensurePiProviderSeed(db, agentDir)
-
-  const parsed = readModels(agentDir)
-  assert.deepEqual(parsed.providers.custom, custom, 'other providers stay untouched')
-  const model = parsed.providers.siliconflow!.models[0]!
-  assert.equal((model.compat as Record<string, unknown>).thinkingFormat, 'deepseek', 'user-authored compat wins')
+  migrateLegacySecretsToVault(db, agentDir, vault)
+  assert.equal(existsSync(join(agentDir, 'models.json')), false)
+  assert.equal(vault.get(modelApiKeyVaultKey('chat')), 'sk-legacy')
 })
 
-test('upgrade is idempotent for an already-upgraded provider', () => {
+test('ensurePiProviderSeed is idempotent and leaves agentDir free of models.json', () => {
   const db = setupDb()
   const agentDir = setupAgentDir()
   ensurePiProviderSeed(db, agentDir)
-  const first = readFileSync(join(agentDir, 'models.json'), 'utf8')
   ensurePiProviderSeed(db, agentDir)
-  assert.equal(readFileSync(join(agentDir, 'models.json'), 'utf8'), first)
+  assert.equal(existsSync(join(agentDir, 'models.json')), false)
 })
 
 test('thinking tier parsing keeps product tiers and rejects unknown values', () => {

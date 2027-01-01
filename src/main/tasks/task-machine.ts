@@ -5,7 +5,8 @@ import { errorMessageOf } from '../chat/pi-shared.ts'
 export type TaskWorkerOutcome =
   | { status: 'done'; report: string }
   | { status: 'failed'; report: string }
-  | { status: 'aborted' }
+  | { status: 'aborted'; report?: string }
+  | { status: 'interrupted'; report?: string }
 
 export interface TaskMachineInput {
   taskId: string
@@ -13,7 +14,6 @@ export interface TaskMachineInput {
   prompt: string
   sessionId?: string
   source?: ApprovalSource
-  initialStatus: 'queued' | 'aborted' | 'interrupted'
   resumeSessionFile?: string
   initialTurns?: number
 }
@@ -24,31 +24,26 @@ export interface TaskMachineContext {
   prompt: string
   sessionId?: string
   source?: ApprovalSource
-  initialStatus: 'queued' | 'aborted' | 'interrupted'
   turnsUsed: number
   sessionFile?: string
   resumeSessionFile?: string
   report?: string
-  resumable: boolean
 }
 
 export type TaskMachineEvent =
   | { type: 'WORKER_STARTED' }
   | { type: 'TURN_PROGRESS'; turnsUsed: number; sessionFile?: string }
   | { type: 'INTERRUPT' }
-  | { type: 'RESUME'; resumeSessionFile: string; initialTurns: number; prompt: string; source?: ApprovalSource }
 
 export interface TaskMachineAdapters {
   runWorker: (params: { context: TaskMachineContext; signal: AbortSignal }) => Promise<TaskWorkerOutcome>
   awaitWorkerSettled: () => Promise<void>
-  canResumeFile: (resumeSessionFile: string) => boolean
   onStarted: (context: TaskMachineContext) => void
-  onResumeStarted: (context: TaskMachineContext) => void
   onTurnProgress: (params: { taskId: string; turnsUsed: number; sessionFile?: string }) => void
   onFinalize: (params: {
     taskId: string
     title: string
-    status: 'done' | 'failed' | 'aborted'
+    status: 'done' | 'failed' | 'aborted' | 'interrupted'
     report?: string
     sessionId?: string
   }) => void
@@ -62,15 +57,18 @@ export function createTaskMachine(adapters: TaskMachineAdapters) {
       events: {} as TaskMachineEvent,
     },
     guards: {
-      isInitialAborted: ({ context }) => context.initialStatus === 'aborted',
-      isInitialInterrupted: ({ context }) => context.initialStatus === 'interrupted',
-      canResumeEvent: ({ event }) => event.type === 'RESUME' && adapters.canResumeFile(event.resumeSessionFile),
       outcomeDone: ({ event }) =>
         'output' in event &&
         typeof event.output === 'object' &&
         event.output !== null &&
         'status' in event.output &&
         event.output.status === 'done',
+      outcomeInterrupted: ({ event }) =>
+        'output' in event &&
+        typeof event.output === 'object' &&
+        event.output !== null &&
+        'status' in event.output &&
+        event.output.status === 'interrupted',
       outcomeFailed: ({ event }) =>
         'output' in event &&
         typeof event.output === 'object' &&
@@ -88,7 +86,6 @@ export function createTaskMachine(adapters: TaskMachineAdapters) {
     },
     actions: {
       notifyStarted: ({ context }) => adapters.onStarted(context),
-      notifyResumeStarted: ({ context }) => adapters.onResumeStarted(context),
       applyTurnProgress: assign(({ event }) => {
         if (event.type !== 'TURN_PROGRESS') return {}
         return {
@@ -104,17 +101,6 @@ export function createTaskMachine(adapters: TaskMachineAdapters) {
           sessionFile: event.sessionFile,
         })
       },
-      applyResumeInput: assign(({ event }) => {
-        if (event.type !== 'RESUME') return {}
-        return {
-          prompt: event.prompt,
-          resumeSessionFile: event.resumeSessionFile,
-          turnsUsed: event.initialTurns,
-          report: undefined,
-          source: event.source,
-          resumable: true,
-        }
-      }),
       finalizeDone: ({ context, event }) => {
         const report =
           'output' in event &&
@@ -159,6 +145,23 @@ export function createTaskMachine(adapters: TaskMachineAdapters) {
           sessionId: context.sessionId,
         })
       },
+      finalizeInterrupted: ({ context, event }) => {
+        const report =
+          'output' in event &&
+          typeof event.output === 'object' &&
+          event.output !== null &&
+          'report' in event.output &&
+          typeof event.output.report === 'string'
+            ? event.output.report
+            : undefined
+        adapters.onFinalize({
+          taskId: context.taskId,
+          title: context.title,
+          status: 'interrupted',
+          report,
+          sessionId: context.sessionId,
+        })
+      },
       finalizeAborted: ({ context }) => {
         adapters.onFinalize({
           taskId: context.taskId,
@@ -176,24 +179,15 @@ export function createTaskMachine(adapters: TaskMachineAdapters) {
       prompt: input.prompt,
       sessionId: input.sessionId,
       source: input.source,
-      initialStatus: input.initialStatus,
       turnsUsed: input.initialTurns ?? 0,
       resumeSessionFile: input.resumeSessionFile,
       sessionFile: undefined,
       report: undefined,
-      resumable: Boolean(input.resumeSessionFile),
     }),
-    initial: 'boot',
+    initial: 'executing',
     states: {
-      boot: {
-        always: [
-          { guard: 'isInitialAborted', target: 'aborted' },
-          { guard: 'isInitialInterrupted', target: 'interrupted' },
-          { target: 'executing' },
-        ],
-      },
       executing: {
-        initial: 'queued',
+        initial: 'initializing',
         invoke: {
           id: 'worker',
           src: 'runWorkerActor',
@@ -210,6 +204,11 @@ export function createTaskMachine(adapters: TaskMachineAdapters) {
               actions: 'finalizeFailedOutput',
             },
             {
+              guard: 'outcomeInterrupted',
+              target: 'interrupted',
+              actions: 'finalizeInterrupted',
+            },
+            {
               target: 'aborted',
               actions: 'finalizeAborted',
             },
@@ -224,7 +223,7 @@ export function createTaskMachine(adapters: TaskMachineAdapters) {
           INTERRUPT: { target: 'aborting' },
         },
         states: {
-          queued: {
+          initializing: {
             on: {
               WORKER_STARTED: { target: 'running', actions: 'notifyStarted' },
             },
@@ -240,24 +239,8 @@ export function createTaskMachine(adapters: TaskMachineAdapters) {
           onError: { target: 'aborted', actions: 'finalizeAborted' },
         },
       },
-      aborted: {
-        on: {
-          RESUME: {
-            guard: 'canResumeEvent',
-            target: '#taskLifecycle.executing.running',
-            actions: ['applyResumeInput', 'notifyResumeStarted'],
-          },
-        },
-      },
-      interrupted: {
-        on: {
-          RESUME: {
-            guard: 'canResumeEvent',
-            target: '#taskLifecycle.executing.running',
-            actions: ['applyResumeInput', 'notifyResumeStarted'],
-          },
-        },
-      },
+      aborted: { type: 'final' },
+      interrupted: { type: 'final' },
       done: { type: 'final' },
       failed: { type: 'final' },
     },

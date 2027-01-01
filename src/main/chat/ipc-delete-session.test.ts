@@ -18,6 +18,7 @@ import {
   type ChatUndoDeleteSessionResponse,
 } from '../../shared/protocol.ts'
 import type { Router, RouterOptions } from './router.ts'
+import { runWorker } from '../tasks/worker.ts'
 import { queryMemoryIndex, syncMemoryIndex } from '../memory/fts-index.ts'
 import { readMemoryMeta } from '../memory/consolidator.ts'
 
@@ -117,14 +118,18 @@ describe('chat ipc session deletion with deferred undo and cleanup', () => {
       let boundaryCount = 0
       let deletedHookCount = 0
 
-      const chatIpc = registerChatIpc(() => fakeWindow as never, {
-        onSessionBoundary: () => {
-          boundaryCount += 1
+      const chatIpc = registerChatIpc(
+        () => fakeWindow as never,
+        {
+          onSessionBoundary: () => {
+            boundaryCount += 1
+          },
+          onSessionDeleted: () => {
+            deletedHookCount += 1
+          },
         },
-        onSessionDeleted: () => {
-          deletedHookCount += 1
-        },
-      })
+        { taskWorkerRunner: runWorker }
+      )
       chatIpcRef = chatIpc
 
       // 1. 启动清扫已移除上次残留暂存文件及对应 meta 偏移

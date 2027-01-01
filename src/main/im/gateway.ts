@@ -6,7 +6,7 @@ import type { AppDb } from '../db/client.ts'
 import { createLogger } from '../logger.ts'
 import type { ApprovalBroker } from '../sandbox/approval-broker.ts'
 import type { TaskDispatcher } from '../tasks/dispatcher.ts'
-import { listTasks } from '../tasks/store.ts'
+import { listSessionTasks } from '../tasks/store.ts'
 import {
   formatAmbiguousApprovalsPrompt,
   formatApprovalPrompt,
@@ -285,8 +285,8 @@ export function createImGateway(deps: ImGatewayDeps): ImGateway {
         }
         const router = await deps.sessionHub.resolveRouterForSession(existingBinding.sessionId)
         const ctx = router?.getContextStatus()
-        const sessionTasks = listTasks(deps.db).filter(
-          (t) => t.sessionId === existingBinding.sessionId && (t.status === 'running' || t.status === 'queued')
+        const sessionTasks = listSessionTasks(deps.db, existingBinding.sessionId).filter(
+          (t) => t.status === 'running' || t.status === 'queued'
         )
         const pendingApprovals = deps.approvalBroker.listPending(existingBinding.sessionId)
         const ctxText =

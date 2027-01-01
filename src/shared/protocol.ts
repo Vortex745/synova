@@ -119,10 +119,16 @@ export interface ChatSendRequest {
   attachments?: ChatPdfAttachment[]
   imageIds?: string[]
   textFiles?: ChatTextFileAttachment[]
+  /** 客户端预分配的回复关联编号：Router 用同一编号发 chunk，旧调用方省略时由 Router 生成 */
+  clientMessageId?: string
+  /** 目标会话编号：主进程核对当前绑定会话一致后才发送 */
+  targetSessionId?: string
 }
 
 export interface ChatSendResponse {
   messageId: string
+  /** 仅 SYNOVA_BENCH=1 离线基准时返回：主进程写确认回包的墙钟毫秒，用于精确测量主进程确认延迟 */
+  serverAckWall?: number
 }
 
 // 终态语义：done=true 时携带；缺省视为 'stop'。'aborted' 仅用于用户叫停（chat:stop），不是模型错误
@@ -224,6 +230,7 @@ export interface ChatTaskActivityEvent {
   seq: number
   kind: 'tool' | 'text'
   label: string
+  sessionId?: string
 }
 
 // extension-warning：MCP 配置/连接与 skills 校验的诊断（Router 启动期或扩展运行期），不中断会话
@@ -236,8 +243,8 @@ export interface ChatNoticeEvent {
 
 export const CHAT_TASK_EVENT_CHANNEL = 'chat:task-event'
 
-// 任务事件行：running=开始，done/failed/aborted/interrupted=终态（report 为 Worker 汇报文本；aborted=被叫停，interrupted=重启时仍运行/排队被标记中断）
-export type ChatTaskStatus = 'running' | 'done' | 'failed' | 'aborted' | 'interrupted'
+// 任务事件行：queued=已落库等待执行位，running=Worker 已开始，done/failed/aborted/interrupted=终态
+export type ChatTaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'aborted' | 'interrupted'
 
 export interface ChatTaskEvent {
   taskId: string
@@ -246,12 +253,24 @@ export interface ChatTaskEvent {
   report?: string
   /** 任务中断或叫停且磁盘存在可恢复会话文件时为 true */
   resumable?: boolean
+  sessionId?: string
+}
+
+export interface ChatTaskSnapshot {
+  taskId: string
+  title: string
+  status: ChatTaskStatus
+  report?: string
+  sessionId?: string
+  resumable?: boolean
+  created: string
 }
 
 export const CHAT_CHECKPOINT_CHANNEL = 'chat:checkpoint'
 export const CHAT_RESUME_CHECKPOINT_CHANNEL = 'chat:resume-checkpoint'
 export const CHAT_ROLLBACK_CHECKPOINT_CHANNEL = 'chat:rollback-checkpoint'
 export const CHAT_RESUME_TASK_CHANNEL = 'chat:resume-task'
+export const CHAT_CANCEL_TASK_CHANNEL = 'chat:cancel-task'
 
 export interface ChatCheckpointState {
   entryId: string
@@ -276,6 +295,12 @@ export interface ChatResumeTaskResponse {
   ok: boolean
   message: string
 }
+
+export interface ChatCancelTaskRequest {
+  taskId: string
+}
+
+export type ChatCancelTaskResponse = ChatResumeTaskResponse
 
 export const CHAT_COMPACTION_CHANNEL = 'chat:compaction'
 
@@ -316,6 +341,10 @@ export interface ChatHistoryEvent {
   messages: ChatHistoryMessage[]
   // reset=true 表示主进程刚重建了空会话，渲染层应清空时间线而不是合并
   reset?: boolean
+  /** 当前会话的任务快照（全部未完成项及最近 20 条终态），按 taskId 合并 */
+  tasks?: ChatTaskSnapshot[]
+  /** 切换确认取消追问后按序保留的内存草稿原文（单次消费） */
+  draft?: string
 }
 
 export const CHAT_NEW_SESSION_CHANNEL = 'chat:new-session'
@@ -352,10 +381,18 @@ export interface ChatDeleteSessionRequest {
   id: string
 }
 
+export interface ChatSwitchSessionResponse {
+  switched: boolean
+  /** switched=false 时返回：切换将取消的桌面待处理追问条数 */
+  pendingCount?: number
+}
+
 export interface ChatDeleteSessionResponse {
   deleted: boolean
   wasCurrent: boolean
   undoMs: number
+  /** 删除前已中止的该会话排队/运行任务标题 */
+  affectedTasks?: string[]
 }
 
 export interface ChatUndoDeleteSessionRequest {
@@ -555,7 +592,12 @@ export interface ChatApi {
     text: string,
     skillIds?: string[],
     attachments?: ChatPdfAttachment[],
-    options?: { imageIds?: string[]; textFiles?: ChatTextFileAttachment[] }
+    options?: {
+      imageIds?: string[]
+      textFiles?: ChatTextFileAttachment[]
+      clientMessageId?: string
+      targetSessionId?: string
+    }
   ) => Promise<ChatSendResponse>
   stageImagePath: (file: File, sessionId?: string) => Promise<StagedImagePreview>
   stageImageBytes: (
@@ -574,10 +616,10 @@ export interface ChatApi {
   setSandboxMode: (mode: SandboxMode) => Promise<ChatSetSandboxModeResponse>
   resolveApproval: (id: string, decision: SandboxApprovalDecision) => Promise<ChatResolveApprovalResponse>
   setSystemPrompt: (prompt: string) => Promise<ChatSetSystemPromptResponse>
-  newChatSession: () => Promise<void>
+  newChatSession: (confirmCancelPending?: boolean) => Promise<ChatSwitchSessionResponse>
   stopChat: () => Promise<void>
   listChatSessions: () => Promise<ChatListSessionsResponse>
-  switchChatSession: (id: string) => Promise<void>
+  switchChatSession: (id: string, confirmCancelPending?: boolean) => Promise<ChatSwitchSessionResponse>
   deleteChatSession: (id: string) => Promise<ChatDeleteSessionResponse>
   undoDeleteChatSession: (id: string) => Promise<ChatUndoDeleteSessionResponse>
   /** 重新生成最后一条回复：重发最后一条 user 原文，返回新 assistant messageId */
@@ -588,6 +630,8 @@ export interface ChatApi {
   rollbackChatCheckpoint: () => Promise<ChatRollbackCheckpointResponse>
   /** 续跑一个已中止或重启中断的后台 Worker 任务 */
   resumeTask: (taskId: string) => Promise<ChatResumeTaskResponse>
+  /** 取消排队中的任务或停止运行中的任务（仅限当前会话） */
+  cancelTask: (taskId: string) => Promise<ChatCancelTaskResponse>
   /** 手动压缩：向模型注入一次固定压缩指令，返回该回合的 messageId；ACP 未启用时 reject */
   compressContext: () => Promise<string>
   onChatChunk: (listener: (event: ChatChunkEvent) => void) => () => void
