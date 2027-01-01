@@ -34,6 +34,21 @@ export type ProactiveLedgerAction = 'sent' | 'skipped' | 'failed' | 'uncertain'
 
 export type ProactiveRecurrence = 'none' | 'yearly'
 
+export type ProactiveDecisionAction = 'add' | 'update' | 'cancel'
+
+export interface ProactiveDecisionRow {
+  eventKey: string
+  lastAction: ProactiveDecisionAction
+  targetDate: string | null
+  sourceSessionId: string | null
+  sourceMessageId: string | null
+  sourceSentAt: string | null
+  sourceTimezone: string | null
+  reason: string | null
+  revision: number
+  updatedAt: string
+}
+
 export interface ProactiveEventRow {
   id: string
   dedupKey: string
@@ -59,6 +74,10 @@ export interface ProactiveEventRow {
   nextRetryAt: string | null
   nextCheckAt: string
   mergedIntoId: string | null
+  groupId: string | null
+  deliveryId: string | null
+  fallbackChannel: ProactiveChannel | null
+  decisionRevision: number | null
   createdAt: string
   updatedAt: string
 }
@@ -88,6 +107,10 @@ export interface UpsertProactiveEventInput {
   nextRetryAt?: string | null
   nextCheckAt?: string
   mergedIntoId?: string | null
+  groupId?: string | null
+  deliveryId?: string | null
+  fallbackChannel?: ProactiveChannel | null
+  decisionRevision?: number | null
   nowIso?: string
 }
 
@@ -97,6 +120,10 @@ export interface ProactiveEventPatch {
   nextRetryAt?: string | null
   nextCheckAt?: string
   mergedIntoId?: string | null
+  groupId?: string | null
+  deliveryId?: string | null
+  fallbackChannel?: ProactiveChannel | null
+  decisionRevision?: number | null
   tenseSwitchAt?: string | null
   allowModelSkip?: boolean
   title?: string

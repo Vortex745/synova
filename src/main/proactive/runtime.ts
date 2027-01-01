@@ -82,6 +82,7 @@ export interface ProactiveRuntimeDeps {
     createdAt?: string
   }) => Promise<{ appended: boolean; reason?: 'paused' | 'busy' | 'duplicate' | 'missing' }>
   hasSession: (id: string) => boolean
+  hasProactiveDelivery?: (sessionId: string, deliveryId: string) => boolean
   createPersistentSession: (title: string) => { id: string; title: string }
   pushLiveProactiveMessage: (sessionId: string, deliveryId: string, text: string) => void
   notifySessionsChanged: (switchToSessionId?: string) => void
@@ -113,24 +114,30 @@ export function createProactiveRuntime(deps: ProactiveRuntimeDeps): ProactiveRun
   ensureProactiveTables(deps.db)
   const now = deps.now ?? Date.now
   const tracker = new DesktopFallbackTracker()
-  let calendarCache = new Map<number, HolidayCalendarData>()
+  let calendarCache = new Map<number, { data: HolidayCalendarData; expiresAtMs: number }>()
   let dreamAbort: AbortController | null = null
 
   function loadCalendarsFromDb(year: number): Map<number, HolidayCalendarData> {
     const out = new Map<number, HolidayCalendarData>()
+    const nowMs = now()
     for (const targetYear of [year, year + 1]) {
       const cached = calendarCache.get(targetYear)
       if (cached) {
-        out.set(targetYear, cached)
-        continue
+        if (cached.expiresAtMs > nowMs) {
+          out.set(targetYear, cached.data)
+          continue
+        }
+        calendarCache.delete(targetYear)
       }
       const row = getCalendarCache(deps.db, targetYear)
       if (!row) continue
+      const expiresAtMs = Date.parse(row.expiresAt)
+      if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) continue
       try {
         const parsed = parseHolidayCalendarData(JSON.parse(row.payloadJson), targetYear)
         if (parsed) {
           out.set(targetYear, parsed)
-          calendarCache.set(targetYear, parsed)
+          calendarCache.set(targetYear, { data: parsed, expiresAtMs })
         }
       } catch {
         // Ignore malformed cache rows.
@@ -195,6 +202,20 @@ export function createProactiveRuntime(deps: ProactiveRuntimeDeps): ProactiveRun
     })
   }
 
+  function isTargetAuthorized(target: ProactiveTarget): boolean {
+    if (target.channel === 'desktop') return true
+    const imConfig = getImConfig(deps.db)
+    if (!imConfig.enabled) return false
+    const channelEnabled = target.channel === 'wechat' ? imConfig.wechat.enabled : imConfig.qq.enabled
+    if (!channelEnabled) return false
+    if (!imConfig.allowlist[target.channel].map((id) => id.trim()).includes(target.chatId)) return false
+    const bindings = listImBindings(deps.db)
+    const bound = bindings.find((b) => b.channel === target.channel && b.externalChatId === target.chatId)
+    if (target.channel === 'qq' && bound && bound.replyContext.chatKind !== 'c2c') return false
+    if (target.sessionId !== null && bound && bound.sessionId !== target.sessionId) return false
+    return true
+  }
+
   const scheduler = createProactiveScheduler({
     db: deps.db,
     now,
@@ -205,6 +226,9 @@ export function createProactiveRuntime(deps: ProactiveRuntimeDeps): ProactiveRun
       calendarCache = new Map()
     },
     resolveTarget,
+    isTargetAuthorized,
+    hasPersistedDelivery: (deliveryId, sessionId) =>
+      Boolean(sessionId && deps.hasProactiveDelivery?.(sessionId, deliveryId)),
     peekDesktopFallbackSessionId: () => tracker.peekReusableSessionId(deps.hasSession),
     getSessionActivityState: (sessionId) => {
       if (!sessionId) {

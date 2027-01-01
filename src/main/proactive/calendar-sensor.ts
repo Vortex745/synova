@@ -4,7 +4,18 @@
 
 import { Solar } from 'lunar-typescript'
 import type { AppDb } from '../db/client.ts'
-import { getCalendarCache, upsertCalendarCache, upsertProactiveEvent } from './store.ts'
+import {
+  getCalendarCache,
+  getProactiveDecision,
+  getProactiveEventByDedupKey,
+  listCalendarEventsByTargetDates,
+  reactivateWithdrawnCalendarEvent,
+  runProactiveTransaction,
+  stripCachedDraftFromPayload,
+  updateProactiveEvent,
+  upsertCalendarCache,
+  upsertProactiveEvent,
+} from './store.ts'
 import type { HolidayCalendarData, HolidayDayEntry, ProactiveEventRow, UpsertProactiveEventInput } from './types.ts'
 
 export const HOLIDAY_CN_SOURCE_URL = (year: number): string =>
@@ -687,18 +698,81 @@ export async function scanAndSyncCalendarEvents(params: {
   }
   const prefetchedNextYear = inYearEndPrefetchWindow && calendars.has(nextYear)
 
+  const scannedDates = Array.from({ length: SCAN_HORIZON_DAYS + 1 }, (_, i) => addDaysToDateStr(todayParts.dateStr, i))
   const events = buildCalendarEvents({ now, timeZone, calendars })
+  const desiredDedupKeys = new Set(events.map((ev) => ev.dedupKey))
+  const nowIso = now.toISOString()
+
   let upsertedCount = 0
   let insertedCount = 0
-  for (const ev of events) {
-    const result = upsertProactiveEvent(params.db, ev)
-    if (result.inserted) {
-      insertedCount += 1
-      upsertedCount += 1
-    } else if (result.updated) {
-      upsertedCount += 1
+  runProactiveTransaction(params.db, () => {
+    for (const ev of events) {
+      const existing = getProactiveEventByDedupKey(params.db, ev.dedupKey)
+      if (
+        existing &&
+        existing.source === 'calendar' &&
+        existing.status === 'cancelled' &&
+        existing.changeSummary === 'calendar_withdrawn'
+      ) {
+        if (reactivateWithdrawnCalendarEvent(params.db, existing.id, ev)) {
+          upsertedCount += 1
+        }
+        continue
+      }
+      const nextEv =
+        existing &&
+        (existing.title !== ev.title ||
+          existing.changeSummary !== ev.changeSummary ||
+          existing.triggerAt !== ev.triggerAt ||
+          existing.expiresAt !== ev.expiresAt ||
+          stripCachedDraftFromPayload(existing.payloadJson) !== (ev.payloadJson ?? '{}'))
+          ? { ...ev, payloadJson: ev.payloadJson ?? '{}' }
+          : ev
+      const result = upsertProactiveEvent(params.db, nextEv)
+      if (result.inserted) {
+        insertedCount += 1
+        upsertedCount += 1
+      } else if (result.updated) {
+        upsertedCount += 1
+      }
     }
-  }
+
+    const existingCalendarRows = listCalendarEventsByTargetDates(params.db, scannedDates)
+    for (const row of existingCalendarRows) {
+      if (desiredDedupKeys.has(row.dedupKey)) continue
+      if (
+        row.status !== 'candidate' &&
+        row.status !== 'pending' &&
+        row.status !== 'retry_wait' &&
+        row.status !== 'generating'
+      ) {
+        continue
+      }
+      if (!row.targetDate) continue
+      const parsed = parseDateStr(row.targetDate)
+      if (!parsed) continue
+      const isHolidayDependent =
+        row.category === 'makeup-workday' ||
+        row.category === 'weekend' ||
+        (row.category === 'statutory-holiday' && row.dedupKey.startsWith('calendar:statutory:'))
+      if (!isHolidayDependent) continue
+      const nextDayYear = parseDateStr(addDaysToDateStr(row.targetDate, 1))!.year
+      const hasValidatedData =
+        row.category === 'weekend'
+          ? calendars.has(parsed.year) && calendars.has(nextDayYear)
+          : calendars.has(parsed.year)
+      if (!hasValidatedData) continue
+      updateProactiveEvent(params.db, row.id, {
+        status: 'cancelled',
+        changeSummary: 'calendar_withdrawn',
+        payloadJson: stripCachedDraftFromPayload(row.payloadJson),
+        groupId: null,
+        deliveryId: null,
+        fallbackChannel: null,
+        updatedAt: nowIso,
+      })
+    }
+  })
 
   return {
     upsertedCount,
@@ -717,13 +791,57 @@ export function rolloverYearlyEvent(
 ): { row: ProactiveEventRow; inserted: boolean; updated: boolean } | null {
   if (event.recurrence !== 'yearly' || !event.targetDate) return null
   if (!parseDateStr(event.targetDate)) return null
+  const decision = getProactiveDecision(db, event.eventKey)
+  if (decision) {
+    if (decision.lastAction === 'cancel') return null
+    if (event.decisionRevision !== null && decision.revision > event.decisionRevision) return null
+  }
   const tz = event.sourceTimezone || timeZone || getDefaultTimeZone()
-  const nextDate = nextYearlyTargetDate(event.targetDate)
-  const triggerAt = localDateTimeToUtcIso(addDaysToDateStr(nextDate, -1), 20, 0, tz)
-  const expiresAt = localDateTimeToUtcIso(nextDate, 18, 0, tz)
-  const tenseSwitchAt = localDateTimeToUtcIso(nextDate, 0, 0, tz)
+  let payload: Record<string, unknown> = {}
+  try {
+    const parsed: unknown = JSON.parse(event.payloadJson)
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      payload = { ...(parsed as Record<string, unknown>) }
+    }
+  } catch {
+    payload = {}
+  }
+  delete payload._cachedDraft
+  const originalMonthDay =
+    typeof payload.originalMonthDay === 'string' && /^\d{2}-\d{2}$/.test(payload.originalMonthDay)
+      ? payload.originalMonthDay
+      : event.targetDate.slice(5)
+  payload.originalMonthDay = originalMonthDay
+
+  const baseYear = parseDateStr(event.targetDate)!.year
+  const nowMs = Date.parse(nowIso)
+  const suffix = `:${event.targetDate}`
+  const dedupBase = event.dedupKey.endsWith(suffix) ? event.dedupKey.slice(0, -suffix.length) : event.eventKey
+
+  let nextYear = baseYear + 1
+  let nextDate = ''
+  let triggerAt = ''
+  let expiresAt = ''
+  let tenseSwitchAt = ''
+  while (true) {
+    const seedDate = `${String(nextYear - 1).padStart(4, '0')}-${originalMonthDay}`
+    const parsedSeed = parseDateStr(seedDate) ?? {
+      year: nextYear - 1,
+      month: Number(originalMonthDay.slice(0, 2)),
+      day: Number(originalMonthDay.slice(3, 5)),
+    }
+    const day = parsedSeed.month === 2 && parsedSeed.day === 29 && !isLeapYear(nextYear) ? 28 : parsedSeed.day
+    nextDate = formatDateStr(nextYear, parsedSeed.month, day)
+    triggerAt = localDateTimeToUtcIso(addDaysToDateStr(nextDate, -1), 20, 0, tz)
+    expiresAt = localDateTimeToUtcIso(nextDate, 18, 0, tz)
+    tenseSwitchAt = localDateTimeToUtcIso(nextDate, 0, 0, tz)
+    if (!Number.isFinite(nowMs) || Date.parse(expiresAt) > nowMs) break
+    nextYear += 1
+  }
+
+  payload.targetDate = nextDate
   return upsertProactiveEvent(db, {
-    dedupKey: `${event.eventKey}:${nextDate}`,
+    dedupKey: `${dedupBase}:${nextDate}`,
     eventKey: event.eventKey,
     sourceMessageId: event.sourceMessageId,
     sourceSentAt: event.sourceSentAt,
@@ -736,12 +854,16 @@ export function rolloverYearlyEvent(
     allowModelSkip: event.allowModelSkip,
     title: event.title,
     changeSummary: event.changeSummary,
-    payloadJson: event.payloadJson,
+    payloadJson: JSON.stringify(payload),
     triggerAt,
     expiresAt,
     recurrence: 'yearly',
     targetDate: nextDate,
     status: 'pending',
+    groupId: null,
+    deliveryId: null,
+    fallbackChannel: null,
+    decisionRevision: event.decisionRevision,
     nowIso,
   })
 }

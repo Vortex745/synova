@@ -158,7 +158,24 @@ export const proactiveEvents = sqliteTable('proactive_events', {
   nextRetryAt: text('next_retry_at'),
   nextCheckAt: text('next_check_at').notNull(),
   mergedIntoId: text('merged_into_id'),
+  groupId: text('group_id'),
+  deliveryId: text('delivery_id'),
+  fallbackChannel: text('fallback_channel'),
+  decisionRevision: integer('decision_revision'),
   createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const proactiveDecisions = sqliteTable('proactive_decisions', {
+  eventKey: text('event_key').primaryKey(),
+  lastAction: text('last_action').notNull(),
+  targetDate: text('target_date'),
+  sourceSessionId: text('source_session_id'),
+  sourceMessageId: text('source_message_id'),
+  sourceSentAt: text('source_sent_at'),
+  sourceTimezone: text('source_timezone'),
+  reason: text('reason'),
+  revision: integer('revision').notNull().default(1),
   updatedAt: text('updated_at').notNull(),
 })
 

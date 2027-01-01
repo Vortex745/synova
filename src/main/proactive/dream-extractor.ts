@@ -17,6 +17,7 @@ import {
   cancelEventsByKey,
   listEventsByStatus,
   rescheduleEventByKey,
+  runProactiveTransaction,
   updateProactiveEvent,
   upsertProactiveEvent,
 } from './store.ts'
@@ -328,98 +329,113 @@ export async function processDreamCandidates(params: {
     }
 
     const tz = record.timezone ?? defaultTimeZone
-    let localAdded = 0
-    let localUpdated = 0
-    let localCancelled = 0
-    let localSkipped = 0
+    const hasTrustedSentAt = record.sentAt !== null && Number.isFinite(Date.parse(record.sentAt))
+    const normalizedSentAt = hasTrustedSentAt ? record.sentAt : null
 
-    for (const action of actions) {
-      if (action.op === 'cancel') {
-        const res = cancelEventsByKey(params.db, {
+    const counts = runProactiveTransaction(params.db, () => {
+      let localAdded = 0
+      let localUpdated = 0
+      let localCancelled = 0
+      let localSkipped = 0
+
+      for (const action of actions) {
+        if (action.op === 'cancel') {
+          const res = cancelEventsByKey(params.db, {
+            eventKey: action.eventKey,
+            sourceSessionId: record.sessionId || null,
+            sourceMessageId: record.messageId,
+            sourceSentAt: normalizedSentAt,
+            sourceTimezone: record.timezone,
+            reason: action.reason || action.summary || '用户取消提醒',
+            nowIso,
+          })
+          if (!res.stale && !res.reason && res.cancelledCount > 0) {
+            localCancelled += res.cancelledCount
+          } else {
+            localSkipped += 1
+          }
+          continue
+        }
+
+        if (!action.targetDate) {
+          localSkipped += 1
+          continue
+        }
+        if (!hasTrustedSentAt && !EXPLICIT_DATE_RE.test(cleanedText)) {
+          localSkipped += 1
+          continue
+        }
+
+        const schedule = resolveScheduleTimes(action.targetDate, action.recurrence, tz, nowMs)
+        if (!schedule) {
+          localSkipped += 1
+          continue
+        }
+
+        const dedupKey = `personal:${action.eventKey}:${schedule.targetDate}`
+        const res = rescheduleEventByKey(params.db, {
           eventKey: action.eventKey,
-          sourceSentAt: record.sentAt,
-          reason: action.reason || action.summary || '用户取消提醒',
-          nowIso,
+          op: action.op,
+          sourceSessionId: record.sessionId || null,
+          sourceMessageId: record.messageId,
+          sourceSentAt: normalizedSentAt,
+          sourceTimezone: tz,
+          reason: action.reason || action.summary || action.title,
+          nextEvent: {
+            dedupKey,
+            eventKey: action.eventKey,
+            sourceMessageId: record.messageId,
+            sourceSentAt: normalizedSentAt,
+            sourceTimezone: tz,
+            source: 'dream',
+            category: 'personal-date',
+            priority: 100,
+            mergeWindowKey: formatMergeWindowKey(schedule.triggerAt, tz),
+            tenseSwitchAt: schedule.tenseSwitchAt,
+            allowModelSkip: false,
+            title: action.title,
+            changeSummary: action.summary || action.reason || action.title,
+            payloadJson: JSON.stringify({
+              eventKey: action.eventKey,
+              title: action.title,
+              targetDate: schedule.targetDate,
+              originalMonthDay: action.targetDate.slice(5),
+              recurrence: action.recurrence,
+              reason: action.reason || null,
+            }),
+            triggerAt: schedule.triggerAt,
+            expiresAt: schedule.expiresAt,
+            recurrence: action.recurrence,
+            targetDate: schedule.targetDate,
+            status: 'pending',
+            nowIso,
+          },
         })
-        if (!res.stale && res.cancelledCount > 0) {
-          localCancelled += res.cancelledCount
+
+        if (!res.applied) {
+          localSkipped += 1
+        } else if (action.op === 'add' && res.cancelledIds.length === 0 && res.inserted) {
+          localAdded += 1
+        } else if (res.cancelledIds.length > 0 || res.updated || action.op === 'update') {
+          localUpdated += 1
         } else {
           localSkipped += 1
         }
-        continue
       }
 
-      if (!action.targetDate) {
-        localSkipped += 1
-        continue
-      }
-      if (record.sentAt === null && !EXPLICIT_DATE_RE.test(cleanedText)) {
-        localSkipped += 1
-        continue
-      }
-
-      const schedule = resolveScheduleTimes(action.targetDate, action.recurrence, tz, nowMs)
-      if (!schedule) {
-        localSkipped += 1
-        continue
-      }
-
-      const dedupKey = `personal:${action.eventKey}:${schedule.targetDate}`
-      const res = rescheduleEventByKey(params.db, {
-        eventKey: action.eventKey,
-        sourceSentAt: record.sentAt,
-        nextEvent: {
-          dedupKey,
-          eventKey: action.eventKey,
-          sourceMessageId: record.messageId,
-          sourceSentAt: record.sentAt,
-          sourceTimezone: tz,
-          source: 'dream',
-          category: 'personal-date',
-          priority: 100,
-          mergeWindowKey: formatMergeWindowKey(schedule.triggerAt, tz),
-          tenseSwitchAt: schedule.tenseSwitchAt,
-          allowModelSkip: false,
-          title: action.title,
-          changeSummary: action.summary || action.reason || action.title,
-          payloadJson: JSON.stringify({
-            eventKey: action.eventKey,
-            title: action.title,
-            targetDate: schedule.targetDate,
-            recurrence: action.recurrence,
-            reason: action.reason || null,
-          }),
-          triggerAt: schedule.triggerAt,
-          expiresAt: schedule.expiresAt,
-          recurrence: action.recurrence,
-          targetDate: schedule.targetDate,
-          status: 'pending',
-          nowIso,
-        },
+      updateProactiveEvent(params.db, candidate.id, {
+        status: 'skipped',
+        changeSummary: `processed: add=${localAdded}, update=${localUpdated}, cancel=${localCancelled}, skip=${localSkipped}`,
+        updatedAt: nowIso,
       })
-
-      if (!res.applied) {
-        localSkipped += 1
-      } else if (action.op === 'add' && res.cancelledIds.length === 0 && res.inserted) {
-        localAdded += 1
-      } else if (res.cancelledIds.length > 0 || res.updated || action.op === 'update') {
-        localUpdated += 1
-      } else {
-        localSkipped += 1
-      }
-    }
-
-    updateProactiveEvent(params.db, candidate.id, {
-      status: 'skipped',
-      changeSummary: `processed: add=${localAdded}, update=${localUpdated}, cancel=${localCancelled}, skip=${localSkipped}`,
-      updatedAt: nowIso,
+      return { localAdded, localUpdated, localCancelled, localSkipped }
     })
 
     summary.processed += 1
-    summary.added += localAdded
-    summary.updated += localUpdated
-    summary.cancelled += localCancelled
-    summary.skipped += localSkipped
+    summary.added += counts.localAdded
+    summary.updated += counts.localUpdated
+    summary.cancelled += counts.localCancelled
+    summary.skipped += counts.localSkipped
   }
 
   return summary

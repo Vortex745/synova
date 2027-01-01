@@ -5,6 +5,7 @@ import { ADMIN_PORT_DEFAULT } from '../shared/admin.ts'
 import { WIN_CONTROL_CHANNEL, WIN_SET_OVERLAY_CHANNEL, WIN_STATE_CHANNEL } from '../shared/protocol.ts'
 import { parseIpcRequest, windowControlRequestSchema, windowSetOverlayRequestSchema } from './ipc-schemas.ts'
 import { registerAutomationsIpc, type AutomationsRuntimeHandle } from './automations/ipc.ts'
+import { isProactiveAssistantMessage } from './chat/pi-shared.ts'
 import { registerChatIpc } from './chat/ipc.ts'
 import { openDb } from './db.ts'
 import { createQqAdapter } from './im/adapters/qq.ts'
@@ -308,6 +309,19 @@ void app
           openSessionManager: chatIpc!.openSessionManagerById,
         }),
       hasSession: chatIpc.hasSession,
+      hasProactiveDelivery: (sessionId, deliveryId) => {
+        const sm = chatIpc!.openSessionManagerById(sessionId)
+        if (!sm) return false
+        return sm
+          .getBranch()
+          .some(
+            (entry) =>
+              entry.type === 'message' &&
+              entry.message.role === 'assistant' &&
+              isProactiveAssistantMessage(entry.message) &&
+              entry.message.model === deliveryId
+          )
+      },
       createPersistentSession: chatIpc.createPersistentSession,
       pushLiveProactiveMessage: (sessionId, deliveryId, text) => {
         chatIpc!.pushLiveProactiveMessage(sessionId, deliveryId, text)

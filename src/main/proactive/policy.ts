@@ -198,25 +198,27 @@ function comparePriorityOrder(a: ProactiveEventRow, b: ProactiveEventRow): numbe
 }
 
 export function groupMergeableEvents(events: readonly ProactiveEventRow[], nowMs: number): MergeableEventGroup[] {
-  const byWindow = new Map<string, ProactiveEventRow[]>()
+  const byBucket = new Map<string, ProactiveEventRow[]>()
   for (const event of events) {
     if (event.status !== 'pending' && event.status !== 'retry_wait') continue
     const triggerMs = Date.parse(event.triggerAt)
     const expiresMs = Date.parse(event.expiresAt)
     if (Number.isFinite(triggerMs) && triggerMs > nowMs) continue
     if (Number.isFinite(expiresMs) && expiresMs <= nowMs) continue
-    const bucket = byWindow.get(event.mergeWindowKey)
+    // Frozen groups keep fixed membership; new arrivals never fold into an already-started group.
+    const bucketKey = event.groupId ? `group:${event.groupId}` : `window:${event.mergeWindowKey}`
+    const bucket = byBucket.get(bucketKey)
     if (bucket) bucket.push(event)
-    else byWindow.set(event.mergeWindowKey, [event])
+    else byBucket.set(bucketKey, [event])
   }
 
   const groups: MergeableEventGroup[] = []
-  for (const [mergeWindowKey, bucket] of byWindow) {
+  for (const [, bucket] of byBucket) {
     const sorted = [...bucket].sort(comparePriorityOrder)
     const primary = sorted[0]!
     const siblings = sorted.slice(1)
     groups.push({
-      mergeWindowKey,
+      mergeWindowKey: primary.mergeWindowKey,
       primary,
       siblings,
       events: sorted,
