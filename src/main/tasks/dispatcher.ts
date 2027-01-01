@@ -283,7 +283,8 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
       canResumeFile: (resumeSessionFile) => Boolean(resumeSessionFile) && existsSync(resumeSessionFile),
       onStarted: (context) => {
         updateTask(options.db, context.taskId, { status: 'running', finishedAt: null })
-        options.onTaskEvent({ taskId: context.taskId, title: context.title, status: 'running' })
+        if (visibleOnDesktop(context.sessionId))
+          options.onTaskEvent({ taskId: context.taskId, title: context.title, status: 'running' })
       },
       onResumeStarted: (context) => {
         updateTask(options.db, context.taskId, {
@@ -292,7 +293,8 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
           report: null,
           ...(context.resumeSessionFile ? { sessionFile: basename(context.resumeSessionFile) } : {}),
         })
-        options.onTaskEvent({ taskId: context.taskId, title: context.title, status: 'running' })
+        if (visibleOnDesktop(context.sessionId))
+          options.onTaskEvent({ taskId: context.taskId, title: context.title, status: 'running' })
       },
       onTurnProgress: ({ taskId, turnsUsed, sessionFile }) => {
         updateTask(options.db, taskId, {

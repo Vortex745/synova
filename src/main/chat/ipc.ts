@@ -532,7 +532,7 @@ export function registerChatIpc(
     resolveRouter: (sessionId) => sessionHub.resolveRouterForSession(sessionId),
     onTaskEvent,
     onNotice,
-    getDesktopSessionId: () => activeRouter?.getSessionId(),
+    getDesktopSessionId: () => sessionHub.getDesktopRouter()?.getSessionId(),
     onActivity: onTaskActivity,
     onSubagentStep: (event) => {
       if (rendererLoaded) sendToWindow(getWindow, CHAT_SUBAGENT_STEP_CHANNEL, event)
