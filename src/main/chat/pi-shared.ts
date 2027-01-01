@@ -43,17 +43,21 @@ export const TASK_EVENT_ENVELOPE_MARKER = '[TASK_EVENT]'
 export const MANUAL_COMPRESS_PREFIX = '[ACP-COMPRESS]'
 // 断点续写指令前缀：UI 的「继续」按钮由主进程注入，不进 UI 历史与长期记忆摘录
 export const RESUME_CHECKPOINT_PREFIX = '[RESUME-CHECKPOINT]'
+// 主动消息助手 provider 标记与内部信号前缀（零反向依赖 proactive/*）
+export const PROACTIVE_MESSAGE_PROVIDER = 'synova-proactive'
+export const PROACTIVE_SIGNAL_PREFIX = '[PROACTIVE-SIGNAL]'
 // 指令要求模型自己调用 compress（摘要由模型写，扩展只做折叠），无范围可压时明确允许 no-op
 export const MANUAL_COMPRESS_INSTRUCTION =
   '请立即检查并压缩较早、已不再需要的上下文：优先折叠大块工具输出与已完成的探索，保留最近工作集、用户意图与关键决策。使用 compress 工具提交范围与摘要；如果没有可压缩的范围，只回复「无需压缩」。'
 
-// 内部协议用户消息前缀：这些消息是主进程注入的任务事件/合并信封/压缩/续写指令，不是用户说的话，不进 UI 历史
+// 内部协议用户消息前缀：这些消息是主进程注入的任务事件/合并信封/压缩/续写/主动信号指令，不是用户说的话，不进 UI 历史
 export const INTERNAL_USER_PREFIXES = [
   TASK_REPORT_PREFIX,
   USER_ENVELOPE_MARKER,
   TASK_EVENT_ENVELOPE_MARKER,
   MANUAL_COMPRESS_PREFIX,
   RESUME_CHECKPOINT_PREFIX,
+  PROACTIVE_SIGNAL_PREFIX,
 ]
 
 // 解析合并信封；非信封文本返回 undefined
@@ -75,6 +79,13 @@ export function parseEnvelope(text: string): { userTexts: string[]; taskTexts: s
 export function isInternalUserMessage(text: string): boolean {
   return INTERNAL_USER_PREFIXES.some((prefix) => text.startsWith(prefix))
 }
+
+export function isProactiveAssistantMessage(message: { role: string; provider?: unknown }): boolean {
+  return message.role === 'assistant' && message.provider === PROACTIVE_MESSAGE_PROVIDER
+}
+
+const LEADING_ENV_CONTEXT_BLOCK_RE =
+  /^<env_context sent_at="([^"\r\n]*)" timezone="([^"\r\n]*)">\r?\n([\s\S]*?)\r?\n<\/env_context>(?:\r?\n\r?\n|\r?\n|$)/
 
 const LEADING_SKILL_BLOCK_RE =
   /^<skill name="([^"\r\n]+)" location="[^"\r\n]+">\r?\n[\s\S]*?\r?\n<\/skill>(?:\r?\n\r?\n|\r?\n|$)/
@@ -173,19 +184,61 @@ export function stripSkillBlocks(text: string): string {
   return current
 }
 
-// 同步剥离前导 <attached_pdf>、<attached_file> 与 <skill> 宿主展开块（不依赖三者顺序），并提取元数据
+// 剥离前导 <env_context> 块，保留 <skill>、<attached_pdf>、<attached_file> 与用户正文
+export function stripEnvContextBlocks(text: string): string {
+  let current = text
+  while (current.startsWith('<env_context ')) {
+    const match = LEADING_ENV_CONTEXT_BLOCK_RE.exec(current)
+    if (!match) break
+    current = current.slice(match[0].length)
+  }
+  return current
+}
+
+// 为真实用户消息前置轻量环境时间上下文块（仅给模型看；历史/UI/草稿/记忆/检索层统一剥离）
+export function formatEnvContextBlock(
+  ctx: { sentAt: string; timezone: string; holidaySummary?: string },
+  text: string
+): string {
+  const sentAtRaw = ctx.sentAt.trim()
+  const timezoneRaw = ctx.timezone.trim()
+  const bodyLines = [`当前时间：${escapeXmlContent(sentAtRaw)}（${escapeXmlContent(timezoneRaw)}）`]
+  const holidaySummary = ctx.holidaySummary?.trim()
+  if (holidaySummary) bodyLines.push(`节假日：${escapeXmlContent(holidaySummary)}`)
+  const block = [
+    `<env_context sent_at="${escapeXmlAttr(sentAtRaw)}" timezone="${escapeXmlAttr(timezoneRaw)}">`,
+    ...bodyLines,
+    '</env_context>',
+  ].join('\n')
+  return text.length > 0 ? `${block}\n\n${text}` : block
+}
+
+// 同步剥离前导 <env_context>、<attached_pdf>、<attached_file> 与 <skill> 宿主展开块（不依赖四者顺序），并提取元数据
 export function extractUserMetaBlocks(text: string): {
   attachments: ChatPdfAttachment[]
   textFiles: ChatTextFileSummary[]
   skills: string[]
+  envContext?: { sentAt: string; timezone: string; body: string }
   text: string
 } {
   const attachments: ChatPdfAttachment[] = []
   const textFiles: ChatTextFileSummary[] = []
   const skills: string[] = []
   const seenSkills = new Set<string>()
+  let envContext: { sentAt: string; timezone: string; body: string } | undefined
   let current = text
   while (true) {
+    if (current.startsWith('<env_context ')) {
+      const match = LEADING_ENV_CONTEXT_BLOCK_RE.exec(current)
+      if (!match) break
+      envContext = {
+        sentAt: unescapeXmlAttr(match[1]),
+        timezone: unescapeXmlAttr(match[2]),
+        body: unescapeXmlContent(match[3]),
+      }
+      current = current.slice(match[0].length)
+      continue
+    }
     if (current.startsWith('<attached_pdf ')) {
       const match = LEADING_ATTACHMENT_BLOCK_RE.exec(current)
       if (!match) break
@@ -231,7 +284,7 @@ export function extractUserMetaBlocks(text: string): {
     }
     break
   }
-  return { attachments, textFiles, skills, text: current }
+  return { attachments, textFiles, skills, ...(envContext ? { envContext } : {}), text: current }
 }
 
 export function stripUserMetaBlocks(text: string): string {
@@ -616,7 +669,13 @@ function thinkingOf(content: unknown): string | undefined {
 // 只保留 user/assistant；压缩摘要（compactionSummary）与分支摘要（branchSummary）如实标注 summary，
 // system/toolResult/纯工具调用（无文本）一律不进 UI；内部协议注入（任务汇报/合并信封前缀的 user 消息）不泄漏给用户。
 export function toHistoryMessages(
-  messages: ReadonlyArray<{ role: string; content?: unknown; summary?: string; stopReason?: string }>
+  messages: ReadonlyArray<{
+    role: string
+    content?: unknown
+    summary?: string
+    stopReason?: string
+    provider?: unknown
+  }>
 ): ChatHistoryMessage[] {
   const out: ChatHistoryMessage[] = []
   // 同一用户回合内多步 toolUse 会拆成多条 assistant 消息（中间仅隔 toolResult）；
@@ -654,6 +713,8 @@ export function toHistoryMessages(
         ...(textFiles ? { textFiles } : {}),
       })
     } else if (message.role === 'assistant') {
+      const proactive = isProactiveAssistantMessage(message)
+      if (proactive) canMergeAssistant = false
       const content = textOf(message as { role: string; content: unknown })
       const thinking = thinkingOf(message.content)
       const stopReason =
@@ -674,7 +735,7 @@ export function toHistoryMessages(
           ...(stopReason ? { stopReason } : {}),
           ...(thinking ? { thinking } : {}),
         })
-        canMergeAssistant = true
+        canMergeAssistant = !proactive
       }
     } else if (message.role === 'compactionSummary' || message.role === 'branchSummary') {
       canMergeAssistant = false

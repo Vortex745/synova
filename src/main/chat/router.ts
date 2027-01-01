@@ -46,11 +46,14 @@ import {
   formatToolDisplay,
   hasModelConfig,
   imagesOf,
+  isProactiveAssistantMessage,
   loadAppExtensions,
   MANUAL_COMPRESS_INSTRUCTION,
   MANUAL_COMPRESS_PREFIX,
   minimalResourceLoader,
   parseEnvelope,
+  PROACTIVE_MESSAGE_PROVIDER,
+  stripEnvContextBlocks,
   resolveRealModel,
   RESUME_CHECKPOINT_PREFIX,
   stripUserMetaBlocks,
@@ -170,6 +173,8 @@ export interface RouterOptions {
   onTurnSettled?: () => void
   /** memory_write 落盘成功后回调（用于通知记忆 IPC 刷新设置页 UI，不触发会话内 Router 重建） */
   onMemoryChanged?: () => void
+  /** regenerate 重发时刷新用户消息前导 <env_context>（零反向依赖 proactive/*） */
+  refreshEnvContext?: (text: string) => string
   /** ACP（billion-context-pi）只在 real 模式且提供 guard 时加载；缺省不加载 */
   acp?: AcpGuard
   /** 可选技能加载器：提供时覆盖默认的 agentDir/skills 全量扫描 */
@@ -205,6 +210,11 @@ export interface Router {
   stopRun: () => Promise<void>
   /** 重新生成：把最后一条 user 原文经 send 路径重发一次，返回新 assistant messageId；忙碌或无可重发时抛错 */
   regenerate: () => Promise<string>
+  /** 向当前会话分支独立追加主动消息（assistant role + synova-proactive provider），不触发模型调用 */
+  appendProactiveMessage: (input: { deliveryId: string; eventId?: string; text: string; createdAt?: string }) => {
+    appended: boolean
+    reason?: 'paused' | 'busy' | 'disposed' | 'duplicate'
+  }
   /** 当前会话尾部是否停在有效的暂停存档点（忙碌时返回 null） */
   getCheckpoint: () => ChatCheckpointState | null
   /** 从当前暂停存档点续写（清洗残缺尾部后继续生成），返回新 assistant messageId */
@@ -504,8 +514,9 @@ function scriptedTurn(messages: { role: string; content: unknown }[], skillProbe
   if (UI_DEMO_PATTERN.test(cleanLastUser)) {
     return { kind: 'text', text: UI_DEMO_REPLY }
   }
+  const echoLastUser = stripEnvContextBlocks(lastUser)
   if (imageCount > 0) {
-    const text = cleanLastUser ? `OK: [收到 ${imageCount} 张图片] ${lastUser}` : `OK: [收到 ${imageCount} 张图片]`
+    const text = cleanLastUser ? `OK: [收到 ${imageCount} 张图片] ${echoLastUser}` : `OK: [收到 ${imageCount} 张图片]`
     return { kind: 'text', text }
   }
   if (extractedLastUser.textFiles.length > 0 && cleanLastUser === '') {
@@ -518,10 +529,11 @@ function scriptedTurn(messages: { role: string; content: unknown }[], skillProbe
   // 压缩后上下文的首条 user 是压缩摘要回执（非真实发言，且回显含压缩前全文）：
   // "首轮"已被摘要取代，不再引用，否则回复会把压缩前内容原样带回
   const compacted = userTexts.some((t) => t.startsWith(COMPACTION_SUMMARY_MARKER))
+  const echoFirstUser = stripEnvContextBlocks(userTexts[0] ?? '')
   const text =
     hadAssistantReply && userTexts.length > 1 && !compacted
-      ? `OK: ${lastUser} | 首轮: ${userTexts[0]}`
-      : `OK: ${lastUser}`
+      ? `OK: ${echoLastUser} | 首轮: ${echoFirstUser}`
+      : `OK: ${echoLastUser}`
   return { kind: 'text', text }
 }
 
@@ -1137,6 +1149,7 @@ export async function createRouter(options: RouterOptions): Promise<Router> {
     onContext: options.onContext,
     onCheckpoint: options.onCheckpoint,
     onTurnSettled: options.onTurnSettled,
+    refreshEnvContext: options.refreshEnvContext,
     getLLMCallCount: () => llmCalls,
   })
   turnSourceRef.get = () => loop.getTurnSource()
@@ -1239,6 +1252,7 @@ class RouterLoop implements Router {
     onContext?: (status: ChatContextStatus) => void
     onCheckpoint?: (event: ChatCheckpointEvent) => void
     onTurnSettled?: () => void
+    refreshEnvContext?: (text: string) => string
     getLLMCallCount: () => number
   }
   // 合批器的 emit 落到 deps.onChunk（箭头只捕获 this，deps 在构造体内先于任何事件赋值）。
@@ -1271,6 +1285,7 @@ class RouterLoop implements Router {
     onContext?: (status: ChatContextStatus) => void
     onCheckpoint?: (event: ChatCheckpointEvent) => void
     onTurnSettled?: () => void
+    refreshEnvContext?: (text: string) => string
     getLLMCallCount: () => number
   }) {
     this.deps = deps
@@ -1439,7 +1454,51 @@ class RouterLoop implements Router {
     if (branchFromId === null) this.deps.session.sessionManager.resetLeaf()
     else this.deps.session.sessionManager.branch(branchFromId)
     const images = imagesOf(lastUser.message)
-    return this.send(textOf(lastUser.message), images.length > 0 ? images : undefined)
+    const rawText = textOf(lastUser.message)
+    const nextText = this.deps.refreshEnvContext ? this.deps.refreshEnvContext(rawText) : rawText
+    return this.send(nextText, images.length > 0 ? images : undefined)
+  }
+
+  appendProactiveMessage(input: { deliveryId: string; eventId?: string; text: string; createdAt?: string }): {
+    appended: boolean
+    reason?: 'paused' | 'busy' | 'disposed' | 'duplicate'
+  } {
+    if (this.isDisposed()) return { appended: false, reason: 'disposed' }
+    if (!this.isIdle()) return { appended: false, reason: 'busy' }
+    const sm = this.deps.session.sessionManager
+    if (readActivePauseCheckpoint(sm) !== null) return { appended: false, reason: 'paused' }
+    const branch = sm.getBranch()
+    const duplicate = branch.some(
+      (entry) =>
+        entry.type === 'message' &&
+        entry.message.role === 'assistant' &&
+        isProactiveAssistantMessage(entry.message) &&
+        entry.message.model === input.deliveryId
+    )
+    if (duplicate) return { appended: false, reason: 'duplicate' }
+    const parsedTime = input.createdAt ? Date.parse(input.createdAt) : Number.NaN
+    const timestamp = Number.isFinite(parsedTime) ? parsedTime : Date.now()
+    sm.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: input.text }],
+      api: 'openai-completions',
+      provider: PROACTIVE_MESSAGE_PROVIDER,
+      model: input.deliveryId,
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'stop',
+      timestamp,
+    })
+    if (typeof this.deps.session.refreshContext === 'function') {
+      this.deps.session.refreshContext()
+    }
+    return { appended: true }
   }
 
   getCheckpoint(): ChatCheckpointState | null {

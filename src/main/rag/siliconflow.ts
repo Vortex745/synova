@@ -45,6 +45,7 @@ export interface ChatCompleteRequest {
   messages: ChatMessage[]
   maxTokens?: number
   temperature?: number
+  signal?: AbortSignal
 }
 
 export interface EmbedRequest {
@@ -73,31 +74,62 @@ export interface SiliconFlowClient {
 
 const RETRYABLE_STATUSES = new Set([429, 503])
 
+function toAbortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason
+  return new DOMException(
+    typeof signal.reason === 'string' ? signal.reason : 'The operation was aborted.',
+    'AbortError'
+  )
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms))
+  if (signal.aborted) return Promise.reject(toAbortError(signal))
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(toAbortError(signal))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export function createSiliconFlowClient(opts: {
   apiKey: string
   baseUrl?: string
   fetchImpl?: typeof fetch
   retryDelayMs?: number
+  maxRetries?: number
 }): SiliconFlowClient {
   const baseUrl = (opts.baseUrl ?? SILICONFLOW_BASE_URL).replace(/\/+$/, '')
   const doFetch = opts.fetchImpl ?? fetch
   const retryDelayMs = opts.retryDelayMs ?? 1000
+  const maxTotalAttempts = opts.maxRetries === undefined ? undefined : Math.max(1, Math.floor(opts.maxRetries) + 1)
 
-  const requestJson = async (path: string, body: unknown): Promise<unknown> => {
+  const requestJson = async (path: string, body: unknown, signal?: AbortSignal): Promise<unknown> => {
     let lastError = ''
     let lastStatus = 0
-    // 503 过载恢复快共试 3 次；429 是按分钟滚动的 TPM 窗口，多给一轮共试 4 次且退避 ×10
-    for (let attempt = 0; attempt < 4; attempt++) {
+    // 默认 503 过载恢复快共试 3 次、429 按分钟滚动共试 4 次且退避 ×10；显式 maxRetries=0 时仅发 1 次请求
+    const loopLimit = maxTotalAttempts ?? 4
+    for (let attempt = 0; attempt < loopLimit; attempt++) {
+      if (signal?.aborted) throw toAbortError(signal)
       if (attempt > 0) {
-        if (attempt >= (lastStatus === 429 ? 4 : 3)) break
-        await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt * (lastStatus === 429 ? 10 : 1)))
+        const allowed = maxTotalAttempts ?? (lastStatus === 429 ? 4 : 3)
+        if (attempt >= allowed) break
+        await sleepWithSignal(retryDelayMs * attempt * (lastStatus === 429 ? 10 : 1), signal)
       }
+      if (signal?.aborted) throw toAbortError(signal)
       const headers: Record<string, string> = { 'Content-Type': 'application/json' }
       if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`
       const response = await doFetch(`${baseUrl}${path}`, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
       })
       const bodyText = await response.text()
       if (response.ok) return JSON.parse(bodyText) as unknown
@@ -113,7 +145,7 @@ export function createSiliconFlowClient(opts: {
       const body: Record<string, unknown> = { model: req.model, messages: req.messages }
       if (req.maxTokens !== undefined) body.max_tokens = req.maxTokens
       if (req.temperature !== undefined) body.temperature = req.temperature
-      const data = await requestJson('/chat/completions', body)
+      const data = await requestJson('/chat/completions', body, req.signal)
       const content = (data as { choices?: Array<{ message?: { content?: unknown } }> }).choices?.[0]?.message?.content
       if (typeof content !== 'string') {
         throw new Error('SiliconFlow chat response missing choices[0].message.content')

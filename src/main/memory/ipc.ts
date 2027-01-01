@@ -29,6 +29,7 @@ import {
   hasNewContent,
   readMemoryMeta,
   runConsolidation,
+  type ConsolidatedUserRecord,
   type MemoryChatClient,
 } from './consolidator.ts'
 import { listTopics, normalizeTopicName, readTopic } from './store.ts'
@@ -70,8 +71,11 @@ function parsePos(raw: string | undefined): {
   }
 }
 
-export function registerMemoryIpc(options: { getWindow: () => BrowserWindow | null }): MemoryIpcController {
-  const { getWindow } = options
+export function registerMemoryIpc(options: {
+  getWindow: () => BrowserWindow | null
+  onConsolidatedTranscript?: (records: ConsolidatedUserRecord[]) => void | Promise<void>
+}): MemoryIpcController {
+  const { getWindow, onConsolidatedTranscript } = options
   const db = openDb()
   // 与 chat 同款目录与模式开关：fake 只用于离线验收（3s 延迟给 UI 留出可观测的整理中窗口）
   const agentDir = join(app.getPath('userData'), 'pi-agent')
@@ -124,7 +128,12 @@ export function registerMemoryIpc(options: { getWindow: () => BrowserWindow | nu
         activeClient = createSiliconFlowClient({ baseUrl: memoryCfg.baseUrl, apiKey: memoryCfg.apiKey })
         activeModel = memoryCfg.model
       }
-      const result = await runConsolidation({ agentDir, client: activeClient, model: activeModel })
+      const result = await runConsolidation({
+        agentDir,
+        client: activeClient,
+        model: activeModel,
+        ...(onConsolidatedTranscript ? { onConsolidatedTranscript } : {}),
+      })
       if (result.kind === 'ok') {
         sendToWindow(result.updatedAt ? { status: 'idle', updatedAt: result.updatedAt } : { status: 'idle' })
       } else {

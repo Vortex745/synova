@@ -1,10 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, BrowserWindow, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, powerMonitor, shell } from 'electron'
 import { ADMIN_PORT_DEFAULT } from '../shared/admin.ts'
 import { WIN_CONTROL_CHANNEL, WIN_SET_OVERLAY_CHANNEL, WIN_STATE_CHANNEL } from '../shared/protocol.ts'
 import { parseIpcRequest, windowControlRequestSchema, windowSetOverlayRequestSchema } from './ipc-schemas.ts'
 import { registerAutomationsIpc, type AutomationsRuntimeHandle } from './automations/ipc.ts'
+import { isProactiveAssistantMessage } from './chat/pi-shared.ts'
 import { registerChatIpc } from './chat/ipc.ts'
 import { openDb } from './db.ts'
 import { createQqAdapter } from './im/adapters/qq.ts'
@@ -15,6 +16,7 @@ import { registerMcpIpc } from './mcp/ipc.ts'
 import { registerMemoryIpc } from './memory/ipc.ts'
 import { registerModelsIpc } from './models/ipc.ts'
 import { syncConfiguredPiModels } from './models/service.ts'
+import { createProactiveRuntime, type ProactiveRuntimeHandle } from './proactive/runtime.ts'
 import { registerSkillsIpc } from './skills/ipc.ts'
 import { createModelProxy, type ModelProxy } from './secrets/model-proxy.ts'
 import { VAULT_DIR_NAME, bindVault, createSecretVault, migrateLegacySecretsToVault } from './secrets/vault.ts'
@@ -47,6 +49,7 @@ let chatIpc: ReturnType<typeof registerChatIpc> | null = null
 let imRuntime: ImRuntimeHandle | null = null
 let automationsRuntime: AutomationsRuntimeHandle | null = null
 let modelProxy: ModelProxy | null = null
+let proactiveRuntime: ProactiveRuntimeHandle | null = null
 let appTray: AppTrayHandle | null = null
 let imTraySummary = { enabled: false, connectedCount: 0 }
 let activeAutomationCount = 0
@@ -56,7 +59,8 @@ const syncTrayStatus = (): void => {
   appTray?.updateStatus({ ...imTraySummary, activeAutomations: activeAutomationCount })
 }
 
-const shouldKeepAliveInTray = (): boolean => Boolean(imRuntime?.shouldMinimizeToTray()) || activeAutomationCount > 0
+const shouldKeepAliveInTray = (): boolean =>
+  Boolean(imRuntime?.shouldMinimizeToTray()) || activeAutomationCount > 0 || Boolean(proactiveRuntime?.isEnabled())
 
 const isWindows = process.platform === 'win32'
 
@@ -93,10 +97,15 @@ function createWindow(): void {
   mainWin = win
 
   win.on('close', (event) => {
+    if (!isQuitting) proactiveRuntime?.onWindowClosed()
     if (!isQuitting && shouldKeepAliveInTray()) {
       event.preventDefault()
       win.hide()
     }
+  })
+
+  win.on('show', () => {
+    proactiveRuntime?.onWindowShown()
   })
 
   win.on('closed', () => {
@@ -184,8 +193,16 @@ void app
         enqueuePdfImport: (filePath, sessionId) => ragService.enqueueTemporaryPdf(filePath, sessionId),
         onSessionDeletedFinalized: (sessionId) => {
           ragService.removeTemporaryDocsBySession(sessionId)
+          proactiveRuntime?.onSessionDeleted(sessionId)
         },
         getImApprovalTimeoutMs: () => imRuntime?.getImApprovalTimeoutMs() ?? 5 * 60 * 1000,
+        proactiveHooks: {
+          wrapUserMessage: (text) => (proactiveRuntime ? proactiveRuntime.wrapUserMessage(text) : text),
+          refreshEnvContext: (text) => (proactiveRuntime ? proactiveRuntime.refreshUserEnvContext(text) : text),
+          onConversationSent: (channel, ms) => proactiveRuntime?.onConversationSent(channel, ms),
+          onSessionEnded: (sessionId, ms) => proactiveRuntime?.onSessionEnded(sessionId, ms),
+          onSessionPaused: () => proactiveRuntime?.onSessionPaused(),
+        },
       }
     )
     registerKnowledgeUploadIpc(() => mainWin, ragService, {
@@ -201,7 +218,10 @@ void app
       .then((server) => adminLog.info(`后台网页: ${server.url}`))
       .catch((err) => adminLog.error('server start failed:', err))
     // 记忆整理完成或专题写入后仅刷新设置页 UI；当前会话保持冻结快照，新建/切换会话时生效
-    memoryIpc = registerMemoryIpc({ getWindow: () => mainWin })
+    memoryIpc = registerMemoryIpc({
+      getWindow: () => mainWin,
+      onConsolidatedTranscript: (records) => proactiveRuntime?.onConsolidatedTranscript(records),
+    })
     registerMcpIpc({
       agentDir,
       vault,
@@ -217,7 +237,11 @@ void app
     registerModelsIpc({
       db,
       agentDir,
-      onChatModelUpdated: chatIpc.notifyModelUpdated,
+      onChatModelUpdated: async () => {
+        const applied = await chatIpc!.notifyModelUpdated()
+        proactiveRuntime?.onModelConfigChanged()
+        return applied
+      },
     })
     appTray = createAppTray({
       onShowWindow: () => {
@@ -242,6 +266,8 @@ void app
       dispatcher: chatIpc.dispatcher,
       getConfigRevision: chatIpc.getConfigRevision,
       qqAdapter: createQqAdapter(),
+      wrapUserMessage: (text) => (proactiveRuntime ? proactiveRuntime.wrapUserMessage(text) : text),
+      onConversationSent: (channel, ms) => proactiveRuntime?.onConversationSent(channel, ms),
       processAttachments: createImAttachmentProcessor({
         tempRoot: join(userData, 'im-tmp'),
         sessionHub: chatIpc.sessionHub,
@@ -251,6 +277,7 @@ void app
         imTraySummary = summary
         syncTrayStatus()
         automationsRuntime?.broadcastState()
+        proactiveRuntime?.onImStateChanged()
       },
     })
     automationsRuntime = registerAutomationsIpc({
@@ -267,6 +294,43 @@ void app
         activeAutomationCount = count
         syncTrayStatus()
       },
+    })
+    proactiveRuntime = createProactiveRuntime({
+      db,
+      agentDir,
+      getWindow: () => mainWin,
+      getImGateway: () => imRuntime?.gateway ?? null,
+      getSessionActivityState: (sessionId) => chatIpc!.sessionHub.getSessionActivityState(sessionId),
+      getRecentDialogue: (sessionId) =>
+        sessionId ? chatIpc!.sessionHub.getRecentDialogueTexts(sessionId, 10, chatIpc!.openSessionManagerById) : [],
+      appendProactiveMessage: (params) =>
+        chatIpc!.sessionHub.appendProactiveMessage({
+          ...params,
+          openSessionManager: chatIpc!.openSessionManagerById,
+        }),
+      hasSession: chatIpc.hasSession,
+      hasProactiveDelivery: (sessionId, deliveryId) => {
+        const sm = chatIpc!.openSessionManagerById(sessionId)
+        if (!sm) return false
+        return sm
+          .getBranch()
+          .some(
+            (entry) =>
+              entry.type === 'message' &&
+              entry.message.role === 'assistant' &&
+              isProactiveAssistantMessage(entry.message) &&
+              entry.message.model === deliveryId
+          )
+      },
+      createPersistentSession: chatIpc.createPersistentSession,
+      pushLiveProactiveMessage: (sessionId, deliveryId, text) => {
+        chatIpc!.pushLiveProactiveMessage(sessionId, deliveryId, text)
+      },
+      notifySessionsChanged: chatIpc.notifySessionsChanged,
+    })
+    proactiveRuntime.start()
+    powerMonitor.on('resume', () => {
+      proactiveRuntime?.onSystemResume()
     })
     ipcMain.handle(WIN_SET_OVERLAY_CHANNEL, (_event, request: unknown) => {
       parseIpcRequest(windowSetOverlayRequestSchema, WIN_SET_OVERLAY_CHANNEL, request)
@@ -299,6 +363,7 @@ app.on('before-quit', (event) => {
   isQuitting = true
   chatIpc?.flushPendingDeletes()
   automationsRuntime?.dispose()
+  proactiveRuntime?.dispose()
   void imRuntime?.stopAll().catch(() => {})
   if (quitCleanupDone) return
   event.preventDefault()

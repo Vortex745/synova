@@ -28,6 +28,7 @@ import {
   CHAT_RESUME_TASK_CHANNEL,
   CHAT_ROLLBACK_CHECKPOINT_CHANNEL,
   CHAT_SEND_CHANNEL,
+  CHAT_SESSIONS_CHANGED_CHANNEL,
   CHAT_SET_SANDBOX_MODE_CHANNEL,
   CHAT_SET_SEND_SHORTCUT_CHANNEL,
   CHAT_SET_SYSTEM_PROMPT_CHANNEL,
@@ -141,6 +142,7 @@ import {
   readAndValidateTextFile,
   type ImageThumbnailResult,
 } from './attachments.ts'
+import { readActivePauseCheckpoint } from './checkpoint.ts'
 import { errorMessageOf, extractUserMetaBlocks, formatAttachmentBlocks, formatTextFileBlocks } from './pi-shared.ts'
 import type { Router, ThinkingStatus } from './router.ts'
 import { createSessionHub, type SessionHub } from './session-hub.ts'
@@ -344,12 +346,21 @@ export interface ChatMemoryHooks {
   onUserMessage?: () => void
 }
 
+export interface ChatProactiveHooks {
+  wrapUserMessage?: (text: string) => string
+  refreshEnvContext?: (text: string) => string
+  onConversationSent?: (channel: 'desktop', ms: number) => void
+  onSessionEnded?: (sessionId: string, ms: number) => void
+  onSessionPaused?: (sessionId: string) => void
+}
+
 export interface ChatIpcExtras {
   vault?: SecretVault
   modelProxy?: ModelProxy
   enqueuePdfImport?: (filePath: string, sessionId?: string) => string
   onSessionDeletedFinalized?: (sessionId: string) => void
   getImApprovalTimeoutMs?: () => number
+  proactiveHooks?: ChatProactiveHooks
   /** 测试注入同进程执行器；缺省（生产）使用 utilityProcess 隔离 WorkerHost */
   taskWorkerRunner?: TaskWorkerRunner
 }
@@ -376,8 +387,11 @@ export function registerChatIpc(
   flushPendingDeletes: () => void
   getConfigRevision: () => number
   hasSession: (id: string) => boolean
+  openSessionManagerById: (sessionId: string) => SessionManager | null
   createPersistentSession: (title: string) => { id: string; title: string }
   switchToSession: (id: string) => Promise<void>
+  notifySessionsChanged: (switchToSessionId?: string) => void
+  pushLiveProactiveMessage: (sessionId: string, deliveryId: string, text: string) => boolean
   sessionHub: SessionHub
   approvalBroker: ApprovalBroker
   dispatcher: TaskDispatcher
@@ -564,6 +578,14 @@ export function registerChatIpc(
       onCheckpoint,
     },
     onTurnSettled: memoryHooks.onTurnSettled,
+    onSessionEnded: (sessionId, ms) => extras.proactiveHooks?.onSessionEnded?.(sessionId, ms),
+    onSessionPaused: (sessionId) => extras.proactiveHooks?.onSessionPaused?.(sessionId),
+    hasActiveTasks: (sessionId) =>
+      listSessionTasks(db, sessionId).some((task) => task.status === 'running' || task.status === 'queued'),
+    hasDiskPauseCheckpoint: (sessionId) => {
+      const sm = openSessionManagerById(sessionId)
+      return sm ? readActivePauseCheckpoint(sm) !== null : false
+    },
     getConfigRevision: () => configRevision,
     buildRouterOptions: ({ source, sessionId, newSession, cwd, uiBlocksEnabled, callbacks, getBoundSessionId }) => ({
       mode: agentMode,
@@ -625,6 +647,7 @@ export function registerChatIpc(
       onCheckpoint: callbacks.onCheckpoint,
       onTurnSettled: callbacks.onTurnSettled,
       onMemoryChanged: memoryHooks.onMemoryChanged,
+      refreshEnvContext: extras.proactiveHooks?.refreshEnvContext,
       acp: acpGuard,
     }),
   })
@@ -965,9 +988,13 @@ export function registerChatIpc(
     if (attachments && attachments.length > 0) {
       promptText = formatAttachmentBlocks(attachments, promptText)
     }
+    if (promptText.trim().length > 0 && extras.proactiveHooks?.wrapUserMessage) {
+      promptText = extras.proactiveHooks.wrapUserMessage(promptText)
+    }
     if (targetSessionId && router.getSessionId() !== targetSessionId) {
       throw new Error('会话已切换，消息未发送')
     }
+    extras.proactiveHooks?.onConversationSent?.('desktop', Date.now())
     memoryHooks.onUserMessage?.()
     const messageId = await router.send(promptText, images, {
       source: 'desktop',
@@ -1135,6 +1162,34 @@ export function registerChatIpc(
   })
 
   const hasSession = (id: string): boolean => Boolean(SessionManager.findById(app.getPath('userData'), id, agentDir))
+
+  const openSessionManagerById = (sessionId: string): SessionManager | null => {
+    const foundPath = SessionManager.findById(app.getPath('userData'), sessionId, agentDir)
+    if (!foundPath) return null
+    try {
+      return SessionManager.open(foundPath, agentDir, app.getPath('userData'))
+    } catch (err) {
+      chatLog.warn('openSessionManagerById failed:', { sessionId, err: errorMessageOf(err) })
+      return null
+    }
+  }
+
+  const notifySessionsChanged = (switchToSessionId?: string): void => {
+    sendToWindow(getWindow, CHAT_SESSIONS_CHANGED_CHANNEL, switchToSessionId ? { switchToSessionId } : {})
+  }
+
+  const pushLiveProactiveMessage = (sessionId: string, deliveryId: string, text: string): boolean => {
+    if (getCurrentSessionId() !== sessionId) return false
+    const win = getWindow()
+    if (!win || win.isDestroyed()) return false
+    sendToWindow(getWindow, CHAT_CHUNK_CHANNEL, {
+      messageId: `proactive-${deliveryId}`,
+      delta: text,
+      done: true,
+      stopReason: 'stop',
+    })
+    return true
+  }
 
   const createPersistentSession = (title: string): { id: string; title: string } => {
     const sm = SessionManager.create(app.getPath('userData'), agentDir)
@@ -1319,6 +1374,7 @@ export function registerChatIpc(
 
   // 从暂停存档点继续生成
   ipcMain.handle(CHAT_RESUME_CHECKPOINT_CHANNEL, async (): Promise<ChatSendResponse> => {
+    extras.proactiveHooks?.onConversationSent?.('desktop', Date.now())
     memoryHooks.onUserMessage?.()
     const router = await getRouter()
     return { messageId: await router.resumeCheckpoint() }
@@ -1329,6 +1385,7 @@ export function registerChatIpc(
     const router = await getRouter()
     const result = router.rollbackCheckpoint()
     const sessionId = router.getSessionId()
+    extras.proactiveHooks?.onSessionEnded?.(sessionId, Date.now())
     uiTracker.reset()
     sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, { sessionId, messages: [], reset: true })
     sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, {
@@ -1525,8 +1582,11 @@ export function registerChatIpc(
     flushPendingDeletes,
     getConfigRevision: () => configRevision,
     hasSession,
+    openSessionManagerById,
     createPersistentSession,
     switchToSession,
+    notifySessionsChanged,
+    pushLiveProactiveMessage,
     sessionHub,
     approvalBroker,
     dispatcher,

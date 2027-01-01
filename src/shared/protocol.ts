@@ -352,6 +352,11 @@ export const CHAT_STOP_CHANNEL = 'chat:stop'
 
 // 会话列表与切换：modified 是 ISO 字符串（Date 不进协议）；current 标记打在每个 summary 上，不另发 currentId
 export const CHAT_LIST_SESSIONS_CHANNEL = 'chat:list-sessions'
+export const CHAT_SESSIONS_CHANGED_CHANNEL = 'chat:sessions-changed'
+
+export interface ChatSessionsChangedEvent {
+  switchToSessionId?: string
+}
 
 export interface ChatSessionSummary {
   id: string
@@ -648,6 +653,7 @@ export interface ChatApi {
   onChatUi: (listener: (event: ChatUiEvent) => void) => () => void
   onChatCheckpoint: (listener: (event: ChatCheckpointEvent) => void) => () => void
   onChatApprovalEvent: (listener: (event: ChatApprovalRequestEvent) => void) => () => void
+  onChatSessionsChanged: (listener: (event?: ChatSessionsChangedEvent) => void) => () => void
 }
 
 // ---- 前台临时 PDF 上传（Electron 桌面端薄 IPC，仅限当前会话检索，不入永久知识库与长期记忆）----

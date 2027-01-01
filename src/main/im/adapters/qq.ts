@@ -4,7 +4,12 @@ import type { ImChannelRuntimeView } from '../../../shared/protocol.ts'
 import { errorMessageOf } from '../../chat/pi-shared.ts'
 import { createLogger } from '../../logger.ts'
 import { getSharedStateInspector } from '../../state/inspector.ts'
-import type { InboundAttachment, InboundMessage, QqAdapterController } from '../types.ts'
+import {
+  ImExplicitFailureError,
+  type InboundAttachment,
+  type InboundMessage,
+  type QqAdapterController,
+} from '../types.ts'
 import { createQqMachine, projectQqRuntimeStatus } from './qq-machine.ts'
 
 const qqLog = createLogger('im-qq')
@@ -125,14 +130,20 @@ export function createQqAdapter(options: QqAdapterOptions = {}): QqAdapterContro
       code?: number
     }
     if (!res.ok || !body.access_token) {
-      throw new Error(body.message || `获取 QQ access_token 失败（HTTP ${res.status}）`)
+      const msg = body.message || `获取 QQ access_token 失败（HTTP ${res.status}）`
+      if (res.status >= 400 && res.status < 500) {
+        throw new ImExplicitFailureError(msg, `http-${res.status}`)
+      }
+      throw new Error(msg)
     }
     const expiresInSec = Math.max(60, Number(body.expires_in ?? 7200) || 7200)
     return { token: body.access_token, expiresInSec }
   }
 
   async function ensureAccessToken(forceRefresh = false): Promise<string> {
-    if (!appId || !appSecret) throw new Error('尚未配置 QQ 机器人 AppID 或 AppSecret')
+    if (!appId || !appSecret) {
+      throw new ImExplicitFailureError('尚未配置 QQ 机器人 AppID 或 AppSecret', 'missing-config')
+    }
     const refreshThreshold = tokenExpiresAt - Math.round(tokenDurationMs * 0.2)
     if (!forceRefresh && accessToken && now() < refreshThreshold) {
       return accessToken
@@ -381,14 +392,22 @@ export function createQqAdapter(options: QqAdapterOptions = {}): QqAdapterContro
       }
       // 40034005 = 被动回复 msg_id 已过期，自动降级为不带 msg_id 的主动消息
       if (passive.code !== 40034005) {
-        throw new Error(passive.message || `QQ 发送消息失败（HTTP ${passive.status}）`)
+        const msg = passive.message || `QQ 发送消息失败（HTTP ${passive.status}）`
+        if (passive.status >= 400 && passive.status < 500) {
+          throw new ImExplicitFailureError(msg, `http-${passive.status}`)
+        }
+        throw new Error(msg)
       }
       qqLog.warn('QQ passive reply msg_id expired (40034005), falling back to proactive message')
     }
 
     const proactive = await postMessage(endpoint, { content: text, msg_type: 0 })
     if (!proactive.ok) {
-      throw new Error(proactive.message || `QQ 主动消息发送失败（HTTP ${proactive.status}）`)
+      const msg = proactive.message || `QQ 主动消息发送失败（HTTP ${proactive.status}）`
+      if (proactive.status >= 400 && proactive.status < 500) {
+        throw new ImExplicitFailureError(msg, `http-${proactive.status}`)
+      }
+      throw new Error(msg)
     }
     actor.send({ type: 'TOUCH_ACTIVITY', iso: new Date(now()).toISOString() })
   }
@@ -445,6 +464,7 @@ export function createQqAdapter(options: QqAdapterOptions = {}): QqAdapterContro
       actor.send({ type: 'LOGOUT' })
     },
     getRuntimeStatus: () => projectQqRuntimeStatus(actor.getSnapshot()),
+    hasProactiveContext: () => Boolean(appId && appSecret),
     sendText,
     downloadAttachment,
     onStatusChange: (listener) => {

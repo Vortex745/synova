@@ -1,10 +1,12 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type { MemoryTopicSummary } from '../../shared/protocol.ts'
 import type { ChatCompleteRequest } from '../rag/siliconflow.ts'
 import {
   escapeXmlContent,
   extractUserMetaBlocks,
+  isInternalUserMessage,
+  isProactiveAssistantMessage,
   parseEnvelope,
   textOf,
   unwrapUserMessageTexts,
@@ -40,6 +42,15 @@ export interface ConsolidationResult {
   kind: 'ok' | 'no-change'
   content: string
   updatedAt: string | null
+}
+
+export interface ConsolidatedUserRecord {
+  sessionId: string
+  messageId: string
+  rawText: string
+  text: string
+  sentAt: string | null
+  timezone: string | null
 }
 
 const MEMORY_META_NAME = 'memory.meta.json'
@@ -230,7 +241,14 @@ function extractTranscriptText(raw: string): string {
     if (!trimmed) continue
     let entry: {
       type?: string
-      message?: { role?: string; content?: unknown; isError?: boolean; toolName?: string; toolCallId?: string }
+      message?: {
+        role?: string
+        content?: unknown
+        isError?: boolean
+        toolName?: string
+        toolCallId?: string
+        provider?: unknown
+      }
     }
     try {
       entry = JSON.parse(trimmed)
@@ -238,7 +256,8 @@ function extractTranscriptText(raw: string): string {
       continue
     }
     if (entry?.type !== 'message') continue
-    const { role, content, isError, toolName, toolCallId } = entry.message ?? {}
+    const message = entry.message ?? {}
+    const { role, content, isError, toolName, toolCallId } = message
     if (role === 'user') {
       const rawText = textOf({ role, content })
       turnHasTempPdf = userMessageHasTempPdf(rawText)
@@ -249,6 +268,7 @@ function extractTranscriptText(raw: string): string {
       continue
     }
     if (role === 'assistant') {
+      if (isProactiveAssistantMessage({ role, provider: message.provider })) continue
       if (recordKnowledgeToolCalls(content, knowledgeToolCallIds)) {
         turnReadScopedDoc = true
       }
@@ -268,13 +288,89 @@ function extractTranscriptText(raw: string): string {
   return lines.join('\n')
 }
 
+export function extractUserRecordsFromJsonl(raw: string, sessionIdFallback: string): ConsolidatedUserRecord[] {
+  const records: ConsolidatedUserRecord[] = []
+  let sessionId = sessionIdFallback
+  const lines = raw.split('\n')
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const trimmed = lines[lineIndex]!.trim()
+    if (!trimmed) continue
+    let entry: {
+      type?: string
+      id?: unknown
+      timestamp?: unknown
+      message?: { role?: string; content?: unknown; timestamp?: unknown }
+    }
+    try {
+      entry = JSON.parse(trimmed)
+    } catch {
+      continue
+    }
+    if (entry?.type === 'session') {
+      if (typeof entry.id === 'string' && entry.id.trim()) sessionId = entry.id.trim()
+      continue
+    }
+    if (entry?.type !== 'message') continue
+    const message = entry.message
+    if (!message || message.role !== 'user') continue
+
+    const rawText = textOf({ role: message.role, content: message.content })
+    const envelope = parseEnvelope(rawText)
+    const parts = envelope ? envelope.userTexts : [rawText]
+    const baseId = typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim() : `${sessionId}:line:${lineIndex}`
+
+    for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
+      const trimmedPart = parts[partIndex]!.trim()
+      if (!trimmedPart || isInternalUserMessage(trimmedPart)) continue
+      const meta = extractUserMetaBlocks(trimmedPart)
+      const text = meta.text.trim()
+      if (!text) continue
+
+      let sentAt: string | null = null
+      let timezone: string | null = null
+      if (meta.envContext?.sentAt.trim()) {
+        sentAt = meta.envContext.sentAt.trim()
+        timezone = meta.envContext.timezone.trim() || null
+      } else if (
+        typeof entry.timestamp === 'string' &&
+        entry.timestamp.trim() &&
+        Number.isFinite(Date.parse(entry.timestamp))
+      ) {
+        sentAt = entry.timestamp.trim()
+        timezone = 'UTC'
+      } else if (typeof message.timestamp === 'number' && Number.isFinite(message.timestamp)) {
+        sentAt = new Date(message.timestamp).toISOString()
+        timezone = 'UTC'
+      }
+
+      records.push({
+        sessionId,
+        messageId: envelope ? `${baseId}:${partIndex}` : baseId,
+        rawText: trimmedPart,
+        text,
+        sentAt,
+        timezone,
+      })
+    }
+  }
+  return records
+}
+
 // 按待读区间提取摘录：最新会话优先保留，总量超限丢最旧；
 // 被丢弃的会话偏移照样前进（旧流水账按设计不回头补读）
-function extractNewContent(agentDir: string, reads: Record<string, { from: number; to: number }>): string {
-  const parts: Array<{ mtime: number; text: string }> = []
+function extractNewContent(
+  agentDir: string,
+  reads: Record<string, { from: number; to: number }>
+): { transcript: string; userRecords: ConsolidatedUserRecord[] } {
+  const parts: Array<{ mtime: number; text: string; userRecords: ConsolidatedUserRecord[] }> = []
   for (const [name, range] of Object.entries(reads)) {
-    const text = extractTranscriptText(readRange(join(agentDir, name), range.from, range.to))
-    parts.push({ mtime: statSync(join(agentDir, name)).mtimeMs, text })
+    const raw = readRange(join(agentDir, name), range.from, range.to)
+    parts.push({
+      mtime: statSync(join(agentDir, name)).mtimeMs,
+      text: extractTranscriptText(raw),
+      userRecords: extractUserRecordsFromJsonl(raw, basename(name, '.jsonl')),
+    })
   }
   parts.sort((a, b) => b.mtime - a.mtime)
   const kept: string[] = []
@@ -285,26 +381,34 @@ function extractNewContent(agentDir: string, reads: Record<string, { from: numbe
     kept.push(text)
     total += text.length
   }
-  return kept.filter((text) => text.length > 0).join('\n')
+  const userRecords = [...parts].reverse().flatMap((part) => part.userRecords)
+  return {
+    transcript: kept.filter((text) => text.length > 0).join('\n'),
+    userRecords,
+  }
 }
 
 export async function runConsolidation(options: {
   agentDir: string
   client: MemoryChatClient
   model: string
+  onConsolidatedTranscript?: (records: ConsolidatedUserRecord[]) => void | Promise<void>
 }): Promise<ConsolidationResult> {
-  const { agentDir, client, model } = options
+  const { agentDir, client, model, onConsolidatedTranscript } = options
   const meta = effectiveMeta(agentDir)
   const prior = readMemoryFileText(agentDir)
   const snapshot = snapshotSessions(agentDir)
   const reads = pendingReads(snapshot, meta)
   if (reads === null) return { kind: 'no-change', content: prior, updatedAt: meta.updatedAt }
-  const transcript = extractNewContent(agentDir, reads)
+  const { transcript, userRecords } = extractNewContent(agentDir, reads)
   // 落账偏移：读过的推进到 EOF，孤儿条目（会话文件已删）清除，未读的保留
   const offsets: Record<string, number> = {}
   for (const name of Object.keys(snapshot)) {
     const end = reads[name]?.to ?? meta.offsets[name]
     if (end !== undefined) offsets[name] = end
+  }
+  if (userRecords.length > 0 && onConsolidatedTranscript) {
+    await onConsolidatedTranscript(userRecords)
   }
   if (transcript === '') {
     await withMemoryCommitLock(agentDir, () => {
