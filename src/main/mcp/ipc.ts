@@ -16,6 +16,7 @@ import {
   mcpToggleRequestSchema,
   parseIpcRequest,
 } from '../ipc-schemas.ts'
+import type { SecretVault } from '../secrets/vault.ts'
 import {
   deleteMcpServer,
   importMcpJson,
@@ -27,45 +28,46 @@ import {
 
 export function registerMcpIpc(options: {
   agentDir: string
+  vault?: SecretVault
   getRuntimeStatus: () => McpRuntimeStatus
   onMcpUpdated: () => Promise<boolean>
 }): void {
-  const { agentDir, getRuntimeStatus, onMcpUpdated } = options
+  const { agentDir, vault, getRuntimeStatus, onMcpUpdated } = options
 
-  ipcMain.handle(MCP_LIST_CHANNEL, (): Promise<McpListResponse> => listMcpConfigs(agentDir, getRuntimeStatus()))
+  ipcMain.handle(MCP_LIST_CHANNEL, (): Promise<McpListResponse> => listMcpConfigs(agentDir, getRuntimeStatus(), vault))
 
   ipcMain.handle(MCP_SAVE_CHANNEL, async (_event, request: unknown): Promise<McpMutationResponse> => {
     const parsed = parseIpcRequest(mcpSaveRequestSchema, MCP_SAVE_CHANNEL, request)
-    await saveMcpServer(agentDir, parsed, getRuntimeStatus())
+    await saveMcpServer(agentDir, parsed, getRuntimeStatus(), vault)
     const appliedImmediately = await onMcpUpdated()
-    const { servers } = await listMcpConfigs(agentDir, getRuntimeStatus())
+    const { servers } = await listMcpConfigs(agentDir, getRuntimeStatus(), vault)
     return { servers, appliedImmediately }
   })
 
   ipcMain.handle(MCP_TOGGLE_CHANNEL, async (_event, request: unknown): Promise<McpMutationResponse> => {
     const parsed = parseIpcRequest(mcpToggleRequestSchema, MCP_TOGGLE_CHANNEL, request)
-    await toggleMcpServer(agentDir, parsed.name, parsed.enabled, getRuntimeStatus())
+    await toggleMcpServer(agentDir, parsed.name, parsed.enabled, getRuntimeStatus(), vault)
     const appliedImmediately = await onMcpUpdated()
-    const { servers } = await listMcpConfigs(agentDir, getRuntimeStatus())
+    const { servers } = await listMcpConfigs(agentDir, getRuntimeStatus(), vault)
     return { servers, appliedImmediately }
   })
 
   ipcMain.handle(MCP_DELETE_CHANNEL, async (_event, request: unknown): Promise<McpMutationResponse> => {
     const parsed = parseIpcRequest(mcpDeleteRequestSchema, MCP_DELETE_CHANNEL, request)
-    await deleteMcpServer(agentDir, parsed.name, getRuntimeStatus())
+    await deleteMcpServer(agentDir, parsed.name, getRuntimeStatus(), vault)
     const appliedImmediately = await onMcpUpdated()
-    const { servers } = await listMcpConfigs(agentDir, getRuntimeStatus())
+    const { servers } = await listMcpConfigs(agentDir, getRuntimeStatus(), vault)
     return { servers, appliedImmediately }
   })
 
   ipcMain.handle(MCP_IMPORT_JSON_CHANNEL, async (_event, request: unknown): Promise<McpImportJsonResponse> => {
     const parsed = parseIpcRequest(mcpImportJsonRequestSchema, MCP_IMPORT_JSON_CHANNEL, request)
-    const result = await importMcpJson(agentDir, parsed.jsonText, parsed.overwrite, getRuntimeStatus())
+    const result = await importMcpJson(agentDir, parsed.jsonText, parsed.overwrite, getRuntimeStatus(), vault)
     if (result.imported.length === 0 && result.conflicts && result.conflicts.length > 0) {
       return result
     }
     const appliedImmediately = await onMcpUpdated()
-    const { servers } = await listMcpConfigs(agentDir, getRuntimeStatus())
+    const { servers } = await listMcpConfigs(agentDir, getRuntimeStatus(), vault)
     return {
       imported: result.imported,
       servers,

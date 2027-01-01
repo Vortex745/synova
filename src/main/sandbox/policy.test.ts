@@ -82,7 +82,16 @@ describe('sandbox policy: worker', () => {
     expect(evaluateToolCall({ toolName: 'write', input: { path: '../escape.txt' } }, ctx).verdict).toBe('ask')
     expect(evaluateToolCall({ toolName: 'edit', input: { path: join(root, 'outside.txt') } }, ctx).verdict).toBe('ask')
     expect(evaluateToolCall({ toolName: 'read', input: { path: join(agentDir, 'auth.json') } }, ctx).verdict).toBe(
-      'ask'
+      'deny'
+    )
+    expect(evaluateToolCall({ toolName: 'read', input: { path: join(agentDir, 'models.json') } }, ctx).verdict).toBe(
+      'deny'
+    )
+    expect(
+      evaluateToolCall({ toolName: 'read', input: { path: join(root, '.vault', 'secrets.enc.json') } }, ctx).verdict
+    ).toBe('deny')
+    expect(evaluateToolCall({ toolName: 'bash', input: { command: 'cat .vault/secrets.enc.json' } }, ctx).verdict).toBe(
+      'deny'
     )
     expect(evaluateToolCall({ toolName: 'read', input: { path: join(root, 'app.db') } }, ctx).verdict).toBe('ask')
 

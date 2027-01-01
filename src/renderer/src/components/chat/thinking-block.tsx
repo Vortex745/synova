@@ -1,13 +1,9 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
-import { motion, useReducedMotion } from 'motion/react'
 import { AgentDisclosure } from '@/components/agents/agent-disclosure'
 import { ThinkingShimmer } from '@/components/agents/loading-states/thinking-shimmer'
 import { StreamingPlainText, useStreamIdle } from '@/components/chat/stream-text'
-import { TruncatedText } from '@/components/motion/truncated-text'
 import { skipNextThreadFlip } from '@/lib/chat-flip'
-import { EASE_ENTER, EASE_EXIT } from '@/lib/ease'
-import { effectiveMs, useMotionTokens } from '@/lib/motion-tokens'
 import { keepPairs } from '@/lib/typography'
 import { cn } from '@/lib/utils'
 import { useChatStore } from '@/stores/chat-store'
@@ -26,15 +22,13 @@ export function formatThinkingSummary(durationMs: number | undefined): string {
   return remainder === 0 ? keepPairs(`已思考 ${minutes} 分`) : keepPairs(`已思考 ${minutes} 分 ${remainder} 秒`)
 }
 
-// 思考过程：流式与终态均默认折叠为单行，点击随时展开或收起；展开态用左细竖线与 12px 次级字号区分正式回答。
 export function ThinkingBlock({ thinkingKey }: { thinkingKey: string }) {
   const line = useChatStore((s) => s.thinkingByKey[thinkingKey])
   const streamId = `thinking:${thinkingKey}`
   const idle = useStreamIdle(streamId)
   const [open, setOpen] = useState(false)
+  const [hasOpened, setHasOpened] = useState(false)
   const [overflowing, setOverflowing] = useState(false)
-  const reduce = useReducedMotion() ?? false
-  const tokens = useMotionTokens()
   const baseId = useId()
   const triggerId = `${baseId}-trigger`
   const contentId = `${baseId}-content`
@@ -46,6 +40,7 @@ export function ThinkingBlock({ thinkingKey }: { thinkingKey: string }) {
   const expandable = working || text.length > 0
 
   useLayoutEffect(() => {
+    if (!open || !expandable) return
     const node = contentRef.current
     if (!node) return
     const measure = () => setOverflowing(node.scrollHeight > MAX_CONTENT_HEIGHT)
@@ -54,7 +49,7 @@ export function ThinkingBlock({ thinkingKey }: { thinkingKey: string }) {
     const observer = new ResizeObserver(measure)
     observer.observe(node)
     return () => observer.disconnect()
-  }, [expandable, text])
+  }, [open, expandable, text])
 
   useLayoutEffect(() => {
     if (!open || !working) return
@@ -66,8 +61,6 @@ export function ThinkingBlock({ thinkingKey }: { thinkingKey: string }) {
 
   const summary = formatThinkingSummary(line.durationMs)
   const useAnimatedStream = open && (working || !idle)
-  const expandMs = effectiveMs('accordion', tokens.accordion.duration, tokens)
-  const collapseMs = effectiveMs('accordion', 200, tokens)
   const maskImage = overflowing
     ? working
       ? 'linear-gradient(to bottom, transparent, black 12px)'
@@ -77,6 +70,7 @@ export function ThinkingBlock({ thinkingKey }: { thinkingKey: string }) {
   const toggle = () => {
     skipNextThreadFlip()
     const next = !open
+    if (next && !hasOpened) setHasOpened(true)
     setOpen(next)
     if (next && !working) {
       requestAnimationFrame(() => viewportRef.current?.scrollTo({ top: 0 }))
@@ -103,25 +97,19 @@ export function ThinkingBlock({ thinkingKey }: { thinkingKey: string }) {
           {working ? (
             <ThinkingShimmer>正在思考</ThinkingShimmer>
           ) : (
-            <TruncatedText className="min-w-0 tabular-nums" tooltipText={summary}>
+            <span className="min-w-0 truncate tabular-nums" title={summary}>
               {summary}
-            </TruncatedText>
+            </span>
           )}
-          <motion.span
+          <span
             aria-hidden="true"
-            animate={{ rotate: open ? 180 : 0 }}
-            transition={
-              reduce
-                ? { duration: 0 }
-                : {
-                    duration: (open ? expandMs : collapseMs) / 1000,
-                    ease: open ? EASE_ENTER : EASE_EXIT,
-                  }
-            }
-            className="inline-flex shrink-0 text-muted-foreground/70 group-hover:text-foreground"
+            className={cn(
+              'inline-flex shrink-0 text-muted-foreground/70 transition-transform duration-200 ease-out group-hover:text-foreground motion-reduce:duration-0',
+              open && 'rotate-180'
+            )}
           >
             <ChevronDown className="size-3.5" />
-          </motion.span>
+          </span>
         </button>
       ) : (
         <div id={triggerId} className="flex h-7 min-w-0 items-center font-medium text-muted-foreground">
@@ -129,7 +117,7 @@ export function ThinkingBlock({ thinkingKey }: { thinkingKey: string }) {
         </div>
       )}
 
-      {expandable && (
+      {expandable && hasOpened && (
         <AgentDisclosure id={contentId} role="region" aria-labelledby={triggerId} open={open}>
           <div className="pt-1 pb-0.5">
             <div className="ml-0.5 border-l-2 border-border-strong pl-3">

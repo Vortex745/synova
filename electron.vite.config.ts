@@ -12,6 +12,7 @@ export default defineConfig({
         input: {
           index: resolve(__dirname, 'src/main/index.ts'),
           'child-guard': resolve(__dirname, 'src/main/sandbox/child-guard-entry.ts'),
+          worker: resolve(__dirname, 'src/main/tasks/worker-entry.ts'),
         },
         output: {
           // pi SDK 是纯 ESM 包（exports 无 require 条件），主进程必须以 ESM 输出加载它

@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { type LoadedMcpConfig, type McpServerConfig, type McpServerEntry } from '@earendil-works/pi-coding-agent'
 import { z } from 'zod'
+import { VAULT_KEYS, type SecretVault } from '../secrets/vault.ts'
 import { errorMessageOf } from './pi-shared.ts'
 
 // pi 1.4.0 的 validateMcpServerConfig 未从包根导出（core barrel 有、根 index 未转发），深路径又被 exports map
@@ -38,29 +39,41 @@ const mcpFileSchema = z.object({
 // exposure 缺省 direct → LoadedMcpConfig。exposure 缺省偏离 pi 的 codemode：聊天产品要工具直接声明给模型，
 // 拷入的 Claude Desktop / Cursor 配置行为符合直觉；条目显式写了 exposure（含 toolExposure 逐工具覆盖）则照用。
 // 其余语义对齐 pi loadMcpConfig：文件缺失 = 零 server 不报错；坏条目进 errors 不中断其他条目；禁用条目保留。
-export async function loadAppMcpConfig(agentDir: string): Promise<LoadedMcpConfig> {
-  const path = join(agentDir, 'mcp.json')
-  if (!existsSync(path)) return { servers: [], errors: [] }
+export async function loadAppMcpConfig(agentDir: string, vault?: SecretVault): Promise<LoadedMcpConfig> {
+  let source: string
   let parsed: unknown
-  try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'))
-  } catch (err) {
-    return { servers: [], errors: [`${path}: ${errorMessageOf(err)}`] }
+  if (vault) {
+    source = 'vault://mcp.config'
+    const raw = vault.get(VAULT_KEYS.mcpConfig)
+    if (!raw) return { servers: [], errors: [] }
+    try {
+      parsed = JSON.parse(raw)
+    } catch (err) {
+      return { servers: [], errors: [`${source}: ${errorMessageOf(err)}`] }
+    }
+  } else {
+    source = join(agentDir, 'mcp.json')
+    if (!existsSync(source)) return { servers: [], errors: [] }
+    try {
+      parsed = JSON.parse(readFileSync(source, 'utf8'))
+    } catch (err) {
+      return { servers: [], errors: [`${source}: ${errorMessageOf(err)}`] }
+    }
   }
   const file = mcpFileSchema.safeParse(parsed)
   if (!file.success) {
-    return { servers: [], errors: [`${path}: expected an object with an "mcpServers" object`] }
+    return { servers: [], errors: [`${source}: expected an object with an "mcpServers" object`] }
   }
   const servers: McpServerEntry[] = []
   const errors: string[] = []
   for (const [name, value] of Object.entries(file.data.mcpServers ?? {})) {
     const config = await validateMcpEntry(name, value)
     if (typeof config === 'string') {
-      errors.push(`${path}: ${config}`)
+      errors.push(`${source}: ${config}`)
       continue
     }
     if (config.exposure === undefined) config.exposure = 'direct'
-    servers.push({ name, config, source: path, scope: 'global' })
+    servers.push({ name, config, source, scope: 'global' })
   }
   return { servers, errors }
 }

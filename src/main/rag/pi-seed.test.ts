@@ -2,7 +2,7 @@ import { test } from 'vitest'
 import assert from 'node:assert/strict'
 import { createTestDb } from '../db/test-db.ts'
 import type { AppDb } from '../db/client.ts'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ensurePiProviderSeed } from './pi-seed.ts'
@@ -25,93 +25,22 @@ function setSetting(db: AppDb, key: string, value: string): void {
   db.$client.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run(key, value)
 }
 
-test('absent models.json is created with the siliconflow provider and router.model is defaulted', () => {
+test('ensurePiProviderSeed defaults router.model without writing models.json to disk', () => {
   const db = setupDb()
   const agentDir = setupAgentDir()
-  const previous = process.env.SILICONFLOW_API_KEY
-  process.env.SILICONFLOW_API_KEY = 'sk-seed'
-  try {
-    ensurePiProviderSeed(db, agentDir)
-
-    const modelsPath = join(agentDir, 'models.json')
-    assert.ok(existsSync(modelsPath))
-    const parsed = JSON.parse(readFileSync(modelsPath, 'utf8')) as {
-      providers: Record<string, { apiKey: string; models: Array<{ id: string }> }>
-    }
-    const provider = parsed.providers.siliconflow
-    assert.ok(provider, 'siliconflow provider must be seeded')
-    assert.equal(provider.apiKey, 'sk-seed')
-    assert.ok(
-      provider.models.some((m) => m.id === MODEL_LLM),
-      `models must contain ${MODEL_LLM}`
-    )
-    assert.equal(getSetting(db, 'router.model'), `siliconflow/${MODEL_LLM}`)
-  } finally {
-    if (previous === undefined) delete process.env.SILICONFLOW_API_KEY
-    else process.env.SILICONFLOW_API_KEY = previous
-  }
+  ensurePiProviderSeed(db, agentDir)
+  assert.equal(existsSync(join(agentDir, 'models.json')), false)
+  assert.equal(getSetting(db, 'router.model'), `siliconflow/${MODEL_LLM}`)
 })
 
-test('existing models.json gains siliconflow without touching other providers or router.model', () => {
+test('ensurePiProviderSeed preserves user-set router.model and is idempotent', () => {
   const db = setupDb()
   const agentDir = setupAgentDir()
-  const modelsPath = join(agentDir, 'models.json')
-  const original = {
-    providers: {
-      custom: { name: 'Custom', baseUrl: 'https://example.com/v1', apiKey: 'k-custom', models: [{ id: 'custom-x' }] },
-    },
-  }
-  writeFileSync(modelsPath, JSON.stringify(original, null, 2))
   setSetting(db, 'router.model', 'custom/custom-x')
 
   ensurePiProviderSeed(db, agentDir)
-
-  const parsed = JSON.parse(readFileSync(modelsPath, 'utf8')) as typeof original & {
-    providers: { siliconflow?: unknown }
-  }
-  assert.deepEqual(
-    parsed.providers.custom,
-    original.providers.custom,
-    'existing provider must be preserved byte-for-byte in value'
-  )
-  assert.ok(parsed.providers.siliconflow, 'siliconflow must be added')
-  assert.equal(getSetting(db, 'router.model'), 'custom/custom-x', 'user-set router.model must not be overwritten')
-})
-
-test('rag.apiKey settings override flows into the seeded provider', () => {
-  const db = setupDb()
-  const agentDir = setupAgentDir()
-  setSetting(db, 'rag.apiKey', 'sk-override')
   ensurePiProviderSeed(db, agentDir)
-  const parsed = JSON.parse(readFileSync(join(agentDir, 'models.json'), 'utf8')) as {
-    providers: Record<string, { apiKey: string }>
-  }
-  assert.equal(parsed.providers.siliconflow.apiKey, 'sk-override')
-})
 
-test('seeding is idempotent', () => {
-  const db = setupDb()
-  const agentDir = setupAgentDir()
-  ensurePiProviderSeed(db, agentDir)
-  const first = readFileSync(join(agentDir, 'models.json'), 'utf8')
-  ensurePiProviderSeed(db, agentDir)
-  const second = readFileSync(join(agentDir, 'models.json'), 'utf8')
-  assert.equal(first, second)
-})
-
-test('missing key seeds an empty key instead of embedding a default', () => {
-  const db = setupDb()
-  const agentDir = setupAgentDir()
-  const previous = process.env.SILICONFLOW_API_KEY
-  delete process.env.SILICONFLOW_API_KEY
-  try {
-    ensurePiProviderSeed(db, agentDir)
-    const parsed = JSON.parse(readFileSync(join(agentDir, 'models.json'), 'utf8')) as {
-      providers: Record<string, { apiKey: string }>
-    }
-    assert.equal(parsed.providers.siliconflow.apiKey, '')
-  } finally {
-    if (previous === undefined) delete process.env.SILICONFLOW_API_KEY
-    else process.env.SILICONFLOW_API_KEY = previous
-  }
+  assert.equal(existsSync(join(agentDir, 'models.json')), false)
+  assert.equal(getSetting(db, 'router.model'), 'custom/custom-x')
 })

@@ -54,7 +54,7 @@ export const CHAT_SEND_SHORTCUT_KEY = 'chat.sendShortcut'
 export const SANDBOX_MODE_KEY = 'sandbox.mode'
 export const CHAT_SYSTEM_PROMPT_KEY = 'chat.systemPrompt'
 // Skills 启停状态（"skills.enabledMap" JSON Record<string, boolean>）：key 为 `${source}:${name}`
-export const SKILLS_ENABLED_MAP_KEY = 'skills.enabledMap'
+export { SKILLS_ENABLED_MAP_KEY, getSkillsEnabledMap, setSkillsEnabledMap } from './db/skills-enabled.ts'
 export const MODELS_CONFIG_KEY = 'models.config'
 export const IM_CONFIG_KEY = 'im.config'
 export const IM_WECHAT_STORAGE_KEY = 'im.wechat.storage'
@@ -92,24 +92,4 @@ export function getSandboxModeSetting(db: AppDb): SandboxMode {
 export function getSystemPromptSetting(db: AppDb): string {
   const raw = getSetting(db, CHAT_SYSTEM_PROMPT_KEY)
   return raw ? normalizeSystemPrompt(raw) : ''
-}
-
-export function getSkillsEnabledMap(db: AppDb): Record<string, boolean> {
-  const raw = getSetting(db, SKILLS_ENABLED_MAP_KEY)
-  if (!raw) return {}
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
-    const out: Record<string, boolean> = {}
-    for (const [key, value] of Object.entries(parsed)) {
-      if (typeof value === 'boolean') out[key] = value
-    }
-    return out
-  } catch {
-    return {}
-  }
-}
-
-export function setSkillsEnabledMap(db: AppDb, map: Record<string, boolean>): void {
-  setSetting(db, SKILLS_ENABLED_MAP_KEY, JSON.stringify(map))
 }

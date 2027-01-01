@@ -163,9 +163,10 @@ test('interrupt stops a running worker: DB aborted, no report injected, worker s
     assert.equal(row?.status, 'aborted')
     assert.ok(row?.finished, 'aborted task has finished time')
 
-    // 事件序列：running → aborted，没有 done/failed
     const statuses = h.taskEvents.filter((e) => e.taskId === taskId).map((e) => e.status)
-    assert.deepEqual(statuses, ['running', 'aborted'])
+    assert.deepEqual(statuses, ['queued', 'running', 'aborted'])
+
+    assert.ok(!statusReply.includes('queued'), 'queued event row is not a separate task id')
 
     // 无后续汇报注入：静置后 Router 只产出过派活回执、状态回答、中止确认三句
     await sleep(250)

@@ -1,15 +1,30 @@
 import type { ImageContent } from '@earendil-works/pi-ai'
 import { assign, enqueueActions, setup } from 'xstate'
-import type { ChatStopReason } from '../../shared/protocol.ts'
+import type { ApprovalSource, ChatStopReason } from '../../shared/protocol.ts'
 
 export interface BufferedItem {
   id: string
   text: string
   images?: ImageContent[]
+  source?: ApprovalSource
+}
+
+export function takeNextBatch(buffer: readonly BufferedItem[]): BufferedItem[] {
+  const head = buffer[0]
+  if (!head) return []
+  if (head.source === 'desktop') return [head]
+  const batch: BufferedItem[] = [head]
+  for (let i = 1; i < buffer.length; i += 1) {
+    const next = buffer[i]!
+    if (next.source !== head.source) break
+    batch.push(next)
+  }
+  return batch
 }
 
 export interface RouterMachineContext {
   currentIds: string[]
+  currentSource?: ApprovalSource
   pendingBuffer: BufferedItem[]
   doneIds: Set<string>
   errorSeen: string | null
@@ -23,6 +38,7 @@ export interface RouterMachineContext {
 export type RouterMachineEvent =
   | { type: 'SEND'; item: BufferedItem }
   | { type: 'PUMP' }
+  | { type: 'CANCEL_PENDING'; source?: ApprovalSource }
   | { type: 'STOP_RUN' }
   | { type: 'TOOL_EXEC_START' }
   | { type: 'TOOL_EXEC_END' }
@@ -112,6 +128,7 @@ export function createRouterLoopMachine(effects: RouterMachineEffects) {
     return {
       patch: {
         currentIds: [] as string[],
+        currentSource: undefined as ApprovalSource | undefined,
         doneIds: nextDone,
         openThinkingKey: nextOpenThinkingKey,
         errorSeen: null as string | null,
@@ -165,6 +182,7 @@ export function createRouterLoopMachine(effects: RouterMachineEffects) {
         if (event.type !== 'SEND') return
         enqueue.assign({
           currentIds: [event.item.id],
+          currentSource: event.item.source,
           errorSeen: null,
           inToolExecution: false,
           abortedInCurrentRun: false,
@@ -176,10 +194,11 @@ export function createRouterLoopMachine(effects: RouterMachineEffects) {
       }),
       pumpBufferToRun: enqueueActions(({ context, enqueue }) => {
         if (context.pendingBuffer.length === 0) return
-        const items = context.pendingBuffer
+        const items = takeNextBatch(context.pendingBuffer)
         enqueue.assign({
-          pendingBuffer: [],
+          pendingBuffer: context.pendingBuffer.slice(items.length),
           currentIds: items.map((item) => item.id),
+          currentSource: items[0]?.source,
           errorSeen: null,
           inToolExecution: false,
           abortedInCurrentRun: false,
@@ -230,17 +249,15 @@ export function createRouterLoopMachine(effects: RouterMachineEffects) {
           })
         }
       }),
-      failRunAndDrainBuffer: enqueueActions(({ context, event, enqueue }) => {
+      failCurrentRunKeepBuffer: enqueueActions(({ context, event, enqueue }) => {
         if (event.type !== 'FAIL_RUN') return
         const message = context.errorSeen ?? event.message
         const currentIds = context.currentIds
-        const bufferIds = context.pendingBuffer.map((item) => item.id)
         const afterCurrent = splitUnfinalized(context.doneIds, currentIds)
-        const afterBuffer = splitUnfinalized(afterCurrent.nextDone, bufferIds)
         enqueue.assign({
           currentIds: [],
-          pendingBuffer: [],
-          doneIds: afterBuffer.nextDone,
+          currentSource: undefined,
+          doneIds: afterCurrent.nextDone,
           errorSeen: null,
           inToolExecution: false,
           abortedInCurrentRun: false,
@@ -253,10 +270,25 @@ export function createRouterLoopMachine(effects: RouterMachineEffects) {
           } else {
             effects.onEmitNotice(message)
           }
-          if (afterBuffer.fresh.length > 0) {
-            effects.onCompleteIds({ ids: afterBuffer.fresh, stopReason: 'stop' })
-          }
         })
+        enqueue.raise({ type: 'PUMP' })
+      }),
+      cancelPendingBySource: enqueueActions(({ context, event, enqueue }) => {
+        if (event.type !== 'CANCEL_PENDING') return
+        const remaining: BufferedItem[] = []
+        const removedIds: string[] = []
+        for (const item of context.pendingBuffer) {
+          if (event.source === undefined || item.source === event.source) removedIds.push(item.id)
+          else remaining.push(item)
+        }
+        if (removedIds.length === 0) return
+        const { fresh, nextDone } = splitUnfinalized(context.doneIds, removedIds)
+        enqueue.assign({ pendingBuffer: remaining, doneIds: nextDone })
+        if (fresh.length > 0) {
+          enqueue(() => {
+            effects.onCompleteIds({ ids: fresh, stopReason: 'aborted' })
+          })
+        }
       }),
       settleFromRun: enqueueActions(({ context, enqueue }) => {
         const plan = settleAction(context, false, false)
@@ -312,6 +344,7 @@ export function createRouterLoopMachine(effects: RouterMachineEffects) {
     id: 'routerLoop',
     context: {
       currentIds: [],
+      currentSource: undefined,
       pendingBuffer: [],
       doneIds: new Set<string>(),
       errorSeen: null,
@@ -327,6 +360,7 @@ export function createRouterLoopMachine(effects: RouterMachineEffects) {
         type: 'parallel',
         on: {
           DISPOSE: '#routerLoop.disposed',
+          CANCEL_PENDING: { actions: 'cancelPendingBySource' },
           THINKING_START: { actions: 'setOpenThinkingKey' },
           THINKING_END: { actions: 'clearOpenThinkingKey' },
         },
@@ -376,7 +410,7 @@ export function createRouterLoopMachine(effects: RouterMachineEffects) {
                   },
                   FAIL_RUN: {
                     target: 'idle',
-                    actions: 'failRunAndDrainBuffer',
+                    actions: 'failCurrentRunKeepBuffer',
                   },
                   AGENT_SETTLED: [
                     {
@@ -414,7 +448,7 @@ export function createRouterLoopMachine(effects: RouterMachineEffects) {
                   },
                   FAIL_RUN: {
                     target: 'idle',
-                    actions: 'failRunAndDrainBuffer',
+                    actions: 'failCurrentRunKeepBuffer',
                   },
                   AGENT_SETTLED: [
                     {
@@ -450,7 +484,7 @@ export function createRouterLoopMachine(effects: RouterMachineEffects) {
                   },
                   FAIL_RUN: {
                     target: 'idle',
-                    actions: 'failRunAndDrainBuffer',
+                    actions: 'failCurrentRunKeepBuffer',
                   },
                   AGENT_SETTLED: [
                     {
@@ -470,7 +504,7 @@ export function createRouterLoopMachine(effects: RouterMachineEffects) {
                   SEND: { actions: 'enqueueBuffer' },
                   FAIL_RUN: {
                     target: 'idle',
-                    actions: 'failRunAndDrainBuffer',
+                    actions: 'failCurrentRunKeepBuffer',
                   },
                   AGENT_SETTLED: [
                     {

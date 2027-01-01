@@ -1,6 +1,9 @@
 import { assign, fromPromise, setup } from 'xstate'
 
-export type DesktopTarget = { kind: 'new' } | { kind: 'resume'; sessionId: string } | { kind: 'default' }
+export type DesktopTarget =
+  | { kind: 'new'; cancelPending?: boolean }
+  | { kind: 'resume'; sessionId: string; cancelPending?: boolean }
+  | { kind: 'default'; cancelPending?: boolean }
 
 export interface DesktopAcquireResult {
   sessionId: string
@@ -20,8 +23,8 @@ export interface DesktopLifecycleContext {
 
 export type DesktopLifecycleEvent =
   | { type: 'ENSURE' }
-  | { type: 'SWITCH_SESSION'; sessionId: string }
-  | { type: 'NEW_SESSION' }
+  | { type: 'SWITCH_SESSION'; sessionId: string; cancelPending?: boolean }
+  | { type: 'NEW_SESSION'; cancelPending?: boolean }
   | { type: 'REBUILD_IF_IDLE'; configRevision: number }
   | { type: 'DETACH_FOR_DELETE' }
   | { type: 'MARK_PUSHED'; sessionId: string }
@@ -40,6 +43,8 @@ export interface DesktopLifecycleAdapters {
   }) => void
   onPushCurrentHistory: (sessionId: string) => void
   onBeforeAcquire?: (target: DesktopTarget) => void
+  /** 释放桌面持有权前回调：仅在用户确认取消桌面追问（cancelPending=true）时清理桌面缓冲追问并保存草稿 */
+  beforeReleaseDesktop?: (sessionId: string, cancelPending: boolean) => void
 }
 
 function sameResumeTarget(target: DesktopTarget | null, sessionId: string): boolean {
@@ -92,8 +97,15 @@ export function createDesktopLifecycleMachine(adapters: DesktopLifecycleAdapters
       }),
       beginSwitchAcquire: assign(({ context, event }) => {
         if (event.type !== 'SWITCH_SESSION') return {}
-        if (context.activeSessionId) adapters.releaseDesktopHolder(context.activeSessionId)
-        const target: DesktopTarget = { kind: 'resume', sessionId: event.sessionId }
+        if (context.activeSessionId) {
+          adapters.beforeReleaseDesktop?.(context.activeSessionId, Boolean(event.cancelPending))
+          adapters.releaseDesktopHolder(context.activeSessionId)
+        }
+        const target: DesktopTarget = {
+          kind: 'resume',
+          sessionId: event.sessionId,
+          ...(event.cancelPending ? { cancelPending: true } : {}),
+        }
         adapters.onBeforeAcquire?.(target)
         return {
           inflightTarget: target,
@@ -102,9 +114,13 @@ export function createDesktopLifecycleMachine(adapters: DesktopLifecycleAdapters
           lastError: null,
         }
       }),
-      beginNewAcquire: assign(({ context }) => {
-        if (context.activeSessionId) adapters.releaseDesktopHolder(context.activeSessionId)
-        const target: DesktopTarget = { kind: 'new' }
+      beginNewAcquire: assign(({ context, event }) => {
+        const cancelPending = event.type === 'NEW_SESSION' && Boolean(event.cancelPending)
+        if (context.activeSessionId) {
+          adapters.beforeReleaseDesktop?.(context.activeSessionId, cancelPending)
+          adapters.releaseDesktopHolder(context.activeSessionId)
+        }
+        const target: DesktopTarget = { kind: 'new', ...(cancelPending ? { cancelPending: true } : {}) }
         adapters.onBeforeAcquire?.(target)
         return {
           inflightTarget: target,
@@ -127,13 +143,23 @@ export function createDesktopLifecycleMachine(adapters: DesktopLifecycleAdapters
       }),
       queueSwitchTarget: assign(({ event }) =>
         event.type === 'SWITCH_SESSION'
-          ? { queuedTarget: { kind: 'resume', sessionId: event.sessionId }, pendingPushHistory: true }
+          ? {
+              queuedTarget: {
+                kind: 'resume',
+                sessionId: event.sessionId,
+                ...(event.cancelPending ? { cancelPending: true } : {}),
+              },
+              pendingPushHistory: true,
+            }
           : {}
       ),
-      queueNewTarget: assign({
-        queuedTarget: { kind: 'new' },
+      queueNewTarget: assign(({ event }) => ({
+        queuedTarget: {
+          kind: 'new',
+          ...(event.type === 'NEW_SESSION' && event.cancelPending ? { cancelPending: true } : {}),
+        },
         pendingPushHistory: true,
-      }),
+      })),
       markPendingPush: assign({ pendingPushHistory: true }),
       markPushed: assign(({ event }) => (event.type === 'MARK_PUSHED' ? { lastPushedSessionId: event.sessionId } : {})),
       pushCurrentIfUnpushed: assign(({ context }) => {
@@ -143,10 +169,11 @@ export function createDesktopLifecycleMachine(adapters: DesktopLifecycleAdapters
       }),
       promoteQueuedAfterDiscard: assign(({ context, event }) => {
         const out = 'output' in event ? (event.output as DesktopAcquireResult) : null
+        const nextTarget = context.queuedTarget
         if (out) {
+          adapters.beforeReleaseDesktop?.(out.sessionId, Boolean(nextTarget?.cancelPending))
           adapters.releaseDesktopHolder(out.sessionId)
         }
-        const nextTarget = context.queuedTarget
         if (nextTarget) adapters.onBeforeAcquire?.(nextTarget)
         return {
           inflightTarget: nextTarget,

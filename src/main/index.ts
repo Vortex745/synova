@@ -16,6 +16,8 @@ import { registerMemoryIpc } from './memory/ipc.ts'
 import { registerModelsIpc } from './models/ipc.ts'
 import { syncConfiguredPiModels } from './models/service.ts'
 import { registerSkillsIpc } from './skills/ipc.ts'
+import { createModelProxy, type ModelProxy } from './secrets/model-proxy.ts'
+import { VAULT_DIR_NAME, bindVault, createSecretVault, migrateLegacySecretsToVault } from './secrets/vault.ts'
 import { createAppTray, type AppTrayHandle } from './tray.ts'
 import { ensurePiProviderSeed } from './rag/pi-seed.ts'
 import { parsePdf } from './rag/pymupdf.ts'
@@ -44,6 +46,7 @@ let mainWin: BrowserWindow | null = null
 let chatIpc: ReturnType<typeof registerChatIpc> | null = null
 let imRuntime: ImRuntimeHandle | null = null
 let automationsRuntime: AutomationsRuntimeHandle | null = null
+let modelProxy: ModelProxy | null = null
 let appTray: AppTrayHandle | null = null
 let imTraySummary = { enabled: false, connectedCount: 0 }
 let activeAutomationCount = 0
@@ -140,14 +143,23 @@ function createWindow(): void {
 
 void app
   .whenReady()
-  .then(() => {
+  .then(async () => {
     const db = openDb()
     const userData = app.getPath('userData')
     const agentDir = join(userData, 'pi-agent')
-    // pi 只在 createAgentSession 时读 models.json，而 registerChatIpc 注册即建 Router：
-    // seed 必须先于它落盘，否则 real 是唯一模式时首启会拿着空 provider 起会话
+    const vault = createSecretVault(join(userData, VAULT_DIR_NAME))
+    bindVault(db, vault)
+    const migration = migrateLegacySecretsToVault(db, agentDir, vault)
+    if (migration.migratedKeys.length > 0 || migration.removedFiles.length > 0) {
+      mainLog.info('migrated legacy secrets to vault', {
+        keyCount: migration.migratedKeys.length,
+        removedFileCount: migration.removedFiles.length,
+      })
+    }
     ensurePiProviderSeed(db, agentDir)
     syncConfiguredPiModels(db, agentDir)
+    modelProxy = createModelProxy()
+    await modelProxy.start()
     const ragWorkRoot = join(userData, 'rag-work')
     const ragService = createRagService({
       db,
@@ -167,6 +179,8 @@ void app
         onUserMessage: () => memoryIpc?.cancelIdle(),
       },
       {
+        vault,
+        modelProxy,
         enqueuePdfImport: (filePath, sessionId) => ragService.enqueueTemporaryPdf(filePath, sessionId),
         onSessionDeletedFinalized: (sessionId) => {
           ragService.removeTemporaryDocsBySession(sessionId)
@@ -190,6 +204,7 @@ void app
     memoryIpc = registerMemoryIpc({ getWindow: () => mainWin })
     registerMcpIpc({
       agentDir,
+      vault,
       getRuntimeStatus: chatIpc.getMcpRuntimeStatus,
       onMcpUpdated: chatIpc.notifyMcpUpdated,
     })
@@ -278,13 +293,25 @@ void app
   })
   .catch((err) => mainLog.error('app startup failed:', err))
 
-app.on('before-quit', () => {
+let quitCleanupStarted = false
+let quitCleanupDone = false
+app.on('before-quit', (event) => {
   isQuitting = true
   chatIpc?.flushPendingDeletes()
   automationsRuntime?.dispose()
   void imRuntime?.stopAll().catch(() => {})
-  chatIpc?.sessionHub.disposeAll()
-  appTray?.destroy()
+  if (quitCleanupDone) return
+  event.preventDefault()
+  if (quitCleanupStarted) return
+  quitCleanupStarted = true
+  void (async () => {
+    await chatIpc?.shutdownTasks().catch((err) => mainLog.error('shutdown tasks failed:', err))
+    await modelProxy?.close().catch((err) => mainLog.error('model proxy close failed:', err))
+    chatIpc?.sessionHub.disposeAll()
+    appTray?.destroy()
+    quitCleanupDone = true
+    app.quit()
+  })()
 })
 
 app.on('window-all-closed', () => {

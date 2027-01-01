@@ -1,5 +1,6 @@
 import { loadSubagentDetail } from '../tasks/subagent-detail.ts'
 import { existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
+import { monitorEventLoopDelay } from 'node:perf_hooks'
 import { basename, dirname, join, resolve } from 'node:path'
 import * as electron from 'electron'
 import type { BrowserWindow, FileFilter, OpenDialogOptions } from 'electron'
@@ -8,6 +9,7 @@ import { SessionManager } from '@earendil-works/pi-coding-agent'
 import { createActor, waitFor, type ActorRefFrom } from 'xstate'
 import {
   CHAT_APPROVAL_EVENT_CHANNEL,
+  CHAT_CANCEL_TASK_CHANNEL,
   CHAT_CHECKPOINT_CHANNEL,
   CHAT_CHUNK_CHANNEL,
   CHAT_COMPACTION_CHANNEL,
@@ -47,6 +49,7 @@ import {
   DEFAULT_CHAT_INPUT_CAPABILITIES,
   type AgentMode,
   type ChatApprovalRequestEvent,
+  type ChatCancelTaskResponse,
   type ChatCheckpointEvent,
   type ChatChunkEvent,
   type ChatCompactionEvent,
@@ -68,6 +71,7 @@ import {
   type ChatSetThinkingTierResponse,
   type ChatSetUiEnabledResponse,
   type ChatStatusResponse,
+  type ChatSwitchSessionResponse,
   type ChatStreamEvent,
   type ChatTaskActivityEvent,
   type ChatTaskEvent,
@@ -87,6 +91,7 @@ import {
   getSandboxModeSetting,
   getSendShortcutSetting,
   getSetting,
+  getSkillsEnabledMap,
   getSystemPromptSetting,
   getThinkingTierSetting,
   getUiBlocksEnabledSetting,
@@ -108,12 +113,28 @@ import {
   promoteAutomationSessionsBySessionId,
 } from '../automations/store.ts'
 import { createApprovalBroker, type ApprovalBroker } from '../sandbox/approval-broker.ts'
-import { getRagRuntimeFromSettings } from '../models/service.ts'
+import { buildInMemoryModelProvider, getModelSlotConfig, getRagRuntimeFromSettings } from '../models/service.ts'
+import type { ModelProxy } from '../secrets/model-proxy.ts'
+import type { SecretVault } from '../secrets/vault.ts'
 
 const { app, ipcMain } = electron
 const chatLog = createLogger('chat')
-import { listTasks, recoverInterruptedTasks } from '../tasks/store.ts'
-import { createTaskDispatcher, type TaskDispatcher } from '../tasks/dispatcher.ts'
+import {
+  listSessionTasks,
+  listSessionTasksForHistory,
+  listTasks,
+  recoverInterruptedTasks,
+  taskRowToSnapshot,
+} from '../tasks/store.ts'
+import {
+  createTaskDispatcher,
+  DEFAULT_IM_APPROVAL_TIMEOUT_MS,
+  type TaskDispatcher,
+  type TaskWorkerRunner,
+} from '../tasks/dispatcher.ts'
+import { createAdaptiveConcurrencyController } from '../tasks/concurrency.ts'
+import { createWorkerHost, type WorkerHost } from '../tasks/worker-host.ts'
+import { runWorker as runInProcessWorker } from '../tasks/worker.ts'
 import {
   classifyLocalFilePath,
   createImageStageStore,
@@ -142,7 +163,9 @@ import {
 import { pruneTranscriptFromIndex } from '../memory/fts-index.ts'
 import { removeMemoryMetaOffset, removeMemoryMetaOffsetSync } from '../memory/consolidator.ts'
 import {
+  chatCancelTaskRequestSchema,
   chatDeleteSessionRequestSchema,
+  chatNewSessionRequestSchema,
   chatPickAttachmentRequestSchema,
   chatReadTextFileRequestSchema,
   chatResolveApprovalRequestSchema,
@@ -322,9 +345,13 @@ export interface ChatMemoryHooks {
 }
 
 export interface ChatIpcExtras {
+  vault?: SecretVault
+  modelProxy?: ModelProxy
   enqueuePdfImport?: (filePath: string, sessionId?: string) => string
   onSessionDeletedFinalized?: (sessionId: string) => void
   getImApprovalTimeoutMs?: () => number
+  /** 测试注入同进程执行器；缺省（生产）使用 utilityProcess 隔离 WorkerHost */
+  taskWorkerRunner?: TaskWorkerRunner
 }
 
 type DeleteUndoActorRef = ActorRefFrom<ReturnType<typeof createDeleteUndoMachine>>
@@ -354,6 +381,8 @@ export function registerChatIpc(
   sessionHub: SessionHub
   approvalBroker: ApprovalBroker
   dispatcher: TaskDispatcher
+  shutdownTasks: () => Promise<void>
+  activeWorkerProcessCount: () => number
   agentDir: string
   db: ReturnType<typeof openDb>
 } {
@@ -375,6 +404,8 @@ export function registerChatIpc(
   let routerSystemPrompt = getSystemPromptSetting(db)
   // agentDir 与会话文件同目录（userData/pi-agent），不写用户 ~/.pi
   const agentDir = join(app.getPath('userData'), 'pi-agent')
+  const workspaceRoot = join(app.getPath('userData'), 'workspace')
+  mkdirSync(workspaceRoot, { recursive: true })
   const pendingDeleteDir = join(agentDir, PENDING_DELETE_DIR_NAME)
   const pendingDeletes = new Map<string, PendingDeleteEntry>()
 
@@ -443,8 +474,11 @@ export function registerChatIpc(
     pendingNotices.push(event)
   }
 
+  const isBench = process.env.SYNOVA_BENCH === '1'
+  const benchTaskEventTimes: Array<{ taskId: string; status: string; t: number }> = []
   // 任务落账由 dispatcher 直写 tasks 表（单一写者）；壳层只缓冲/推渲染层，就绪前入缓冲等 flush 补发
   const onTaskEvent = (event: ChatTaskEvent): void => {
+    if (isBench) benchTaskEventTimes.push({ taskId: event.taskId, status: event.status, t: Date.now() })
     if (rendererLoaded) {
       sendToWindow(getWindow, CHAT_TASK_EVENT_CHANNEL, event)
       return
@@ -516,28 +550,7 @@ export function registerChatIpc(
 
   const approvalBroker = createApprovalBroker(onApprovalEvent)
 
-  // 任务派发器：dispatch_task 工具的落点，按来源 sessionId 定向回注避免跨会话串台
-  const dispatcher = createTaskDispatcher({
-    db,
-    workspaceRoot: join(app.getPath('userData'), 'workspace'),
-    agentDir,
-    workerMode: agentMode,
-    workerModel: getSetting(db, WORKER_MODEL_KEY),
-    getWorkerModel: () => getSetting(db, WORKER_MODEL_KEY),
-    workerStreamDelayMs: Number(process.env.SUPER_AGENT_WORKER_DELAY ?? process.env.SUPER_AGENT_FAKE_DELAY ?? 0),
-    resolveSkills: (taskDir) => loadWorkerEffectiveSkills(db, taskDir, agentDir, resolveGlobalSkillsDir()),
-    getSandboxMode: () => getSandboxModeSetting(db),
-    requestApproval: approvalBroker.requestApproval,
-    getImApprovalTimeoutMs: extras.getImApprovalTimeoutMs,
-    resolveRouter: (sessionId) => sessionHub.resolveRouterForSession(sessionId),
-    onTaskEvent,
-    onNotice,
-    getDesktopSessionId: () => sessionHub.getDesktopRouter()?.getSessionId(),
-    onActivity: onTaskActivity,
-    onSubagentStep: (event) => {
-      if (rendererLoaded) sendToWindow(getWindow, CHAT_SUBAGENT_STEP_CHANNEL, event)
-    },
-  })
+  let dispatcher: TaskDispatcher
 
   // 多会话无头内核：统一托管桌面当前会话与 IM 独立会话（同一 .jsonl 单实例复用、并发上限 + 空闲 LRU）
   const sessionHub = createSessionHub({
@@ -557,25 +570,40 @@ export function registerChatIpc(
       // 假模型流间隔（毫秒）：离线验收需要可观测的流式窗口（停流断言），产品路径恒 0
       fakeStreamDelayMs: Number(process.env.SUPER_AGENT_FAKE_DELAY ?? 0),
       agentDir,
+      vaultDir: extras.vault?.dir,
+      mcpVault: extras.vault,
       sessionCwd: app.getPath('userData'),
-      cwd: cwd ?? app.getPath('userData'),
+      cwd: cwd ?? workspaceRoot,
       sessionDir: agentDir,
       newSession,
       resumeSessionId: sessionId,
       realModelId: getSetting(db, ROUTER_MODEL_KEY),
+      ...(agentMode === 'real'
+        ? { realModelConfig: buildInMemoryModelProvider(getModelSlotConfig(db, 'chat', agentDir)) }
+        : {}),
       thinkingLevel: SDK_LEVEL_BY_TIER[getThinkingTierSetting(db)],
       uiBlocksEnabled,
       customSystemPrompt: getSystemPromptSetting(db),
       resolveSkills: () => loadEnabledUserSkills(db, agentDir, resolveGlobalSkillsDir()),
       onDispatchTask: (input) =>
         dispatcher.handleDispatch({
-          ...input,
+          title: input.title,
+          prompt: input.prompt,
           sessionId: getBoundSessionId(),
-          source,
+          source: input.source ?? source,
+          ...(input.dependsOn ? { dependsOn: input.dependsOn } : {}),
+          ...(input.exclusive ? { exclusive: true } : {}),
         }),
-      onInterruptTask: (taskId) => dispatcher.interrupt(taskId),
-      onResumeTask: (taskId) => dispatcher.resume(taskId, { source }),
-      onTaskStatus: (taskId) => listTasks(db, taskId),
+      onInterruptTask: (taskId) => dispatcher.interrupt(taskId, getBoundSessionId()),
+      onResumeTask: (taskId, toolSource) =>
+        dispatcher.resume(taskId, {
+          source: toolSource ?? source,
+          ...(getBoundSessionId() ? { sessionId: getBoundSessionId() } : {}),
+        }),
+      onTaskStatus: (taskId) => {
+        const sid = getBoundSessionId()
+        return sid ? listSessionTasks(db, sid, taskId) : listTasks(db, taskId)
+      },
       onSearchKnowledge: (query, docId) => {
         const runtime = getRagRuntimeFromSettings(db, agentDir)
         const activeSessionId = getBoundSessionId()
@@ -601,22 +629,91 @@ export function registerChatIpc(
     }),
   })
 
+  const benchInProcess = isBench && process.env.SYNOVA_BENCH_IN_PROCESS === '1'
+  const useInProcessRunner = Boolean(extras.taskWorkerRunner) || benchInProcess
+  const workerHost: WorkerHost | null = useInProcessRunner
+    ? null
+    : createWorkerHost({
+        vaultDir: extras.vault?.dir,
+        modelProxy: extras.modelProxy,
+        getWorkerModelConfig: () => buildInMemoryModelProvider(getModelSlotConfig(db, 'worker', agentDir)),
+        getSandboxMode: () => getSandboxModeSetting(db),
+        requestApproval: approvalBroker.requestApproval,
+        getImApprovalTimeoutMs: () => extras.getImApprovalTimeoutMs?.() ?? DEFAULT_IM_APPROVAL_TIMEOUT_MS,
+        getSkillsEnabledMap: () => getSkillsEnabledMap(db),
+      })
+  let shutdownTasksPromise: Promise<void> | null = null
+  const shutdownTasks = (): Promise<void> => {
+    if (shutdownTasksPromise) return shutdownTasksPromise
+    shutdownTasksPromise = (async () => {
+      dispatcher.stopAccepting()
+      await dispatcher.shutdown()
+      if (workerHost) await workerHost.shutdown()
+    })()
+    return shutdownTasksPromise
+  }
+
+  dispatcher = createTaskDispatcher({
+    db,
+    workspaceRoot,
+    agentDir,
+    vaultDir: extras.vault?.dir,
+    workerMode: agentMode,
+    workerModel: getSetting(db, WORKER_MODEL_KEY),
+    getWorkerModel: () => getSetting(db, WORKER_MODEL_KEY),
+    workerStreamDelayMs: Number(process.env.SUPER_AGENT_WORKER_DELAY ?? process.env.SUPER_AGENT_FAKE_DELAY ?? 0),
+    runWorker: extras.taskWorkerRunner ?? (benchInProcess ? runInProcessWorker : workerHost!.runWorker),
+    ...(useInProcessRunner
+      ? {
+          resolveSkills: (taskDir: string) =>
+            loadWorkerEffectiveSkills(db, taskDir, agentDir, resolveGlobalSkillsDir()),
+        }
+      : {}),
+    ...(isBench && process.env.SYNOVA_BENCH_MAX_CONCURRENT
+      ? { maxConcurrent: Math.max(1, Number(process.env.SYNOVA_BENCH_MAX_CONCURRENT)) }
+      : { concurrencyController: createAdaptiveConcurrencyController() }),
+    ...(isBench && process.env.SYNOVA_BENCH_EXTRA_QUEUE !== undefined
+      ? { extraQueueCapacity: Math.max(0, Number(process.env.SYNOVA_BENCH_EXTRA_QUEUE)) }
+      : {}),
+    ...(isBench && process.env.SYNOVA_BENCH_WORKER_MAX_TURNS
+      ? { workerMaxTurns: Math.max(1, Number(process.env.SYNOVA_BENCH_WORKER_MAX_TURNS)) }
+      : {}),
+    getSandboxMode: () => getSandboxModeSetting(db),
+    requestApproval: approvalBroker.requestApproval,
+    getImApprovalTimeoutMs: extras.getImApprovalTimeoutMs,
+    abortApprovals: (taskId) => approvalBroker.abortTaskPending(taskId),
+    onTaskReport: (info) => sessionHub.notifyTaskReport(info),
+    onTaskEvent,
+    onNotice,
+    onActivity: onTaskActivity,
+    onSubagentStep: (event) => {
+      if (rendererLoaded) sendToWindow(getWindow, CHAT_SUBAGENT_STEP_CHANNEL, event)
+    },
+  })
+
   // 启动恢复：Worker 不跨进程存活，重启时仍 running/queued 的任务（幽灵）标记 interrupted，
   // 磁盘存在会话 .jsonl 的同时标 resumable=true，事件随缓冲等渲染层就绪后补发
   recoverInterruptedTasks(db, onTaskEvent, {
     canResume: (row) => dispatcher.canResumeTask({ ...row, status: 'interrupted' }),
   })
 
+  const taskSnapshotsForSession = (sessionId: string) =>
+    listSessionTasksForHistory(db, sessionId, 20).map((row) => taskRowToSnapshot(row, dispatcher.canResumeTask(row)))
+
   const pushSessionHistory = (sessionId: string, router: Router, isEmptyNew: boolean): void => {
     sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, {
       sessionId,
       messages: [],
       reset: true,
+      tasks: taskSnapshotsForSession(sessionId),
     })
-    if (!isEmptyNew) {
+    const draft = sessionHub.consumeSessionDraft(sessionId)
+    if (!isEmptyNew || draft) {
       sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, {
         sessionId,
-        messages: attachUiBlocks(router.getHistory()),
+        messages: isEmptyNew ? [] : attachUiBlocks(router.getHistory()),
+        tasks: taskSnapshotsForSession(sessionId),
+        ...(draft ? { draft } : {}),
       })
     }
     sendToWindow(getWindow, CHAT_CONTEXT_CHANNEL, router.getContextStatus())
@@ -624,6 +721,9 @@ export function registerChatIpc(
   }
 
   const desktopLifecycleMachine = createDesktopLifecycleMachine({
+    beforeReleaseDesktop: (sessionId, cancelPending) => {
+      if (cancelPending) sessionHub.cancelDesktopPendingInputs(sessionId)
+    },
     onBeforeAcquire: (target: DesktopTarget) => {
       if (target.kind === 'default') return
       uiTracker.reset()
@@ -647,7 +747,6 @@ export function registerChatIpc(
       routerUiBlocksEnabled = uiBlocksEnabled
       routerSystemPrompt = customSystemPrompt
       routerConfigRevision = targetConfigRevision
-      dispatcher.attachRouter(router)
       return {
         sessionId: boundSessionId,
         didSwitch: target.kind === 'new' || target.kind === 'resume',
@@ -660,7 +759,6 @@ export function registerChatIpc(
     releaseDesktopHolder: (sessionId: string) => {
       const current = sessionHub.getDesktopRouter()
       if (current && current.getSessionId() === sessionId) {
-        dispatcher.attachRouter(null)
         sessionHub.releaseDesktopRouter(current)
       }
     },
@@ -823,11 +921,17 @@ export function registerChatIpc(
   )
 
   ipcMain.handle(CHAT_SEND_CHANNEL, async (_event, request: unknown): Promise<ChatSendResponse> => {
-    const { text, skillIds, attachments, imageIds, textFiles } = parseIpcRequest(
+    const { text, skillIds, attachments, imageIds, textFiles, clientMessageId, targetSessionId } = parseIpcRequest(
       chatSendRequestSchema,
       CHAT_SEND_CHANNEL,
       request
     )
+    if (targetSessionId) {
+      const currentId = sessionHub.getDesktopRouter()?.getSessionId() ?? getSetting(db, CHAT_CURRENT_SESSION_KEY)
+      if (currentId && currentId !== targetSessionId) {
+        throw new Error('会话已切换，消息未发送')
+      }
+    }
     let router = await getRouter()
     if (
       router.isIdle() &&
@@ -861,8 +965,18 @@ export function registerChatIpc(
     if (attachments && attachments.length > 0) {
       promptText = formatAttachmentBlocks(attachments, promptText)
     }
+    if (targetSessionId && router.getSessionId() !== targetSessionId) {
+      throw new Error('会话已切换，消息未发送')
+    }
     memoryHooks.onUserMessage?.()
-    return { messageId: await router.send(promptText, images) }
+    const messageId = await router.send(promptText, images, {
+      source: 'desktop',
+      ...(clientMessageId ? { messageId: clientMessageId } : {}),
+    })
+    return {
+      messageId,
+      ...(isBench ? { serverAckWall: Date.now() } : {}),
+    }
   })
 
   ipcMain.handle(CHAT_STATUS_CHANNEL, async (): Promise<ChatStatusResponse> => {
@@ -965,14 +1079,22 @@ export function registerChatIpc(
     }
   )
 
-  // 新会话：交由 desktopLifecycleMachine 串行/覆盖排队并推送空时间线
-  ipcMain.handle(CHAT_NEW_SESSION_CHANNEL, async (): Promise<void> => {
+  ipcMain.handle(CHAT_NEW_SESSION_CHANNEL, async (_event, request?: unknown): Promise<ChatSwitchSessionResponse> => {
+    const parsed = parseIpcRequest(chatNewSessionRequestSchema, CHAT_NEW_SESSION_CHANNEL, request)
+    const confirmCancelPending = parsed?.confirmCancelPending ?? false
     const prevId = desktopActor.getSnapshot().context.activeSessionId
-    desktopActor.send({ type: 'NEW_SESSION' })
+    if (prevId) {
+      const pendingCount = sessionHub.getPendingDesktopInputCount(prevId)
+      if (pendingCount > 0 && !confirmCancelPending) {
+        return { switched: false, pendingCount }
+      }
+    }
+    desktopActor.send({ type: 'NEW_SESSION', ...(confirmCancelPending ? { cancelPending: true } : {}) })
     const nextRouter = await waitForDesktopReady()
     if (nextRouter.getSessionId() !== prevId) {
       memoryHooks.onSessionBoundary?.()
     }
+    return { switched: true }
   })
 
   // 会话列表：SessionManager.list 读本地 jsonl 头（快），modified 降序；current 按 db 键比对，附带 IM 来源通道标记
@@ -1028,23 +1150,38 @@ export function registerChatIpc(
     return { id: sm.getSessionId(), title: cleanTitle }
   }
 
-  const switchToSession = async (id: string): Promise<void> => {
+  const switchToSession = async (id: string, options?: { cancelPending?: boolean }): Promise<void> => {
     if (!hasSession(id)) {
       throw new Error(`会话不存在：${id}`)
     }
     const prevId = desktopActor.getSnapshot().context.activeSessionId
-    desktopActor.send({ type: 'SWITCH_SESSION', sessionId: id })
+    desktopActor.send({
+      type: 'SWITCH_SESSION',
+      sessionId: id,
+      ...(options?.cancelPending ? { cancelPending: true } : {}),
+    })
     const nextRouter = await waitForDesktopReady()
     if (nextRouter.getSessionId() !== prevId) {
       memoryHooks.onSessionBoundary?.()
     }
   }
 
-  // 切换会话：dispose 前先 findById 校验（不存在的 id 不重建、不动现有 Router）；
-  // 串行化切换并按最新版本号跳过过期请求，reset 清屏与目标历史由同一个 switchedRouter 同步连续推出
-  ipcMain.handle(CHAT_SWITCH_SESSION_CHANNEL, async (_event, request: unknown): Promise<void> => {
-    const { id } = parseIpcRequest(chatSwitchSessionRequestSchema, CHAT_SWITCH_SESSION_CHANNEL, request)
-    await switchToSession(id)
+  ipcMain.handle(CHAT_SWITCH_SESSION_CHANNEL, async (_event, request: unknown): Promise<ChatSwitchSessionResponse> => {
+    const { id, confirmCancelPending } = parseIpcRequest(
+      chatSwitchSessionRequestSchema,
+      CHAT_SWITCH_SESSION_CHANNEL,
+      request
+    )
+    if (!hasSession(id)) throw new Error(`会话不存在：${id}`)
+    const activeId = desktopActor.getSnapshot().context.activeSessionId ?? sessionHub.getDesktopRouter()?.getSessionId()
+    if (activeId && activeId !== id) {
+      const pendingCount = sessionHub.getPendingDesktopInputCount(activeId)
+      if (pendingCount > 0 && !confirmCancelPending) {
+        return { switched: false, pendingCount }
+      }
+    }
+    await switchToSession(id, { cancelPending: confirmCancelPending === true })
+    return { switched: true }
   })
 
   // 删除会话（延迟真删 + 限时撤销）：
@@ -1065,6 +1202,12 @@ export function registerChatIpc(
     const { filePath, fileName } = resolveSafeSessionFile(agentDir, foundPath)
     const wasCurrent = id === getSetting(db, CHAT_CURRENT_SESSION_KEY)
     imageStageStore.clearSession(id)
+
+    const affectedTitles = listSessionTasks(db, id)
+      .filter((t) => t.status === 'queued' || t.status === 'running')
+      .map((t) => t.title)
+    approvalBroker.abortSessionPending(id)
+    await dispatcher.interruptSessionTasks(id)
 
     if (wasCurrent) {
       memoryHooks.onSessionDeleted?.()
@@ -1123,7 +1266,12 @@ export function registerChatIpc(
       actor.start()
     }
 
-    return { deleted: true, wasCurrent, undoMs }
+    return {
+      deleted: true,
+      wasCurrent,
+      undoMs,
+      ...(affectedTitles.length > 0 ? { affectedTasks: affectedTitles } : {}),
+    }
   })
 
   // 撤销删除：在撤销窗口期内将暂存 .jsonl 原子迁回 agentDir；
@@ -1186,6 +1334,7 @@ export function registerChatIpc(
     sendToWindow(getWindow, CHAT_HISTORY_CHANNEL, {
       sessionId,
       messages: attachUiBlocks(router.getHistory()),
+      tasks: taskSnapshotsForSession(sessionId),
     })
     sendToWindow(getWindow, CHAT_CONTEXT_CHANNEL, router.getContextStatus())
     sendToWindow(getWindow, CHAT_CHECKPOINT_CHANNEL, { checkpoint: null })
@@ -1193,7 +1342,6 @@ export function registerChatIpc(
     return result
   })
 
-  // 前端任务行一键续跑后台 Worker 任务
   ipcMain.handle(CHAT_SUBAGENT_DETAIL_CHANNEL, (_event, request: unknown) => {
     const { taskId, callId } = parseIpcRequest(chatSubagentDetailRequestSchema, CHAT_SUBAGENT_DETAIL_CHANNEL, request)
     return loadSubagentDetail({ agentDir, taskId, callId })
@@ -1201,9 +1349,143 @@ export function registerChatIpc(
 
   ipcMain.handle(CHAT_RESUME_TASK_CHANNEL, async (_event, request: unknown): Promise<ChatResumeTaskResponse> => {
     const { taskId } = parseIpcRequest(chatResumeTaskRequestSchema, CHAT_RESUME_TASK_CHANNEL, request)
-    await getRouter()
-    return dispatcher.resume(taskId)
+    const router = await getRouter()
+    return dispatcher.resume(taskId, { sessionId: router.getSessionId() })
   })
+
+  ipcMain.handle(CHAT_CANCEL_TASK_CHANNEL, async (_event, request: unknown): Promise<ChatCancelTaskResponse> => {
+    const { taskId } = parseIpcRequest(chatCancelTaskRequestSchema, CHAT_CANCEL_TASK_CHANNEL, request)
+    const router = await getRouter()
+    return dispatcher.interrupt(taskId, router.getSessionId())
+  })
+
+  if (isBench) {
+    const benchHandle = (op: string, fn: (payload: Record<string, unknown>) => unknown): void => {
+      ipcMain.handle(`synova:bench:${op}`, (_event, payload?: unknown) =>
+        fn((payload ?? {}) as Record<string, unknown>)
+      )
+    }
+    let loopHistogram: ReturnType<typeof monitorEventLoopDelay> | null = null
+    let memTimer: ReturnType<typeof setInterval> | null = null
+    let peakMem = { peakTotalMB: 0, peakWorkerMB: 0, peakWorkerCount: 0, samples: 0 }
+    const countTotalMainListeners = (): number =>
+      ipcMain.eventNames().reduce((sum, ev) => sum + ipcMain.listenerCount(ev), 0) +
+      process.eventNames().reduce((sum, ev) => sum + process.listenerCount(ev), 0)
+    const sampleMem = (): void => {
+      const metrics = app.getAppMetrics()
+      let totalKB = 0
+      let workerKB = 0
+      let workers = 0
+      for (const m of metrics) {
+        totalKB += m.memory.workingSetSize
+        if (m.name === 'Synova Worker') {
+          workerKB += m.memory.workingSetSize
+          workers += 1
+        }
+      }
+      peakMem.peakTotalMB = Math.max(peakMem.peakTotalMB, totalKB / 1024)
+      peakMem.peakWorkerMB = Math.max(peakMem.peakWorkerMB, workerKB / 1024)
+      peakMem.peakWorkerCount = Math.max(peakMem.peakWorkerCount, workers)
+      peakMem.samples += 1
+    }
+
+    benchHandle('context', () => ({ sessionId: getCurrentSessionId() }))
+    benchHandle('start-tasks', (p) => {
+      const count = Number(p.count ?? 0)
+      const prompt = typeof p.prompt === 'string' ? p.prompt : '写一个 bench-task.js'
+      const sessionId = typeof p.sessionId === 'string' ? p.sessionId : getCurrentSessionId()
+      const source = p.source === 'wechat' || p.source === 'qq' || p.source === 'automation' ? p.source : 'desktop'
+      const taskIds: string[] = []
+      const acceptedDurationsMs: number[] = []
+      const rejectedMessages: string[] = []
+      for (let i = 0; i < count; i += 1) {
+        const t0 = performance.now()
+        try {
+          const r = dispatcher.handleDispatch({
+            title: `基准任务 ${i}`,
+            prompt,
+            ...(sessionId ? { sessionId } : {}),
+            source,
+          })
+          acceptedDurationsMs.push(performance.now() - t0)
+          taskIds.push(r.taskId)
+        } catch (err) {
+          rejectedMessages.push(err instanceof Error ? err.message : String(err))
+        }
+      }
+      return {
+        taskIds,
+        accepted: taskIds.length,
+        rejected: rejectedMessages.length,
+        rejectedMessages,
+        acceptedDurationsMs,
+      }
+    })
+    benchHandle('tasks-snapshot', () => {
+      const all = listTasks(db)
+      const metrics = app.getAppMetrics()
+      return {
+        tasks: all.map((t) => ({
+          id: t.id,
+          title: t.title,
+          status: t.status,
+          created: t.created,
+          finished: t.finished,
+          turnsUsed: t.turnsUsed,
+          sessionId: t.sessionId,
+          report: t.report,
+          sessionFile: t.sessionFile,
+        })),
+        activeWorkerProcesses: workerHost ? workerHost.activeProcessCount() : 0,
+        workerMetricsCount: metrics.filter((m) => m.name === 'Synova Worker').length,
+        pendingApprovals: approvalBroker.listPending().length,
+        mainListeners: countTotalMainListeners(),
+      }
+    })
+    benchHandle('interrupt-tasks', async (p) => {
+      const sessionId = typeof p.sessionId === 'string' ? p.sessionId : undefined
+      const taskId = typeof p.taskId === 'string' ? p.taskId : undefined
+      if (taskId) return dispatcher.interrupt(taskId, sessionId)
+      if (sessionId) return { ok: true, count: await dispatcher.interruptSessionTasks(sessionId) }
+      return { ok: false }
+    })
+    benchHandle('reset-loop', () => {
+      loopHistogram?.disable()
+      loopHistogram = monitorEventLoopDelay({ resolution: 5 })
+      loopHistogram.enable()
+      return { ok: true }
+    })
+    benchHandle('stop-loop', () => {
+      if (!loopHistogram) return { p95Ms: 0, maxMs: 0, meanMs: 0 }
+      loopHistogram.disable()
+      const h = loopHistogram
+      loopHistogram = null
+      return {
+        p95Ms: h.percentile(95) / 1e6,
+        maxMs: h.max / 1e6,
+        meanMs: h.mean / 1e6,
+        count: h.count,
+      }
+    })
+    benchHandle('reset-memory', () => {
+      if (memTimer) clearInterval(memTimer)
+      peakMem = { peakTotalMB: 0, peakWorkerMB: 0, peakWorkerCount: 0, samples: 0 }
+      sampleMem()
+      memTimer = setInterval(sampleMem, 100)
+      return { ok: true }
+    })
+    benchHandle('stop-memory', () => {
+      if (memTimer) clearInterval(memTimer)
+      memTimer = null
+      sampleMem()
+      return peakMem
+    })
+    benchHandle('drain-task-events', () => benchTaskEventTimes.splice(0))
+    benchHandle('shutdown-workers', async () => {
+      await shutdownTasks()
+      return { ok: true }
+    })
+  }
 
   // 启动即建 Router（常驻，持久会话），未配置模型时提示事件先入缓冲，等窗口加载完成再补发
   void getRouter().catch((err) => chatLog.error('router init failed:', err))
@@ -1248,11 +1530,11 @@ export function registerChatIpc(
     sessionHub,
     approvalBroker,
     dispatcher,
+    shutdownTasks,
+    activeWorkerProcessCount: () => (workerHost ? workerHost.activeProcessCount() : 0),
     agentDir,
     db,
     flushToRenderer: (win: BrowserWindow) => {
-      // 幂等守卫：did-finish-load 可能多次触发（如页面重载），二次调用不重放 notice/task-event/history
-      if (rendererLoaded) return
       rendererLoaded = true
       for (const notice of pendingNotices.splice(0)) {
         if (!win.isDestroyed()) win.webContents.send(CHAT_NOTICE_CHANNEL, notice)
@@ -1266,8 +1548,6 @@ export function registerChatIpc(
       for (const event of pendingApprovalEvents.splice(0)) {
         if (!win.isDestroyed()) win.webContents.send(CHAT_APPROVAL_EVENT_CHANNEL, event)
       }
-      // 历史恢复：若仍在 acquiring 则置位 pendingPushHistory 由状态机在 ready 时统一推送；
-      // 否则直接补推一次并标记已推送
       if (desktopActor.getSnapshot().matches('acquiring')) {
         desktopActor.send({ type: 'FLUSH_RENDERER_READY' })
         return
@@ -1275,11 +1555,12 @@ export function registerChatIpc(
       void getRouter()
         .then((router) => {
           const sessionId = router.getSessionId()
-          if (win.isDestroyed() || desktopActor.getSnapshot().context.lastPushedSessionId === sessionId) return
+          if (win.isDestroyed()) return
           desktopActor.send({ type: 'MARK_PUSHED', sessionId })
           win.webContents.send(CHAT_HISTORY_CHANNEL, {
             sessionId,
             messages: attachUiBlocks(router.getHistory()),
+            tasks: taskSnapshotsForSession(sessionId),
           })
           win.webContents.send(CHAT_CONTEXT_CHANNEL, router.getContextStatus())
           win.webContents.send(CHAT_CHECKPOINT_CHANNEL, { checkpoint: router.getCheckpoint() })

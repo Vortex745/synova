@@ -12,7 +12,11 @@ import type {
   ImChannel,
 } from '../../shared/protocol.ts'
 import type { McpRuntimeStatus } from '../mcp/service.ts'
-import { createRouter, type Router, type RouterOptions } from './router.ts'
+import { createRouter, type PendingInputInfo, type Router, type RouterOptions } from './router.ts'
+import { TASK_REPORT_PREFIX } from './pi-shared.ts'
+import { createLogger } from '../logger.ts'
+
+const hubLog = createLogger('session-hub')
 
 export const DEFAULT_MAX_ACTIVE_IM_ROUTERS = 4
 export const DEFAULT_IM_IDLE_TTL_MS = 15 * 60 * 1000
@@ -118,8 +122,15 @@ export interface SessionHub {
     configRevision: number
     onSessionCreated?: (sessionId: string) => void
   }) => Promise<SessionReplyResult>
-  /** 按 sessionId 定位活跃 Router（供 TaskDispatcher 定向回注；未加载的 IM 会话按需恢复） */
+  /** 按 sessionId 定位活跃 Router（供已知 IM 定向回注；未加载的 IM 会话按需恢复） */
   resolveRouterForSession: (sessionId: string) => Promise<Router | null>
+  /** 桌面按来源会话暂存待转述任务，空闲且无排队用户输入时合并转述；IM 定向回注；无目标禁止向桌面兜底 */
+  notifyTaskReport: (info: { taskId: string; sessionId?: string; text: string }) => void
+  getPendingDesktopInputCount: (sessionId: string) => number
+  /** 仅移除该会话桌面来源的缓冲追问（保留其它来源与当前回答），原文按序写入内存草稿 */
+  cancelDesktopPendingInputs: (sessionId: string) => PendingInputInfo[]
+  /** 单次消费会话内存草稿 */
+  consumeSessionDraft: (sessionId: string) => string | undefined
   /** 订阅某会话的异步助手回复（例如后台 Worker 完成后回注触发的转述回复） */
   subscribeSessionReplies: (sessionId: string, listener: SessionReplyListener) => () => void
   /** 停止并清理某会话（删除会话前调用） */
@@ -143,6 +154,9 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
   const creatingBySessionId = new Map<string, Promise<ManagedSession>>()
   const sessionReplyListeners = new Map<string, Set<SessionReplyListener>>()
   const knownImChannels = new Map<string, ImChannel>()
+  const pendingDesktopReports = new Map<string, Map<string, string>>()
+  const reportFlushScheduled = new Set<string>()
+  const desktopDrafts = new Map<string, string>()
   let desktopSessionId: string | null = null
   let desktopCreationPromise: Promise<Router> | null = null
 
@@ -218,7 +232,98 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     }
   }
 
+  function isImOriginSession(sessionId: string, entry: ManagedSession | undefined): boolean {
+    if (knownImChannels.has(sessionId)) return true
+    return entry?.source === 'wechat' || entry?.source === 'qq'
+  }
+
+  function scheduleReportFlush(sessionId: string): void {
+    if (reportFlushScheduled.has(sessionId)) return
+    reportFlushScheduled.add(sessionId)
+    setImmediate(() => {
+      reportFlushScheduled.delete(sessionId)
+      flushDesktopReports(sessionId)
+    })
+  }
+
+  function flushDesktopReports(sessionId: string): void {
+    const map = pendingDesktopReports.get(sessionId)
+    if (!map || map.size === 0) return
+    const entry = sessions.get(sessionId)
+    if (!entry || desktopSessionId !== sessionId || !entry.holders.has('desktop')) {
+      pendingDesktopReports.delete(sessionId)
+      return
+    }
+    if (!entry.router.isIdle()) return
+    const texts = [...map.values()]
+    pendingDesktopReports.delete(sessionId)
+    const body = texts
+      .map((t) => (t.startsWith(TASK_REPORT_PREFIX) ? t.slice(TASK_REPORT_PREFIX.length).trim() : t.trim()))
+      .join('\n')
+    const combined = `${TASK_REPORT_PREFIX} ${body}`
+    void entry.router.send(combined, undefined, { source: 'desktop' }).catch((err: unknown) => {
+      hubLog.warn('desktop task report summary send failed:', err)
+    })
+  }
+
+  function notifyTaskReport(info: { taskId: string; sessionId?: string; text: string }): void {
+    const sessionId = info.sessionId
+    if (!sessionId) return
+    const entry = sessions.get(sessionId)
+    if (isImOriginSession(sessionId, entry)) {
+      void resolveRouterForSession(sessionId)
+        .then((target) => (target ? target.send(info.text) : undefined))
+        .catch((err: unknown) => {
+          hubLog.warn('IM task report targeted injection failed:', err)
+        })
+      return
+    }
+    if (!entry || !entry.holders.has('desktop') || desktopSessionId !== sessionId) return
+    let map = pendingDesktopReports.get(sessionId)
+    if (!map) {
+      map = new Map()
+      pendingDesktopReports.set(sessionId, map)
+    }
+    map.set(info.taskId, info.text)
+    scheduleReportFlush(sessionId)
+  }
+
+  function getPendingDesktopInputCount(sessionId: string): number {
+    return sessions.get(sessionId)?.router.getPendingInputs({ source: 'desktop' }).length ?? 0
+  }
+
+  function cancelDesktopPendingInputs(sessionId: string): PendingInputInfo[] {
+    const entry = sessions.get(sessionId)
+    if (!entry) return []
+    const cancelled = entry.router.cancelPendingInputs({ source: 'desktop' })
+    if (cancelled.length === 0) return cancelled
+    for (const item of cancelled) {
+      entry.earlyTurns.delete(item.id)
+      const pendingTurn = entry.pendingTurns.get(item.id)
+      if (pendingTurn) {
+        entry.pendingTurns.delete(item.id)
+        pendingTurn.resolve({
+          sessionId,
+          messageId: item.id,
+          text: pendingTurn.chunks.join(''),
+          stopReason: 'aborted',
+        })
+      }
+    }
+    const joined = cancelled.map((item) => item.text).join('\n\n')
+    const prevDraft = desktopDrafts.get(sessionId)
+    desktopDrafts.set(sessionId, prevDraft ? `${prevDraft}\n\n${joined}` : joined)
+    return cancelled
+  }
+
+  function consumeSessionDraft(sessionId: string): string | undefined {
+    const draft = desktopDrafts.get(sessionId)
+    if (draft !== undefined) desktopDrafts.delete(sessionId)
+    return draft
+  }
+
   function releaseHolder(entry: ManagedSession, holder: SessionHolder): void {
+    if (holder === 'desktop') pendingDesktopReports.delete(entry.sessionId)
     entry.holders.delete(holder)
     if (entry.holders.size === 0 && entry.pendingTurns.size === 0 && entry.awaitingSendIds === 0) {
       if (sessions.get(entry.sessionId) === entry) {
@@ -309,7 +414,10 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
         if (isCurrentDesktop()) options.desktopCallbacks.onCheckpoint(event)
       },
       onTurnSettled: () => {
-        if (entryRef) entryRef.lastActiveAt = now()
+        if (entryRef) {
+          entryRef.lastActiveAt = now()
+          scheduleReportFlush(entryRef.sessionId)
+        }
         options.onTurnSettled?.()
       },
     }
@@ -520,6 +628,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
   function collectRouterTurn(
     entry: ManagedSession,
     text: string,
+    source: ApprovalSource,
     images?: ImageContent[]
   ): Promise<SessionReplyResult> {
     entry.lastActiveAt = now()
@@ -527,7 +636,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     return new Promise<SessionReplyResult>((resolve, reject) => {
       const collector: PendingTurnCollector = { chunks: [], resolve }
       entry.router
-        .send(text, images)
+        .send(text, images, { source })
         .then((id) => {
           entry.awaitingSendIds = Math.max(0, entry.awaitingSendIds - 1)
           const early = entry.earlyTurns.get(id)
@@ -569,7 +678,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     })
     const entry = sessions.get(sessionId)
     if (!entry) throw new Error(`会话不可用：${sessionId}`)
-    return collectRouterTurn(entry, params.text, params.images)
+    return collectRouterTurn(entry, params.text, params.channel, params.images)
   }
 
   async function runAutomationTurn(params: {
@@ -618,7 +727,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
 
     try {
       params.onSessionCreated?.(entry.sessionId)
-      return await collectRouterTurn(entry, params.prompt)
+      return await collectRouterTurn(entry, params.prompt, 'automation')
     } finally {
       releaseHolder(entry, 'automation')
     }
@@ -656,6 +765,8 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
   }
 
   async function disposeSession(sessionId: string): Promise<void> {
+    pendingDesktopReports.delete(sessionId)
+    desktopDrafts.delete(sessionId)
     const entry = sessions.get(sessionId)
     if (!entry) return
     sessions.delete(sessionId)
@@ -683,6 +794,9 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
 
   function disposeAll(): void {
     clearInterval(sweepTimer)
+    pendingDesktopReports.clear()
+    reportFlushScheduled.clear()
+    desktopDrafts.clear()
     desktopSessionId = null
     for (const entry of sessions.values()) {
       entry.router.dispose()
@@ -700,6 +814,10 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     sendImMessage,
     runAutomationTurn,
     resolveRouterForSession,
+    notifyTaskReport,
+    getPendingDesktopInputCount,
+    cancelDesktopPendingInputs,
+    consumeSessionDraft,
     subscribeSessionReplies,
     disposeSession,
     evictIdleImSessions,

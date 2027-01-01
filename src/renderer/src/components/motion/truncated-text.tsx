@@ -89,17 +89,13 @@ export function TruncatedText({
     setDisplay(next)
   }, [mode, lines, canSlice, raw])
 
-  const setNode = useCallback(
-    (node: HTMLElement | null) => {
-      nodeRef.current = node
-      setNodeEl(node)
-      if (node) {
-        setInInteractive(node.closest('button,a,[role="button"],[role="tab"]') !== null)
-        measure()
-      }
-    },
-    [measure]
-  )
+  const setNode = useCallback((node: HTMLElement | null) => {
+    nodeRef.current = node
+    setNodeEl(node)
+    if (node) {
+      setInInteractive(node.closest('button,a,[role="button"],[role="tab"]') !== null)
+    }
+  }, [])
 
   useLayoutEffect(() => {
     measure()
@@ -108,10 +104,18 @@ export function TruncatedText({
   useEffect(() => {
     const el = nodeRef.current
     if (!el) return
+    let cancelled = false
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
     observer?.observe(el)
-    void document.fonts?.ready.then(measure)
-    return () => observer?.disconnect()
+    if (document.fonts && document.fonts.status !== 'loaded') {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) measure()
+      })
+    }
+    return () => {
+      cancelled = true
+      observer?.disconnect()
+    }
   }, [measure, nodeEl])
 
   const resolvedLang = lang ?? (text ? (hasHan(text) ? 'zh-CN' : 'en') : undefined)

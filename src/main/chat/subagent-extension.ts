@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { writeFileIfAbsentAtomic } from '../fs-atomic.ts'
 
 // pi-subagents 扩展的接入辅助（spec: docs/spec/pi-subagents-adoption.md FR-1，双轨不改现有行为）：
 // 环境守卫 + config 幂等种子 + 包入口解析，供 Router 创建时经 loadAppExtensions 的接缝注入
@@ -19,9 +19,7 @@ const SUBAGENT_CONFIG = JSON.stringify({
 export function ensureSubagentConfig(agentDir: string): void {
   const configDir = join(agentDir, 'extensions', 'subagent')
   const configFile = join(configDir, 'config.json')
-  if (existsSync(configFile)) return
-  mkdirSync(configDir, { recursive: true })
-  writeFileSync(configFile, SUBAGENT_CONFIG, 'utf8')
+  writeFileIfAbsentAtomic(configFile, SUBAGENT_CONFIG)
 }
 
 // 解析 pi-subagents 扩展入口（发布版预打包 JS，exports "." 直指 bundle/index.js，无需 jiti）。

@@ -24,7 +24,7 @@ import type {
   SkillsListResponse,
 } from '../../shared/protocol.ts'
 import type { AppDb } from '../db/client.ts'
-import { getSkillsEnabledMap, setSkillsEnabledMap } from '../db.ts'
+import { getSkillsEnabledMap, setSkillsEnabledMap } from '../db/skills-enabled.ts'
 import { ensureWorkerSkills } from '../tasks/worker.ts'
 
 export const WORKER_BUILTIN_SKILLS = new Set(['file-edit', 'command-run'])
@@ -467,9 +467,8 @@ function planFolderCopy(sourcePath: string): { skillMdPath: string; files: Plann
   return { skillMdPath, files }
 }
 
-function collectEnabledUserSkillPaths(db: AppDb, agentDir: string, globalDir?: string): string[] {
+function collectEnabledUserSkillPaths(map: Record<string, boolean>, agentDir: string, globalDir?: string): string[] {
   const discovered = discoverAll(agentDir, globalDir)
-  const map = getSkillsEnabledMap(db)
   return discovered.entries
     .filter((entry) => !WORKER_BUILTIN_SKILLS.has(entry.name) && isEnabledByMap(map, entry.source, entry.name))
     .map((entry) => entry.filePath)
@@ -721,7 +720,7 @@ export function expandExplicitSkills(
 }
 
 export function loadEnabledUserSkills(db: AppDb, agentDir: string, globalDir?: string): LoadSkillsResult {
-  const skillPaths = collectEnabledUserSkillPaths(db, agentDir, globalDir)
+  const skillPaths = collectEnabledUserSkillPaths(getSkillsEnabledMap(db), agentDir, globalDir)
   if (skillPaths.length === 0) return { skills: [], diagnostics: [] }
   return loadSkills({
     cwd: agentDir,
@@ -737,12 +736,22 @@ export function loadWorkerEffectiveSkills(
   agentDir: string,
   globalDir?: string
 ): LoadSkillsResult {
+  return loadWorkerEffectiveSkillsWithMap(getSkillsEnabledMap(db), taskDir, agentDir, globalDir)
+}
+
+/** 纯 map 版本的技能扫描与加载：不读 SQLite，供隔离 Worker 子进程在本地执行扫描 */
+export function loadWorkerEffectiveSkillsWithMap(
+  map: Record<string, boolean>,
+  taskDir: string,
+  agentDir: string,
+  globalDir?: string
+): LoadSkillsResult {
   ensureWorkerSkills(agentDir)
   const importedDir = resolveImportedSkillsDir(agentDir)
   const builtinPaths = Array.from(WORKER_BUILTIN_SKILLS)
     .map((name) => join(importedDir, name, 'SKILL.md'))
     .filter((filePath) => existsSync(filePath))
-  const userPaths = collectEnabledUserSkillPaths(db, agentDir, globalDir)
+  const userPaths = collectEnabledUserSkillPaths(map, agentDir, globalDir)
   const skillPaths = [...builtinPaths, ...userPaths]
   if (skillPaths.length === 0) return { skills: [], diagnostics: [] }
   return loadSkills({

@@ -14,6 +14,8 @@ export interface ApprovalRequestInput {
   summary: string
   commandOrPath: string
   reason: string
+  /** 工具原始参数：供主进程重算硬策略，不进审批事件 UI 载荷 */
+  input?: Record<string, unknown>
   signal?: AbortSignal
   sessionId?: string
   source?: ApprovalSource

@@ -1,5 +1,5 @@
 import { SubagentDetailDrawer } from '@/components/chat/subagent-detail'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Alert, AlertClose, AlertContent, AlertDescription, AlertIcon } from '@/components/motion/alert'
 import { AutomationsView } from '@/components/automations/automations-view'
 import { MessageScroller } from '@/components/agents/message-scroller'
@@ -116,7 +116,6 @@ export function App() {
       })
       .finally(() => {
         if (cancelled) return
-        // 页面重载时主进程 flushToRenderer 幂等跳过，短延迟后兜底放行首屏避免白屏
         fallbackTimer = window.setTimeout(() => setStatusReady(true), 150)
       })
     return () => {
@@ -140,7 +139,7 @@ export function App() {
     notifyContentGrew()
   }, [refs.length, lastRef, awaitingReply])
 
-  const groupPos = groupPositions(refs, useChatStore.getState().messagesById)
+  const groupPos = useMemo(() => groupPositions(refs, useChatStore.getState().messagesById), [refs])
   // 稳定引用：内联 ref 回调每次渲染都会被 React 以 null 重挂，会把线程容器打断
   const scrollerRef = useCallback((el: HTMLElement | null) => {
     timelineViewportRef.current = el

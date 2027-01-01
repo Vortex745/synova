@@ -1,11 +1,14 @@
 import { randomBytes } from 'node:crypto'
-import * as electron from 'electron'
 import { and, desc, eq, lt } from 'drizzle-orm'
 import type { AutomationPushTarget, ImChannel, ImConfigView, ImPairingView } from '../../shared/protocol.ts'
 import type { AppDb } from '../db/client.ts'
 import { IM_CONFIG_KEY, IM_WECHAT_STORAGE_KEY, getSetting, setSetting } from '../db.ts'
 import { imBindings, imDedup, imPairings } from '../db/schema.ts'
+import { decryptSecret, encryptSecret } from '../secrets/crypto.ts'
+import { VAULT_KEYS, getVault } from '../secrets/vault.ts'
 import type { ImBindingRow, StoredImConfig } from './types.ts'
+
+export { decryptSecret, encryptSecret }
 
 export const DEFAULT_IM_APPROVAL_TIMEOUT_SEC = 300
 export const DEFAULT_IM_RATE_LIMIT_PER_MINUTE = 20
@@ -14,51 +17,6 @@ export const DEFAULT_IM_DEDUP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 
 // 去掉易混淆字符（0/O/1/I），生成 6 位大写配对码
 const PAIRING_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
-
-function getSafeStorage(): typeof electron.safeStorage | undefined {
-  try {
-    const ss = electron.safeStorage
-    return ss && typeof ss.isEncryptionAvailable === 'function' ? ss : undefined
-  } catch {
-    return undefined
-  }
-}
-
-export function encryptSecret(plain: string): string {
-  if (!plain) return ''
-  const ss = getSafeStorage()
-  try {
-    if (ss && ss.isEncryptionAvailable()) {
-      return `enc:${ss.encryptString(plain).toString('base64')}`
-    }
-  } catch {
-    // 无桌面密钥环环境（测试/无头）回退明文前缀标记
-  }
-  return `plain:${Buffer.from(plain, 'utf8').toString('base64')}`
-}
-
-export function decryptSecret(stored: string | undefined): string {
-  if (!stored) return ''
-  if (stored.startsWith('enc:')) {
-    const ss = getSafeStorage()
-    try {
-      if (ss && ss.isEncryptionAvailable()) {
-        return ss.decryptString(Buffer.from(stored.slice(4), 'base64'))
-      }
-    } catch {
-      return ''
-    }
-    return ''
-  }
-  if (stored.startsWith('plain:')) {
-    try {
-      return Buffer.from(stored.slice(6), 'base64').toString('utf8')
-    } catch {
-      return ''
-    }
-  }
-  return stored
-}
 
 export function ensureImTables(db: AppDb): void {
   db.$client.exec(`CREATE TABLE IF NOT EXISTS im_bindings (
@@ -162,7 +120,12 @@ export function getImConfig(db: AppDb): StoredImConfig {
       qq: {
         enabled: typeof parsed.qq?.enabled === 'boolean' ? parsed.qq.enabled : defaults.qq.enabled,
         appId: typeof parsed.qq?.appId === 'string' ? parsed.qq.appId : '',
-        appSecretEnc: typeof parsed.qq?.appSecretEnc === 'string' ? parsed.qq.appSecretEnc : '',
+        appSecretEnc:
+          getVault(db).get(VAULT_KEYS.imQqAppSecret) !== undefined
+            ? encryptSecret(getVault(db).get(VAULT_KEYS.imQqAppSecret) ?? '')
+            : typeof parsed.qq?.appSecretEnc === 'string'
+              ? parsed.qq.appSecretEnc
+              : '',
       },
     }
   } catch {
@@ -171,7 +134,15 @@ export function getImConfig(db: AppDb): StoredImConfig {
 }
 
 export function saveImConfig(db: AppDb, config: StoredImConfig): void {
-  setSetting(db, IM_CONFIG_KEY, JSON.stringify(config))
+  const vault = getVault(db)
+  const plainSecret = decryptSecret(config.qq.appSecretEnc)
+  if (plainSecret) vault.set(VAULT_KEYS.imQqAppSecret, plainSecret)
+  else vault.delete(VAULT_KEYS.imQqAppSecret)
+  const scrubbed: StoredImConfig = {
+    ...config,
+    qq: { ...config.qq, appSecretEnc: '' },
+  }
+  setSetting(db, IM_CONFIG_KEY, JSON.stringify(scrubbed))
 }
 
 export function toImConfigView(config: StoredImConfig): ImConfigView {
@@ -489,6 +460,11 @@ export function resolvePairing(
 }
 
 export function loadEncryptedJsonBlob(db: AppDb, key = IM_WECHAT_STORAGE_KEY): Record<string, unknown> {
+  const vaultKey = key === IM_WECHAT_STORAGE_KEY ? VAULT_KEYS.imWechatStorage : key
+  const fromVault = getVault(db).getJson<unknown>(vaultKey)
+  if (fromVault && typeof fromVault === 'object' && !Array.isArray(fromVault)) {
+    return fromVault as Record<string, unknown>
+  }
   const raw = getSetting(db, key)
   if (!raw) return {}
   const decrypted = decryptSecret(raw)
@@ -502,5 +478,6 @@ export function loadEncryptedJsonBlob(db: AppDb, key = IM_WECHAT_STORAGE_KEY): R
 }
 
 export function saveEncryptedJsonBlob(db: AppDb, data: Record<string, unknown>, key = IM_WECHAT_STORAGE_KEY): void {
-  setSetting(db, key, encryptSecret(JSON.stringify(data)))
+  const vaultKey = key === IM_WECHAT_STORAGE_KEY ? VAULT_KEYS.imWechatStorage : key
+  getVault(db).setJson(vaultKey, data)
 }

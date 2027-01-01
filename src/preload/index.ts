@@ -11,6 +11,7 @@ import {
   AUTOMATIONS_STATE_EVENT_CHANNEL,
   AUTOMATIONS_TOGGLE_CHANNEL,
   CHAT_APPROVAL_EVENT_CHANNEL,
+  CHAT_CANCEL_TASK_CHANNEL,
   CHAT_CHECKPOINT_CHANNEL,
   CHAT_CHUNK_CHANNEL,
   CHAT_COMPACTION_CHANNEL,
@@ -143,6 +144,8 @@ const api: ChatApi &
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
       ...(options?.imageIds && options.imageIds.length > 0 ? { imageIds: options.imageIds } : {}),
       ...(options?.textFiles && options.textFiles.length > 0 ? { textFiles: options.textFiles } : {}),
+      ...(options?.clientMessageId ? { clientMessageId: options.clientMessageId } : {}),
+      ...(options?.targetSessionId ? { targetSessionId: options.targetSessionId } : {}),
     }),
   stageImagePath: (file, sessionId) => {
     const filePath = webUtils.getPathForFile(file)
@@ -177,16 +180,25 @@ const api: ChatApi &
   resolveApproval: (id: string, decision: SandboxApprovalDecision) =>
     ipcRenderer.invoke(CHAT_RESOLVE_APPROVAL_CHANNEL, { id, decision }),
   setSystemPrompt: (prompt: string) => ipcRenderer.invoke(CHAT_SET_SYSTEM_PROMPT_CHANNEL, { prompt }),
-  newChatSession: () => ipcRenderer.invoke(CHAT_NEW_SESSION_CHANNEL),
+  newChatSession: (confirmCancelPending) =>
+    ipcRenderer.invoke(
+      CHAT_NEW_SESSION_CHANNEL,
+      confirmCancelPending !== undefined ? { confirmCancelPending } : undefined
+    ),
   stopChat: () => ipcRenderer.invoke(CHAT_STOP_CHANNEL),
   listChatSessions: () => ipcRenderer.invoke(CHAT_LIST_SESSIONS_CHANNEL),
-  switchChatSession: (id: string) => ipcRenderer.invoke(CHAT_SWITCH_SESSION_CHANNEL, { id }),
+  switchChatSession: (id: string, confirmCancelPending?: boolean) =>
+    ipcRenderer.invoke(CHAT_SWITCH_SESSION_CHANNEL, {
+      id,
+      ...(confirmCancelPending !== undefined ? { confirmCancelPending } : {}),
+    }),
   deleteChatSession: (id: string) => ipcRenderer.invoke(CHAT_DELETE_SESSION_CHANNEL, { id }),
   undoDeleteChatSession: (id: string) => ipcRenderer.invoke(CHAT_UNDO_DELETE_SESSION_CHANNEL, { id }),
   regenerateChat: () => ipcRenderer.invoke(CHAT_REGENERATE_CHANNEL),
   resumeChatCheckpoint: () => ipcRenderer.invoke(CHAT_RESUME_CHECKPOINT_CHANNEL),
   rollbackChatCheckpoint: () => ipcRenderer.invoke(CHAT_ROLLBACK_CHECKPOINT_CHANNEL),
   resumeTask: (taskId: string) => ipcRenderer.invoke(CHAT_RESUME_TASK_CHANNEL, { taskId }),
+  cancelTask: (taskId: string) => ipcRenderer.invoke(CHAT_CANCEL_TASK_CHANNEL, { taskId }),
   compressContext: () => ipcRenderer.invoke(CHAT_COMPRESS_CHANNEL),
   onChatChunk: (listener) => listen<ChatChunkEvent>(CHAT_CHUNK_CHANNEL, listener),
   onChatThinking: (listener) => listen<ChatThinkingEvent>(CHAT_THINKING_CHANNEL, listener),
@@ -258,3 +270,24 @@ const api: ChatApi &
 }
 
 contextBridge.exposeInMainWorld('api', api)
+
+if (process.env.SYNOVA_BENCH === '1') {
+  const benchOps = new Set([
+    'context',
+    'start-tasks',
+    'tasks-snapshot',
+    'interrupt-tasks',
+    'reset-loop',
+    'stop-loop',
+    'reset-memory',
+    'stop-memory',
+    'drain-task-events',
+    'shutdown-workers',
+  ])
+  contextBridge.exposeInMainWorld('synovaBench', {
+    invoke: (op: string, payload?: unknown) => {
+      if (!benchOps.has(op)) return Promise.reject(new Error(`未知基准操作：${op}`))
+      return ipcRenderer.invoke(`synova:bench:${op}`, payload)
+    },
+  })
+}

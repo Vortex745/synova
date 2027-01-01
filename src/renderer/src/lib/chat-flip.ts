@@ -46,12 +46,6 @@ export function holdThreadFlip(): () => void {
   }
 }
 
-function contentTop(el: HTMLElement): number {
-  if (!container) return 0
-  const cr = container.getBoundingClientRect()
-  return el.getBoundingClientRect().top - cr.top + container.scrollTop
-}
-
 function clearRow(row: RowState): void {
   row.cancel?.()
   row.cancel = null
@@ -59,7 +53,20 @@ function clearRow(row: RowState): void {
   row.el.style.transform = ''
 }
 
-function applyTarget(row: RowState, target: number, delayMs: number, mode: 'spring' | 'tween'): void {
+interface RowGeom {
+  layout: number
+  height: number
+}
+
+function applyTarget(
+  row: RowState,
+  target: number,
+  delayMs: number,
+  mode: 'spring' | 'tween',
+  geom?: RowGeom,
+  below?: { row: RowState; layout: number }
+): void {
+  if (Math.abs(target) < 0.5 && row.dy === 0 && !row.cancel) return
   row.cancel?.()
   if (Math.abs(target) < 0.5) {
     row.cancel = null
@@ -68,14 +75,8 @@ function applyTarget(row: RowState, target: number, delayMs: number, mode: 'spri
     return
   }
   const constrain = (value: number): { value: number; bounce?: number } | null => {
-    if (value <= 0) return null
-    const belowEl = row.el.nextElementSibling
-    if (!(belowEl instanceof HTMLElement)) return null
-    const belowKey = keyByEl.get(belowEl)
-    const below = belowKey ? rows.get(belowKey) : undefined
-    if (!below) return null
-    // myLayout = contentTop(row.el) - row.dy（剥掉当前 transform）；下方视觉顶 = contentTop(below.el)
-    const limit = contentTop(below.el) - CONTACT_PX - (contentTop(row.el) - row.dy) - row.el.offsetHeight
+    if (value <= 0 || !geom || !below) return null
+    const limit = below.layout + below.row.dy - CONTACT_PX - geom.layout - geom.height
     if (value > limit) return { value: limit, bounce: BOUNCE }
     return null
   }
@@ -167,7 +168,12 @@ export function scheduleThreadFlip(): void {
 
 function snapshot(): void {
   layoutTop.clear()
-  for (const [key, row] of rows) layoutTop.set(key, contentTop(row.el))
+  if (!container) return
+  const cr = container.getBoundingClientRect()
+  const scrollTop = container.scrollTop
+  for (const [key, row] of rows) {
+    layoutTop.set(key, row.el.getBoundingClientRect().top - cr.top + scrollTop)
+  }
 }
 
 export function runThreadFlip(): void {
@@ -185,7 +191,6 @@ export function runThreadFlip(): void {
   const cascade = cascadeFrom
   cascadeFrom = undefined
 
-  // 主动折叠/展开：弹簧已清零，只重建布局快照，不补偿位移
   if (placeNext) {
     placeNext = false
     suppressEntrances = false
@@ -194,13 +199,14 @@ export function runThreadFlip(): void {
   }
 
   if (prefersReducedMotion()) {
-    // 第 7 节：线程一次性放置；新行只保留淡入，不位移不错落
     const suppress = suppressEntrances
     suppressEntrances = false
+    const toEnter: RowState[] = []
     for (const [key, row] of rows) {
-      if (!layoutTop.has(key) && !suppress && row.enter) row.enter(0)
+      if (!layoutTop.has(key) && !suppress && row.enter) toEnter.push(row)
     }
     for (const row of rows.values()) clearRow(row)
+    for (const row of toEnter) row.enter?.(0)
     snapshot()
     return
   }
@@ -208,20 +214,34 @@ export function runThreadFlip(): void {
   const tokens = getMotionTokens()
   const stagger = effectiveMs('list', tokens.list.stagger, tokens)
 
-  // 新行检测：缓存里没有的 key
+  const cr = container.getBoundingClientRect()
+  const scrollTop = container.scrollTop
+  const viewTop = scrollTop - 160
+  const viewBottom = scrollTop + container.clientHeight + 160
+
+  const entries: Array<{ key: string; row: RowState; layout: number; height: number; old: number | undefined }> = []
+  const byEl = new Map<Element, { row: RowState; layout: number }>()
   let freshCount = 0
-  for (const key of rows.keys()) if (!layoutTop.has(key)) freshCount++
+
+  for (const [key, row] of rows) {
+    const rect = row.el.getBoundingClientRect()
+    const layout = rect.top - cr.top + scrollTop - row.dy
+    const old = layoutTop.get(key)
+    if (old === undefined) freshCount++
+    entries.push({ key, row, layout, height: rect.height, old })
+    byEl.set(row.el, { row, layout })
+  }
+
   const suppress = suppressEntrances
   suppressEntrances = false
-  const massPlace = suppress || freshCount > 8 // 历史整载/超大批次：一次性放置，不动画
+  const massPlace = suppress || freshCount > 8
 
-  // 级联延迟：从级联起点行（含）往上按列表错落，超过 8 行后一起移动
   const delays = new Map<string, number>()
   if (cascade) {
     const aboveKeys: string[] = []
-    for (const key of rows.keys()) {
-      aboveKeys.push(key)
-      if (key === cascade) break
+    for (const item of entries) {
+      aboveKeys.push(item.key)
+      if (item.key === cascade) break
     }
     for (let i = aboveKeys.length - 1, k = 0; i >= 0; i--, k++) {
       delays.set(aboveKeys[i] ?? '', CASCADE_FIRST_MS + staggerDelayMs(k, stagger))
@@ -229,26 +249,30 @@ export function runThreadFlip(): void {
   }
 
   let freshIndex = 0
-  for (const [key, row] of rows) {
-    const newLayout = contentTop(row.el) - row.dy // 剥掉当前 transform 得新布局位
-    const old = layoutTop.get(key)
-    layoutTop.set(key, newLayout)
+  for (const item of entries) {
+    const { key, row, layout, height, old } = item
+    layoutTop.set(key, layout)
+    const inView = layout + height >= viewTop && layout <= viewBottom
     if (old === undefined) {
-      // 新行：位移入场由行内包装负责，8px 升起 + 淡入，30ms 错落，最多 8 项
-      if (!massPlace && row.enter) row.enter(staggerDelayMs(freshIndex, stagger))
+      if (inView && !massPlace && row.enter) row.enter(staggerDelayMs(freshIndex, stagger))
       freshIndex += 1
-      applyTarget(row, 0, 0, 'spring')
+      if (row.dy !== 0 || row.cancel) applyTarget(row, 0, 0, 'spring')
       continue
     }
-    const target = old + row.dy - newLayout
+    if (!inView) {
+      if (row.dy !== 0 || row.cancel) clearRow(row)
+      continue
+    }
+    const target = old + row.dy - layout
+    const belowEl = row.el.nextElementSibling
+    const below = belowEl ? byEl.get(belowEl) : undefined
     const cascadeDelay = delays.get(key)
     if (cascadeDelay !== undefined) {
-      applyTarget(row, target, cascadeDelay, 'tween')
+      applyTarget(row, target, cascadeDelay, 'tween', { layout, height }, below)
     } else if (freshCount > 0 && !massPlace) {
-      // 邻行让位：与入场同一条列表曲线、同一时长
-      applyTarget(row, target, 0, 'tween')
+      applyTarget(row, target, 0, 'tween', { layout, height }, below)
     } else {
-      applyTarget(row, target, 0, 'spring')
+      applyTarget(row, target, 0, 'spring', { layout, height }, below)
     }
   }
   for (const key of [...layoutTop.keys()]) if (!rows.has(key)) layoutTop.delete(key)

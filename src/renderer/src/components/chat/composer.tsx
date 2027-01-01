@@ -55,6 +55,14 @@ export function shouldSubmitComposerKey(event: ComposerKeyEvent, shortcut: SendS
   return !event.shiftKey && !event.altKey
 }
 
+export function resolveComposerButtonMode(options: {
+  generating: boolean
+  hasStopHandler: boolean
+  canSend: boolean
+}): 'send' | 'stop' {
+  return options.generating && options.hasStopHandler && !options.canSend ? 'stop' : 'send'
+}
+
 export function extractPastedImageFiles(
   clipboardData: Pick<DataTransfer, 'files' | 'items'> | null | undefined
 ): File[] {
@@ -85,8 +93,8 @@ export interface ComposerProps {
   onPasteImages?: (files: File[]) => void
   /** 粘贴超长纯文本（达到折叠阈值）时回调。 */
   onLargePaste?: (text: string) => void
-  /** 生成中：发送键换成停止键，并拦住新提交。 */
-  loading?: boolean
+  /** 生成中：额外显示停止键，发送键保持可用（附件解析等硬限制仍由 sendBlocked 拦截）。 */
+  generating?: boolean
   /** 外部提交门卫（如当前会话有 PDF 正在解析中）：禁用发送键并拦住回车提交。 */
   sendBlocked?: boolean
   sendBlockedLabel?: string
@@ -321,7 +329,7 @@ export function Composer({
   hasAttachments = false,
   onPasteImages,
   onLargePaste,
-  loading = false,
+  generating = false,
   sendBlocked = false,
   sendBlockedLabel,
   onStop,
@@ -357,7 +365,8 @@ export function Composer({
   const [slash, setSlash] = useState<SlashState>(CLOSED_SLASH)
   const [hoverCloseSignal, setHoverCloseSignal] = useState(0)
 
-  const canSend = (hasDraft || hasAttachments) && !loading && !sendBlocked
+  const canSend = (hasDraft || hasAttachments) && !sendBlocked
+  const showStop = resolveComposerButtonMode({ generating, hasStopHandler: Boolean(onStop), canSend }) === 'stop'
   const filteredSkills = slash.open ? filterSkillsForSlash(skills, slash.query) : []
   const activeIndex = filteredSkills.length > 0 ? Math.min(slash.activeIndex, filteredSkills.length - 1) : 0
 
@@ -493,7 +502,7 @@ export function Composer({
 
   const submit = () => {
     const el = editorRef.current
-    if (!el || loading || sendBlocked) return
+    if (!el || sendBlocked) return
     const { text, skillIds } = serializeComposerSegments(readEditorSegments(el))
     if (!text && !hasAttachments) return
     onSubmit(text, skillIds.length > 0 ? skillIds : undefined)
@@ -791,18 +800,25 @@ export function Composer({
               <Button
                 type="button"
                 size="icon"
-                // 没草稿或等待 PDF 解析时退成透明，有草稿且可发或生成中才填实
-                variant={loading || canSend ? 'primary' : 'ghost'}
-                aria-label={loading ? '停止生成' : sendBlocked && sendBlockedLabel ? sendBlockedLabel : '发送'}
-                data-test={loading ? 'chat-stop' : 'chat-send'}
-                disabled={loading ? !onStop : !canSend}
-                onClick={loading ? onStop : submit}
+                variant={canSend ? 'primary' : 'ghost'}
+                className={showStop ? 'text-destructive hover:bg-destructive/10' : undefined}
+                aria-label={showStop ? '停止生成' : sendBlocked && sendBlockedLabel ? sendBlockedLabel : '发送'}
+                data-test={showStop ? 'chat-stop' : 'chat-send'}
+                disabled={!showStop && !canSend}
+                onClick={(event) => {
+                  if (!showStop) {
+                    submit()
+                    return
+                  }
+                  if (event.detail > 1) return
+                  onStop?.()
+                }}
               >
-                {loading ? <Square className="size-4" /> : <ArrowUp className="size-4" />}
+                {showStop ? <Square className="size-4" /> : <ArrowUp className="size-4" />}
               </Button>
             </TooltipTrigger>
             <TooltipContent side="top">
-              {loading ? '停止生成' : sendBlocked && sendBlockedLabel ? sendBlockedLabel : '发送'}
+              {showStop ? '停止生成' : sendBlocked && sendBlockedLabel ? sendBlockedLabel : '发送'}
             </TooltipContent>
           </Tooltip>
         </div>

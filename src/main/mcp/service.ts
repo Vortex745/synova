@@ -10,11 +10,14 @@ import type {
 } from '../../shared/protocol.ts'
 import { getMcpNamespace, validateMcpEntry } from '../chat/mcp-config.ts'
 import { errorMessageOf } from '../chat/pi-shared.ts'
+import { VAULT_KEYS, type SecretVault } from '../secrets/vault.ts'
 
 export interface McpRuntimeStatus {
   activeToolNames: string[]
   errors: Record<string, string>
 }
+
+export const MCP_VAULT_DISPLAY_PATH = '集中加密仓库 (.vault/secrets.enc.json)'
 
 interface ParsedMcpFile {
   configPath: string
@@ -41,7 +44,29 @@ function readStringRecord(value: unknown): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined
 }
 
-function readMcpFile(agentDir: string): ParsedMcpFile {
+function readMcpFile(agentDir: string, vault?: SecretVault): ParsedMcpFile {
+  if (vault) {
+    const configPath = MCP_VAULT_DISPLAY_PATH
+    const raw = vault.get(VAULT_KEYS.mcpConfig)
+    if (!raw) return { configPath, root: {}, servers: {} }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch (err) {
+      return { configPath, root: {}, servers: {}, fileError: errorMessageOf(err) }
+    }
+    if (!isPlainObject(parsed)) {
+      return { configPath, root: {}, servers: {}, fileError: 'mcp 配置根节点必须是 JSON 对象' }
+    }
+    if (parsed.mcpServers !== undefined && !isPlainObject(parsed.mcpServers)) {
+      return { configPath, root: {}, servers: {}, fileError: 'mcpServers 必须是 JSON 对象' }
+    }
+    return {
+      configPath,
+      root: parsed,
+      servers: (parsed.mcpServers as Record<string, unknown> | undefined) ?? {},
+    }
+  }
   const configPath = join(agentDir, 'mcp.json')
   if (!existsSync(configPath)) {
     return { configPath, root: {}, servers: {} }
@@ -65,7 +90,16 @@ function readMcpFile(agentDir: string): ParsedMcpFile {
   }
 }
 
-function writeMcpFile(agentDir: string, root: Record<string, unknown>, servers: Record<string, unknown>): void {
+function writeMcpFile(
+  agentDir: string,
+  root: Record<string, unknown>,
+  servers: Record<string, unknown>,
+  vault?: SecretVault
+): void {
+  if (vault) {
+    vault.set(VAULT_KEYS.mcpConfig, JSON.stringify({ ...root, mcpServers: servers }))
+    return
+  }
   mkdirSync(agentDir, { recursive: true })
   const configPath = join(agentDir, 'mcp.json')
   const tmpPath = join(agentDir, `.mcp.json.${process.pid}.${randomUUID()}.tmp`)
@@ -192,9 +226,10 @@ function buildMergedEntry(prevRaw: unknown, server: McpServerInput): Record<stri
 
 export async function listMcpConfigs(
   agentDir: string,
-  runtimeStatus: McpRuntimeStatus = EMPTY_RUNTIME_STATUS
+  runtimeStatus: McpRuntimeStatus = EMPTY_RUNTIME_STATUS,
+  vault?: SecretVault
 ): Promise<McpListResponse> {
-  const file = readMcpFile(agentDir)
+  const file = readMcpFile(agentDir, vault)
   if (file.fileError) {
     return { servers: [], configPath: file.configPath, fileError: file.fileError }
   }
@@ -210,9 +245,10 @@ export async function listMcpConfigs(
 export async function saveMcpServer(
   agentDir: string,
   request: McpSaveRequest,
-  runtimeStatus: McpRuntimeStatus = EMPTY_RUNTIME_STATUS
+  runtimeStatus: McpRuntimeStatus = EMPTY_RUNTIME_STATUS,
+  vault?: SecretVault
 ): Promise<McpServerView[]> {
-  const file = readMcpFile(agentDir)
+  const file = readMcpFile(agentDir, vault)
   assertWritableFile(file)
   const originalName = request.originalName?.trim() || undefined
   const { server } = request
@@ -240,17 +276,18 @@ export async function saveMcpServer(
     delete nextServers[originalName]
   }
   nextServers[server.name] = merged
-  writeMcpFile(agentDir, file.root, nextServers)
-  return (await listMcpConfigs(agentDir, runtimeStatus)).servers
+  writeMcpFile(agentDir, file.root, nextServers, vault)
+  return (await listMcpConfigs(agentDir, runtimeStatus, vault)).servers
 }
 
 export async function toggleMcpServer(
   agentDir: string,
   name: string,
   enabled: boolean,
-  runtimeStatus: McpRuntimeStatus = EMPTY_RUNTIME_STATUS
+  runtimeStatus: McpRuntimeStatus = EMPTY_RUNTIME_STATUS,
+  vault?: SecretVault
 ): Promise<McpServerView[]> {
-  const file = readMcpFile(agentDir)
+  const file = readMcpFile(agentDir, vault)
   assertWritableFile(file)
   if (!Object.hasOwn(file.servers, name)) {
     throw new Error(`服务 "${name}" 不存在`)
@@ -263,33 +300,35 @@ export async function toggleMcpServer(
     ...file.servers,
     [name]: { ...existing, enabled },
   }
-  writeMcpFile(agentDir, file.root, nextServers)
-  return (await listMcpConfigs(agentDir, runtimeStatus)).servers
+  writeMcpFile(agentDir, file.root, nextServers, vault)
+  return (await listMcpConfigs(agentDir, runtimeStatus, vault)).servers
 }
 
 export async function deleteMcpServer(
   agentDir: string,
   name: string,
-  runtimeStatus: McpRuntimeStatus = EMPTY_RUNTIME_STATUS
+  runtimeStatus: McpRuntimeStatus = EMPTY_RUNTIME_STATUS,
+  vault?: SecretVault
 ): Promise<McpServerView[]> {
-  const file = readMcpFile(agentDir)
+  const file = readMcpFile(agentDir, vault)
   assertWritableFile(file)
   if (!Object.hasOwn(file.servers, name)) {
     throw new Error(`服务 "${name}" 不存在`)
   }
   const nextServers: Record<string, unknown> = { ...file.servers }
   delete nextServers[name]
-  writeMcpFile(agentDir, file.root, nextServers)
-  return (await listMcpConfigs(agentDir, runtimeStatus)).servers
+  writeMcpFile(agentDir, file.root, nextServers, vault)
+  return (await listMcpConfigs(agentDir, runtimeStatus, vault)).servers
 }
 
 export async function importMcpJson(
   agentDir: string,
   jsonText: string,
   overwrite = false,
-  runtimeStatus: McpRuntimeStatus = EMPTY_RUNTIME_STATUS
+  runtimeStatus: McpRuntimeStatus = EMPTY_RUNTIME_STATUS,
+  vault?: SecretVault
 ): Promise<McpImportJsonResponse> {
-  const file = readMcpFile(agentDir)
+  const file = readMcpFile(agentDir, vault)
   assertWritableFile(file)
 
   let parsed: unknown
@@ -321,7 +360,7 @@ export async function importMcpJson(
 
   const conflicts = entries.map(([name]) => name).filter((name) => Object.hasOwn(file.servers, name))
   if (conflicts.length > 0 && !overwrite) {
-    const current = await listMcpConfigs(agentDir, runtimeStatus)
+    const current = await listMcpConfigs(agentDir, runtimeStatus, vault)
     return { imported: [], conflicts, servers: current.servers, appliedImmediately: false }
   }
 
@@ -329,8 +368,8 @@ export async function importMcpJson(
   for (const [name, raw] of entries) {
     nextServers[name] = { ...(raw as Record<string, unknown>) }
   }
-  writeMcpFile(agentDir, file.root, nextServers)
-  const updated = await listMcpConfigs(agentDir, runtimeStatus)
+  writeMcpFile(agentDir, file.root, nextServers, vault)
+  const updated = await listMcpConfigs(agentDir, runtimeStatus, vault)
   return {
     imported: entries.map(([name]) => name),
     servers: updated.servers,

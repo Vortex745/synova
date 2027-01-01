@@ -167,3 +167,38 @@ describe('deleteUndoMachine', () => {
     assert.deepEqual(commits, [true])
   })
 })
+
+describe('desktopLifecycleMachine switch cancelPending sync', () => {
+  it('passes cancelPending intent to beforeReleaseDesktop on direct and queued switch targets', async () => {
+    const resolvers: Array<{ target: DesktopTarget; resolve: (r: DesktopAcquireResult) => void }> = []
+    const hookCalls: Array<{ sessionId: string; cancelPending: boolean }> = []
+    const machine = createDesktopLifecycleMachine({
+      acquire: (target) =>
+        new Promise<DesktopAcquireResult>((resolve) => {
+          resolvers.push({ target, resolve })
+        }),
+      isActiveIdle: () => true,
+      releaseDesktopHolder: () => {},
+      beforeReleaseDesktop: (sessionId, cancelPending) => {
+        hookCalls.push({ sessionId, cancelPending })
+      },
+      onCommit: () => {},
+      onPushCurrentHistory: () => {},
+    })
+    const actor = createActor(machine).start()
+
+    actor.send({ type: 'ENSURE' })
+    resolvers[0]!.resolve({ sessionId: 'INIT', didSwitch: false })
+    await waitFor(actor, (s) => s.matches('ready'))
+
+    actor.send({ type: 'SWITCH_SESSION', sessionId: 'A', cancelPending: true } as never)
+    assert.deepEqual(hookCalls, [{ sessionId: 'INIT', cancelPending: true }])
+
+    actor.send({ type: 'SWITCH_SESSION', sessionId: 'B', cancelPending: true } as never)
+    resolvers[1]!.resolve({ sessionId: 'A', didSwitch: true })
+    await waitFor(actor, () => resolvers.length === 3)
+    assert.deepEqual(hookCalls.at(-1), { sessionId: 'A', cancelPending: true })
+    resolvers[2]!.resolve({ sessionId: 'B', didSwitch: true })
+    await waitFor(actor, (s) => s.matches('ready'))
+  })
+})

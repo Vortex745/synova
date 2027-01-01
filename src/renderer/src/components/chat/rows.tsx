@@ -8,7 +8,7 @@ import {
   type HTMLAttributes,
   type ReactNode,
 } from 'react'
-import { CircleAlert, Copy, Play, Puzzle, RefreshCw, Trash2, Undo2, Volume2 } from 'lucide-react'
+import { CircleAlert, Copy, Play, Puzzle, RefreshCw, Square, Trash2, Undo2, Volume2, X } from 'lucide-react'
 import { Message, MessageBubble, MessageBubbleContent, MessageContent } from '@/components/agents/message'
 import { StreamingResponse } from '@/components/agents/streaming-response'
 import { AgentActivity, type AgentActivityItem } from '@/components/agents/agent-activity'
@@ -55,6 +55,7 @@ const LIFT_SCALE = 1.025
 const CANCEL_RADIUS_PX = 10
 
 const TASK_STATUS: Record<string, TodoItemStatus> = {
+  queued: 'pending',
   running: 'in-progress',
   done: 'completed',
   failed: 'cancelled',
@@ -64,6 +65,7 @@ const TASK_STATUS: Record<string, TodoItemStatus> = {
 
 // 失败/中止/中断在 TodoList 里同属 cancelled，用尾部文案把语义补回来
 const TASK_END_LABEL: Record<string, string> = {
+  queued: '排队中',
   failed: '失败',
   aborted: '已中止',
   interrupted: '已中断',
@@ -81,8 +83,17 @@ function speakText(text: string): void {
   synth.speak(utterance)
 }
 
-// FLIP 行包装：注册/注销线程行 + 高度变化驱动线程弹簧。所有时间线行都从这里过。
-// 外层行归 chat-flip 让位，内层包装归入场：8px 升起 + 淡入，30ms 错落，容器先到。
+let sharedRowObserver: ResizeObserver | null = null
+function getSharedRowObserver(): ResizeObserver {
+  if (!sharedRowObserver) {
+    sharedRowObserver = new ResizeObserver(() => {
+      notifyContentGrew()
+      scheduleThreadFlip()
+    })
+  }
+  return sharedRowObserver
+}
+
 function ThreadRow({
   rowKey,
   className,
@@ -136,13 +147,10 @@ function ThreadRow({
     const el = ref.current!
     registerThreadRow(rowKey, el, { enter: animateEnter ? enter : undefined })
     notifyContentGrew()
-    const ro = new ResizeObserver(() => {
-      notifyContentGrew()
-      scheduleThreadFlip()
-    })
+    const ro = getSharedRowObserver()
     ro.observe(el)
     return () => {
-      ro.disconnect()
+      ro.unobserve(el)
       unregisterThreadRow(rowKey)
       for (const animation of enterAnimRef.current) animation.cancel()
       enterAnimRef.current = []
@@ -470,20 +478,51 @@ export const ToolGroupEntry = memo(function ToolGroupEntry({
 function TaskBlock({ taskIds }: { taskIds: string[] }) {
   const taskLines = useChatStore((s) => s.taskLinesById)
   const resumeTask = useChatStore((s) => s.resumeTask)
+  const cancelTask = useChatStore((s) => s.cancelTask)
   const lines = taskIds.map((id) => taskLines[id]).filter((line): line is TaskLine => Boolean(line))
   const running = lines.some((line) => line.status === 'running')
+  const active = lines.some((line) => line.status === 'running' || line.status === 'queued')
+  const actionButtonClass =
+    'inline-flex h-6 items-center gap-1 rounded-full px-2 text-xs font-medium text-muted-foreground transition-colors outline-none hover:bg-foreground/[0.06] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring'
   const items: TodoItem[] = lines.map((line) => ({
     id: line.taskId,
-    title: keepPairs(line.title),
+    title: line.report ? (
+      <span className="block min-w-0">
+        <span className="block truncate">{keepPairs(line.title)}</span>
+        <span className="block truncate text-xs text-muted-foreground/70">{line.report}</span>
+      </span>
+    ) : (
+      keepPairs(line.title)
+    ),
     status: TASK_STATUS[line.status] ?? 'pending',
     detail: TASK_END_LABEL[line.status] ? `${TASK_END_LABEL[line.status]} · ${line.time}` : line.time,
     action:
-      line.resumable && (line.status === 'aborted' || line.status === 'interrupted') ? (
+      line.status === 'queued' ? (
+        <button
+          type="button"
+          data-test={`task-cancel-${line.taskId}`}
+          onClick={() => void cancelTask(line.taskId)}
+          className={actionButtonClass}
+        >
+          <X className="size-3" aria-hidden="true" />
+          取消
+        </button>
+      ) : line.status === 'running' ? (
+        <button
+          type="button"
+          data-test={`task-stop-${line.taskId}`}
+          onClick={() => void cancelTask(line.taskId)}
+          className={actionButtonClass}
+        >
+          <Square className="size-3 fill-current" aria-hidden="true" />
+          停止
+        </button>
+      ) : line.resumable && (line.status === 'aborted' || line.status === 'interrupted') ? (
         <button
           type="button"
           data-test={`task-resume-${line.taskId}`}
           onClick={() => void resumeTask(line.taskId)}
-          className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-xs font-medium text-muted-foreground transition-colors outline-none hover:bg-foreground/[0.06] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className={actionButtonClass}
         >
           <Play className="size-3 fill-current" aria-hidden="true" />
           继续
@@ -492,9 +531,11 @@ function TaskBlock({ taskIds }: { taskIds: string[] }) {
   }))
   return (
     <div className="flex flex-col gap-1" data-test="task-row">
-      <AgentDisclosure open={running}>
-        <AgentProgress label="子任务执行中" running={running} className="px-1 text-xs" />
-      </AgentDisclosure>
+      {running ? (
+        <AgentDisclosure open={active}>
+          <AgentProgress label="子任务执行中" running={running} className="px-1 text-xs" />
+        </AgentDisclosure>
+      ) : null}
       <TodoList
         items={items}
         title="子任务"
@@ -506,7 +547,7 @@ function TaskBlock({ taskIds }: { taskIds: string[] }) {
           label: '子任务列表',
           progress: '{completed} / {total}已完成',
           empty: '暂无子任务',
-          pending: '待执行',
+          pending: '排队中',
           inProgress: '进行中',
           completed: '已完成',
           cancelled: '已终止',

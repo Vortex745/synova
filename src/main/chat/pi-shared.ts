@@ -884,6 +884,66 @@ export function hasModelConfig(agentDir: string): boolean {
   }
 }
 
+export interface RuntimeProviderSpec {
+  providerId: string
+  providerName: string
+  baseUrl: string
+  apiKey: string
+  modelId: string
+  modelName: string
+  supportsVision: boolean
+  contextWindow: number
+  maxTokens: number
+  siliconFlowThinkingCompat?: boolean
+}
+
+const SILICONFLOW_COMPAT = {
+  thinkingFormat: 'qwen',
+  supportsReasoningEffort: false,
+  thinkingTokenBudgetField: 'thinking_budget',
+  supportsDeveloperRole: false,
+} as const
+
+// 零落盘内存模型运行时：不读写 models.json/auth.json，密钥仅存在于当次进程内存（Worker 仅持短命代理令牌）
+const EMPTY_CREDENTIAL_STORE = {
+  read: async () => undefined,
+  list: async () => [],
+  modify: async () => undefined,
+  delete: async () => {},
+}
+
+export async function createInMemoryRealModelRuntime(
+  spec: RuntimeProviderSpec
+): Promise<{ model: Model<Api>; modelRuntime: ModelRuntime }> {
+  const modelRuntime = await ModelRuntime.create({
+    modelsPath: null,
+    credentials: EMPTY_CREDENTIAL_STORE,
+    refreshOnCreate: false,
+  })
+  modelRuntime.registerProvider(spec.providerId, {
+    baseUrl: spec.baseUrl,
+    apiKey: spec.apiKey || 'not-required',
+    api: 'openai-completions',
+    models: [
+      {
+        id: spec.modelId,
+        name: spec.modelName,
+        reasoning: Boolean(spec.siliconFlowThinkingCompat),
+        input: spec.supportsVision ? ['text', 'image'] : ['text'],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: spec.contextWindow,
+        maxTokens: spec.maxTokens,
+        ...(spec.siliconFlowThinkingCompat ? { compat: SILICONFLOW_COMPAT } : {}),
+      },
+    ],
+  })
+  const model = modelRuntime.getModel(spec.providerId, spec.modelId)
+  if (!model) {
+    throw new Error(`内存模型注册失败：${spec.providerId}/${spec.modelId}`)
+  }
+  return { model, modelRuntime }
+}
+
 // real 模式的显式模型运行时：只读 agentDir 下的 models.json/auth.json，不碰真实用户目录
 export async function createRealModelRuntime(agentDir: string): Promise<ModelRuntime> {
   return ModelRuntime.create({

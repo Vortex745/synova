@@ -47,6 +47,8 @@ export const chatSendRequestSchema = z
     attachments: z.array(chatPdfAttachmentSchema).max(10).optional(),
     imageIds: z.array(z.string().trim().min(1)).max(10).optional(),
     textFiles: z.array(chatTextFileAttachmentSchema).max(CHAT_TEXT_FILE_MAX_PER_MESSAGE).optional(),
+    clientMessageId: z.string().trim().min(1).max(128).optional(),
+    targetSessionId: z.string().trim().min(1).optional(),
   })
   .refine(
     (v) =>
@@ -123,7 +125,14 @@ export const chatSetSystemPromptRequestSchema = z.object({
 
 export const chatSwitchSessionRequestSchema = z.object({
   id: z.string().min(1),
+  confirmCancelPending: z.boolean().optional(),
 })
+
+export const chatNewSessionRequestSchema = z
+  .object({
+    confirmCancelPending: z.boolean().optional(),
+  })
+  .optional()
 
 export const chatDeleteSessionRequestSchema = z.object({
   id: z.string().trim().min(1),
@@ -139,6 +148,10 @@ export const chatSubagentDetailRequestSchema = z.object({
 })
 
 export const chatResumeTaskRequestSchema = z.object({
+  taskId: z.string().trim().min(1),
+})
+
+export const chatCancelTaskRequestSchema = z.object({
   taskId: z.string().trim().min(1),
 })
 

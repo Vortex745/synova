@@ -44,15 +44,19 @@ test('verifyJwt accepts a fresh token and rejects tampered, expired, malformed, 
   assert.equal(verifyJwt(otherDb, token), false)
 })
 
+import { VAULT_KEYS, getVault } from '../secrets/vault.ts'
+
 test('re-seeded db keeps working credentials stable across restarts of the module', () => {
   const db = freshDb()
   ensureAdminSeed(db)
-  const firstSecret = db.$client.prepare("SELECT value FROM settings WHERE key = 'admin.jwtSecret'").get() as {
-    value: string
-  }
+  const firstSecret = getVault(db).get(VAULT_KEYS.adminJwtSecret)
+  assert.equal(typeof firstSecret, 'string')
+  assert.equal(
+    db.$client.prepare("SELECT value FROM settings WHERE key = 'admin.jwtSecret'").get(),
+    undefined,
+    'jwt secret must stay in vault, not in app.db'
+  )
   ensureAdminSeed(db)
-  const secondSecret = db.$client.prepare("SELECT value FROM settings WHERE key = 'admin.jwtSecret'").get() as {
-    value: string
-  }
-  assert.equal(firstSecret.value, secondSecret.value)
+  const secondSecret = getVault(db).get(VAULT_KEYS.adminJwtSecret)
+  assert.equal(firstSecret, secondSecret)
 })
