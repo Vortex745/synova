@@ -54,6 +54,8 @@ export interface RegisterImIpcDeps {
   dispatcher: TaskDispatcher
   getConfigRevision: () => number
   qqAdapter?: QqAdapterController
+  wrapUserMessage?: (text: string) => string
+  onConversationSent?: (channel: ImChannel, ms: number) => void
   processAttachments?: (params: {
     adapter: ImAdapter
     attachments: InboundAttachment[]
@@ -148,6 +150,8 @@ export function registerImIpc(deps: RegisterImIpcDeps): ImRuntimeHandle {
     approvalBroker: deps.approvalBroker,
     dispatcher: deps.dispatcher,
     getConfigRevision: deps.getConfigRevision,
+    wrapUserMessage: deps.wrapUserMessage,
+    onConversationSent: deps.onConversationSent,
     processAttachments: deps.processAttachments,
     onStateChanged: broadcastState,
   })

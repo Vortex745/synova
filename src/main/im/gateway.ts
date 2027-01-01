@@ -25,7 +25,7 @@ import {
   recordMessageIfNew,
   upsertImBinding,
 } from './store.ts'
-import type { ImAdapter, InboundAttachment, InboundMessage } from './types.ts'
+import { ImExplicitFailureError, type ImAdapter, type InboundAttachment, type InboundMessage } from './types.ts'
 
 const imLog = createLogger('im-gateway')
 
@@ -42,6 +42,8 @@ export interface ImGatewayDeps {
   dispatcher: TaskDispatcher
   getConfigRevision: () => number
   onStateChanged?: () => void
+  wrapUserMessage?: (text: string) => string
+  onConversationSent?: (channel: ImChannel, ms: number) => void
   processAttachments?: (params: {
     adapter: ImAdapter
     attachments: InboundAttachment[]
@@ -50,14 +52,25 @@ export interface ImGatewayDeps {
   now?: () => number
 }
 
+export type ImProactiveDetailedResult =
+  | { status: 'sent'; deliveryId: string }
+  | { status: 'failed'; reason: string; error: string }
+  | { status: 'uncertain'; deliveryId: string; error: string }
+
 export interface ImGateway {
   registerAdapter: (adapter: ImAdapter) => void
   getAdapter: (channel: ImChannel) => ImAdapter | undefined
   handleInbound: (msg: InboundMessage) => Promise<void>
+  hasProactiveContext: (channel: ImChannel, chatId: string) => boolean
   pushProactiveText: (
     target: AutomationPushTarget,
     text: string
   ) => Promise<{ ok: true } | { ok: false; error: string }>
+  pushProactiveTextDetailed: (
+    target: { channel: ImChannel; chatId: string; chatKind?: 'c2c' | 'group' },
+    text: string,
+    deliveryId: string
+  ) => Promise<ImProactiveDetailedResult>
   syncRunningState: () => Promise<void>
   stopAll: () => Promise<void>
 }
@@ -353,10 +366,13 @@ export function createImGateway(deps: ImGatewayDeps): ImGateway {
         return
       }
 
+      const outgoingText = finalText && deps.wrapUserMessage ? deps.wrapUserMessage(finalText) : finalText
+      deps.onConversationSent?.(msg.channel, now())
+
       const reply = await deps.sessionHub.sendImMessage({
         channel: msg.channel,
         sessionId: activeSessionId,
-        text: finalText,
+        text: outgoingText,
         images,
         configRevision: deps.getConfigRevision(),
       })
@@ -397,6 +413,95 @@ export function createImGateway(deps: ImGatewayDeps): ImGateway {
     adapter.onStatusChange?.(() => {
       deps.onStateChanged?.()
     })
+  }
+
+  function isExplicitImSendError(err: unknown): { explicit: boolean; reason: string } {
+    if (err instanceof ImExplicitFailureError) {
+      return { explicit: true, reason: err.reason ?? 'explicit-failure' }
+    }
+    if (!err || typeof err !== 'object') return { explicit: false, reason: 'unknown' }
+    const rec = err as {
+      name?: unknown
+      code?: unknown
+      isSendRejected?: unknown
+      isSessionExpired?: unknown
+      httpStatus?: unknown
+    }
+    if (rec.name === 'NoContextError' || rec.code === 'NO_CONTEXT') {
+      return { explicit: true, reason: 'no-context' }
+    }
+    if (rec.name === 'AuthError' || rec.isSessionExpired === true) {
+      return { explicit: true, reason: 'auth-error' }
+    }
+    if (rec.isSendRejected === true) {
+      return { explicit: true, reason: 'send-rejected' }
+    }
+    if (typeof rec.httpStatus === 'number' && rec.httpStatus >= 400 && rec.httpStatus < 500) {
+      return { explicit: true, reason: `http-${rec.httpStatus}` }
+    }
+    return { explicit: false, reason: 'ambiguous' }
+  }
+
+  function hasProactiveContext(channel: ImChannel, chatId: string): boolean {
+    const config = getImConfig(deps.db)
+    const channelEnabled = channel === 'wechat' ? config.wechat.enabled : config.qq.enabled
+    if (!config.enabled || !channelEnabled) return false
+    if (!config.allowlist[channel].includes(chatId)) return false
+    if (channel === 'qq') {
+      const existing = getImBinding(deps.db, 'qq', chatId)
+      if (existing && existing.replyContext.chatKind !== 'c2c') return false
+    }
+    const adapter = adapters.get(channel)
+    if (!adapter) return false
+    return adapter.hasProactiveContext ? adapter.hasProactiveContext(chatId) : true
+  }
+
+  async function pushProactiveTextDetailed(
+    target: { channel: ImChannel; chatId: string; chatKind?: 'c2c' | 'group' },
+    text: string,
+    deliveryId: string
+  ): Promise<ImProactiveDetailedResult> {
+    const config = getImConfig(deps.db)
+    const channelEnabled = target.channel === 'wechat' ? config.wechat.enabled : config.qq.enabled
+    if (!config.enabled || !channelEnabled) {
+      return { status: 'failed', reason: 'channel-disabled', error: 'IM 通道未启用' }
+    }
+    const adapter = adapters.get(target.channel)
+    if (!adapter) {
+      return { status: 'failed', reason: 'adapter-missing', error: 'IM 通道未注册' }
+    }
+    if (!config.allowlist[target.channel].includes(target.chatId)) {
+      return { status: 'failed', reason: 'not-allowlisted', error: '目标不在白名单中' }
+    }
+    if (target.channel === 'qq') {
+      if (target.chatKind !== 'c2c') {
+        return { status: 'failed', reason: 'qq-non-c2c', error: 'QQ 主动提醒仅支持私聊 c2c' }
+      }
+      const existing = getImBinding(deps.db, 'qq', target.chatId)
+      if (existing && existing.replyContext.chatKind !== 'c2c') {
+        return { status: 'failed', reason: 'qq-non-c2c', error: 'QQ 主动提醒仅支持私聊 c2c' }
+      }
+    }
+    if (adapter.hasProactiveContext && !adapter.hasProactiveContext(target.chatId)) {
+      return { status: 'failed', reason: 'no-context', error: 'IM 通道缺少可用会话上下文' }
+    }
+    const replyContext: Record<string, string> =
+      target.channel === 'qq' ? { chatKind: 'c2c' } : { userId: target.chatId }
+    const chunks = splitTextChunks(text, adapter.maxChunkChars)
+    let sentChunks = 0
+    try {
+      for (const chunk of chunks) {
+        await adapter.sendText(target.chatId, chunk, replyContext)
+        sentChunks += 1
+      }
+      return { status: 'sent', deliveryId }
+    } catch (err) {
+      const classified = isExplicitImSendError(err)
+      if (sentChunks === 0 && classified.explicit) {
+        return { status: 'failed', reason: classified.reason, error: errorMessageOf(err) }
+      }
+      return { status: 'uncertain', deliveryId, error: errorMessageOf(err) }
+    }
   }
 
   async function pushProactiveText(
@@ -457,7 +562,9 @@ export function createImGateway(deps: ImGatewayDeps): ImGateway {
     registerAdapter,
     getAdapter: (channel) => adapters.get(channel),
     handleInbound,
+    hasProactiveContext,
     pushProactiveText,
+    pushProactiveTextDetailed,
     syncRunningState,
     stopAll,
   }

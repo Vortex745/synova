@@ -50,12 +50,22 @@ export interface StoredImConfig {
   }
 }
 
+export class ImExplicitFailureError extends Error {
+  readonly reason?: string
+  constructor(message: string, reason?: string) {
+    super(message)
+    this.name = 'ImExplicitFailureError'
+    this.reason = reason
+  }
+}
+
 export interface ImAdapter {
   readonly channel: ImChannel
   readonly maxChunkChars: number
   start(onMessage: (msg: InboundMessage) => Promise<void>): Promise<void>
   stop(): Promise<void>
   getRuntimeStatus(): ImChannelRuntimeView
+  hasProactiveContext?(chatId: string): boolean
   sendTyping?(chatId: string, replyContext: Record<string, string>): Promise<void>
   sendText(chatId: string, text: string, replyContext: Record<string, string>): Promise<void>
   downloadAttachment?(

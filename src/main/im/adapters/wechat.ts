@@ -8,7 +8,12 @@ import { IM_WECHAT_STORAGE_KEY } from '../../db.ts'
 import { createLogger } from '../../logger.ts'
 import { getSharedStateInspector } from '../../state/inspector.ts'
 import { loadEncryptedJsonBlob, saveEncryptedJsonBlob } from '../store.ts'
-import type { InboundAttachment, InboundMessage, WechatAdapterController } from '../types.ts'
+import {
+  ImExplicitFailureError,
+  type InboundAttachment,
+  type InboundMessage,
+  type WechatAdapterController,
+} from '../types.ts'
 import { createWechatMachine, projectWechatLoginState, projectWechatRuntimeStatus } from './wechat-machine.ts'
 
 const wechatLog = createLogger('im-wechat')
@@ -336,8 +341,17 @@ export function createWechatAdapter(options: WechatAdapterOptions): WechatAdapte
     await bot.sendTyping(chatId)
   }
 
+  function hasProactiveContext(chatId: string): boolean {
+    if (!bot?.isRunning) return false
+    const blob = loadEncryptedJsonBlob(options.db, IM_WECHAT_STORAGE_KEY)
+    const tokens = blob.context_tokens
+    if (!tokens || typeof tokens !== 'object' || Array.isArray(tokens)) return false
+    const token = (tokens as Record<string, unknown>)[chatId]
+    return typeof token === 'string' && token.trim().length > 0
+  }
+
   async function sendText(chatId: string, text: string): Promise<void> {
-    if (!bot) throw new Error('微信通道未连接')
+    if (!bot) throw new ImExplicitFailureError('微信通道未连接', 'not-connected')
     await bot.send(chatId, text)
     actor.send({ type: 'TOUCH_ACTIVITY', iso: new Date().toISOString() })
   }
@@ -365,6 +379,7 @@ export function createWechatAdapter(options: WechatAdapterOptions): WechatAdapte
     start,
     stop,
     getRuntimeStatus: () => projectWechatRuntimeStatus(actor.getSnapshot()),
+    hasProactiveContext,
     sendTyping,
     sendText,
     downloadAttachment,

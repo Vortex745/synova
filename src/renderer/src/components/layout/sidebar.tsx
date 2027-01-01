@@ -101,6 +101,19 @@ export function Sidebar({
     refresh()
   }, [refresh, refsCount, activeView, automationsSessionsVersion])
 
+  useEffect(() => {
+    return window.api.onChatSessionsChanged((event) => {
+      refresh()
+      if (event?.switchToSessionId) {
+        onSelectView?.('chat')
+        void useChatStore
+          .getState()
+          .switchSession(event.switchToSessionId)
+          .then(() => refresh())
+      }
+    })
+  }, [refresh, onSelectView])
+
   const visible = useMemo(() => {
     const keyword = query.trim().toLowerCase()
     if (!keyword) return sessions

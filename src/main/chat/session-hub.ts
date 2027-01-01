@@ -1,4 +1,5 @@
 import type { ImageContent } from '@earendil-works/pi-ai'
+import type { SessionManager } from '@earendil-works/pi-coding-agent'
 import type {
   ApprovalSource,
   ChatCheckpointEvent,
@@ -12,8 +13,14 @@ import type {
   ImChannel,
 } from '../../shared/protocol.ts'
 import type { McpRuntimeStatus } from '../mcp/service.ts'
+import { readActivePauseCheckpoint } from './checkpoint.ts'
 import { createRouter, type PendingInputInfo, type Router, type RouterOptions } from './router.ts'
-import { TASK_REPORT_PREFIX } from './pi-shared.ts'
+import {
+  isProactiveAssistantMessage,
+  PROACTIVE_MESSAGE_PROVIDER,
+  TASK_REPORT_PREFIX,
+  toHistoryMessages,
+} from './pi-shared.ts'
 import { createLogger } from '../logger.ts'
 
 const hubLog = createLogger('session-hub')
@@ -52,6 +59,10 @@ export interface SessionHubOptions {
   }) => Omit<RouterOptions, 'onChunk' | 'onNotice'> & Pick<RouterOptions, 'onChunk' | 'onNotice'>
   desktopCallbacks: DesktopSessionCallbacks
   onTurnSettled?: () => void
+  onSessionEnded?: (sessionId: string, ms: number) => void
+  onSessionPaused?: (sessionId: string) => void
+  hasActiveTasks?: (sessionId: string) => boolean
+  hasDiskPauseCheckpoint?: (sessionId: string) => boolean
   getConfigRevision?: () => number
   maxActiveImRouters?: number
   imIdleTtlMs?: number
@@ -139,6 +150,29 @@ export interface SessionHub {
   evictIdleImSessions: (currentNow?: number) => string[]
   /** 当前活跃 IM 会话数（测试与可观测性） */
   getActiveImSessionCount: () => number
+  /** 查询指定会话的运行/暂停/任务活动状态（含未加载会话的磁盘暂停检查） */
+  getSessionActivityState: (sessionId: string) => {
+    exists: boolean
+    loaded: boolean
+    busy: boolean
+    paused: boolean
+    hasActiveTasks: boolean
+  }
+  /** 向指定会话独立追加主动消息（已加载走 Router，未加载直接按精确 SessionManager 落盘） */
+  appendProactiveMessage: (params: {
+    sessionId: string
+    deliveryId: string
+    eventId?: string
+    text: string
+    createdAt?: string
+    openSessionManager?: (sessionId: string) => SessionManager | null
+  }) => Promise<{ appended: boolean; reason?: 'paused' | 'busy' | 'duplicate' | 'missing' }>
+  /** 读取指定会话最近若干条普通对话文本（跳过内部注入并剥离元数据块） */
+  getRecentDialogueTexts: (
+    sessionId: string,
+    limit?: number,
+    openSessionManager?: (sessionId: string) => SessionManager | null
+  ) => Array<{ role: 'user' | 'assistant'; text: string }>
   /** 当前桌面会话 MCP 运行态快照 */
   getDesktopMcpRuntimeStatus: () => McpRuntimeStatus
   /** 进程退出时释放全部会话 */
@@ -416,6 +450,11 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
       onTurnSettled: () => {
         if (entryRef) {
           entryRef.lastActiveAt = now()
+          if (entryRef.router.getCheckpoint() !== null) {
+            options.onSessionPaused?.(entryRef.sessionId)
+          } else {
+            options.onSessionEnded?.(entryRef.sessionId, now())
+          }
           scheduleReportFlush(entryRef.sessionId)
         }
         options.onTurnSettled?.()
@@ -788,6 +827,112 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     return countImOnlySessions()
   }
 
+  function getSessionActivityState(sessionId: string): {
+    exists: boolean
+    loaded: boolean
+    busy: boolean
+    paused: boolean
+    hasActiveTasks: boolean
+  } {
+    const entry = sessions.get(sessionId)
+    const hasActiveTasks = options.hasActiveTasks?.(sessionId) ?? false
+    if (entry) {
+      const busy = !entry.router.isIdle() || entry.pendingTurns.size > 0 || entry.awaitingSendIds > 0
+      const paused = entry.router.getCheckpoint() !== null
+      return { exists: true, loaded: true, busy, paused, hasActiveTasks }
+    }
+    const paused = options.hasDiskPauseCheckpoint?.(sessionId) ?? false
+    return { exists: false, loaded: false, busy: false, paused, hasActiveTasks }
+  }
+
+  async function appendProactiveMessage(params: {
+    sessionId: string
+    deliveryId: string
+    eventId?: string
+    text: string
+    createdAt?: string
+    openSessionManager?: (sessionId: string) => SessionManager | null
+  }): Promise<{ appended: boolean; reason?: 'paused' | 'busy' | 'duplicate' | 'missing' }> {
+    const inflight = creatingBySessionId.get(params.sessionId)
+    if (inflight) {
+      await inflight.catch(() => undefined)
+    }
+    if (desktopCreationPromise) {
+      await desktopCreationPromise.catch(() => undefined)
+    }
+    const loaded = sessions.get(params.sessionId)
+    if (loaded) {
+      const res = loaded.router.appendProactiveMessage({
+        deliveryId: params.deliveryId,
+        eventId: params.eventId,
+        text: params.text,
+        createdAt: params.createdAt,
+      })
+      if (!res.appended && res.reason === 'disposed') {
+        return { appended: false, reason: 'missing' }
+      }
+      return { appended: res.appended, ...(res.reason && res.reason !== 'disposed' ? { reason: res.reason } : {}) }
+    }
+    const sm = params.openSessionManager?.(params.sessionId) ?? null
+    if (!sm) return { appended: false, reason: 'missing' }
+    if (readActivePauseCheckpoint(sm) !== null) return { appended: false, reason: 'paused' }
+    const duplicate = sm
+      .getBranch()
+      .some(
+        (entry) =>
+          entry.type === 'message' &&
+          entry.message.role === 'assistant' &&
+          isProactiveAssistantMessage(entry.message) &&
+          entry.message.model === params.deliveryId
+      )
+    if (duplicate) return { appended: false, reason: 'duplicate' }
+    const parsedTime = params.createdAt ? Date.parse(params.createdAt) : Number.NaN
+    const timestamp = Number.isFinite(parsedTime) ? parsedTime : now()
+    sm.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: params.text }],
+      api: 'openai-completions',
+      provider: PROACTIVE_MESSAGE_PROVIDER,
+      model: params.deliveryId,
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'stop',
+      timestamp,
+    })
+    return { appended: true }
+  }
+
+  function getRecentDialogueTexts(
+    sessionId: string,
+    limit = 10,
+    openSessionManager?: (sessionId: string) => SessionManager | null
+  ): Array<{ role: 'user' | 'assistant'; text: string }> {
+    const safeLimit = Math.max(0, Math.floor(limit))
+    if (safeLimit === 0) return []
+    const loaded = sessions.get(sessionId)
+    const history = loaded
+      ? loaded.router.getHistory()
+      : (() => {
+          const sm = openSessionManager?.(sessionId) ?? null
+          if (!sm) return []
+          return toHistoryMessages(sm.buildSessionProjection().messages)
+        })()
+    const out: Array<{ role: 'user' | 'assistant'; text: string }> = []
+    for (const msg of history) {
+      if (msg.role !== 'user' && msg.role !== 'assistant') continue
+      const text = msg.content.trim()
+      if (!text) continue
+      out.push({ role: msg.role, text })
+    }
+    return out.slice(-safeLimit)
+  }
+
   function getDesktopMcpRuntimeStatus(): McpRuntimeStatus {
     return getDesktopRouter()?.getMcpRuntimeStatus() ?? { activeToolNames: [], errors: {} }
   }
@@ -822,6 +967,9 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     disposeSession,
     evictIdleImSessions,
     getActiveImSessionCount,
+    getSessionActivityState,
+    appendProactiveMessage,
+    getRecentDialogueTexts,
     getDesktopMcpRuntimeStatus,
     disposeAll,
   }

@@ -248,3 +248,62 @@ test('readRagApiKey prefers settings, then env, then empty', () => {
     else process.env.SILICONFLOW_API_KEY = previous
   }
 })
+
+test('maxRetries: 0 sends strictly one HTTP attempt on 429 and 503', async () => {
+  for (const status of [429, 503]) {
+    const { impl, calls } = fetchScripted([
+      { status, body: { message: `err-${status}` } },
+      { status: 200, body: { choices: [{ message: { content: 'should not be called' } }] } },
+    ])
+    const client = createSiliconFlowClient({ apiKey: 'k-test', fetchImpl: impl, retryDelayMs: 1, maxRetries: 0 })
+    await assert.rejects(
+      client.chatComplete({ model: 'm', messages: [{ role: 'user', content: 'ping' }] }),
+      new RegExp(String(status))
+    )
+    assert.equal(calls.length, 1)
+  }
+})
+
+test('chatComplete signal aborts in-flight fetch and retry backoff immediately', async () => {
+  const controllerInFlight = new AbortController()
+  const clientInFlight = createSiliconFlowClient({
+    apiKey: 'k-test',
+    retryDelayMs: 1,
+    fetchImpl: (async (_url, init) => {
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
+      })
+    }) as typeof fetch,
+  })
+  const pending = clientInFlight.chatComplete({
+    model: 'm',
+    messages: [{ role: 'user', content: 'ping' }],
+    signal: controllerInFlight.signal,
+  })
+  controllerInFlight.abort()
+  await assert.rejects(pending, { name: 'AbortError' })
+
+  const controllerBackoff = new AbortController()
+  let calls = 0
+  const clientBackoff = createSiliconFlowClient({
+    apiKey: 'k-test',
+    retryDelayMs: 60_000,
+    fetchImpl: (async () => {
+      calls += 1
+      return new Response(JSON.stringify({ message: 'rate limited' }), {
+        status: 429,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as typeof fetch,
+  })
+  const start = Date.now()
+  const backoffPromise = clientBackoff.chatComplete({
+    model: 'm',
+    messages: [{ role: 'user', content: 'ping' }],
+    signal: controllerBackoff.signal,
+  })
+  setTimeout(() => controllerBackoff.abort(), 15)
+  await assert.rejects(backoffPromise, { name: 'AbortError' })
+  assert.equal(calls, 1)
+  assert.ok(Date.now() - start < 2000)
+})

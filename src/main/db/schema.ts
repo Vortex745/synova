@@ -124,3 +124,57 @@ export const automationRuns = sqliteTable('automation_runs', {
   startedAt: text('started_at').notNull(),
   finishedAt: text('finished_at'),
 })
+
+export const proactiveCalendarCache = sqliteTable('proactive_calendar_cache', {
+  year: integer('year').primaryKey(),
+  payloadJson: text('payload_json').notNull(),
+  sourceUrl: text('source_url').notNull(),
+  fetchedAt: text('fetched_at').notNull(),
+  expiresAt: text('expires_at').notNull(),
+})
+
+export const proactiveEvents = sqliteTable('proactive_events', {
+  id: text('id').primaryKey(),
+  dedupKey: text('dedup_key').notNull().unique(),
+  eventKey: text('event_key').notNull(),
+  sourceMessageId: text('source_message_id'),
+  sourceSentAt: text('source_sent_at'),
+  sourceTimezone: text('source_timezone'),
+  source: text('source').notNull(),
+  category: text('category').notNull(),
+  priority: integer('priority').notNull(),
+  mergeWindowKey: text('merge_window_key').notNull(),
+  tenseSwitchAt: text('tense_switch_at'),
+  allowModelSkip: integer('allow_model_skip').notNull().default(0),
+  title: text('title').notNull(),
+  changeSummary: text('change_summary').notNull(),
+  payloadJson: text('payload_json').notNull().default('{}'),
+  triggerAt: text('trigger_at').notNull(),
+  expiresAt: text('expires_at').notNull(),
+  recurrence: text('recurrence').notNull().default('none'),
+  targetDate: text('target_date'),
+  status: text('status').notNull(),
+  retryCount: integer('retry_count').notNull().default(0),
+  nextRetryAt: text('next_retry_at'),
+  nextCheckAt: text('next_check_at').notNull(),
+  mergedIntoId: text('merged_into_id'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const proactiveLedger = sqliteTable('proactive_ledger', {
+  id: text('id').primaryKey(),
+  eventId: text('event_id')
+    .notNull()
+    .references(() => proactiveEvents.id),
+  mergedEventIdsJson: text('merged_event_ids_json').notNull().default('[]'),
+  action: text('action').notNull(),
+  channel: text('channel').notNull(),
+  targetChatId: text('target_chat_id'),
+  sessionId: text('session_id'),
+  messageText: text('message_text'),
+  deliveryId: text('delivery_id'),
+  historyStatus: text('history_status').notNull().default('none'),
+  reason: text('reason'),
+  createdAt: text('created_at').notNull(),
+})
