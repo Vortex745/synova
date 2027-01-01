@@ -29,21 +29,17 @@ TLC 违例时非零退出（不变量 12 / 活性 13），可接 CI。`formal/ve
 | `CurrentIdsUnfinalized` | 本次 run 认领的消息都是没终结过的 | 同上守卫族 |
 | `BufferIdsUnfinalized` | 缓冲里都是未终结的消息 | 攒批缓冲语义 |
 | `LivenessAllSettled` | 每条已发消息最终要么收到终结、要么因 dispose 被放弃 | send→缓冲→pump→run→message_end/settle 全链 |
-| `NoFinalAfterDispose` | dispose 后不再发生任何终结 | **当前违例，见发现 #1** |
+| `NoFinalAfterDispose` | dispose 后不再发生任何终结 | **已修复（PR-1 router-machine.ts disposed final 态），已纳入主门禁** |
 
 ## 基线结果（2026-11-06，MaxSends=3）
 
 360 状态生成 / 124 可达状态全遍历 / 深度 8 / 亚秒完成；除发现 #1 外全部通过。动作覆盖核验（`-coverage 1`）：Send / MessageEndStop / MessageEndError / StreamError / FailRun / AgentSettled / CompactionStart / CompactionEnd / Dispose 全部触发。
 
-## 发现 #1（待用户裁决，未修）
+## 发现 #1（已在 PR-1 修复）
 
-**failRun 没有 disposed 守卫，dispose 与流错误竞态时旧 Router 会向新时间线发终结 chunk。**
+**原缺陷：failRun 没有 disposed 守卫，dispose 与流错误竞态时旧 Router 会向新时间线发终结 chunk。**
 
-TLC 违例轨迹（3 条消息）：`Send×3` → `CompactionStart` → **`Dispose`**（缓冲还压着 2 条）→ **`FailRun`** → 三条消息在 dispose 之后全部终结。
-
-代码机理：`createRouter` 的 promise 链 `void run.then(_, failRun)`（router.ts:622-624）在 `dispose()` 后仍存活；`session.dispose()` 走 `agent.abort()`，abort 让 prompt **resolve 不 reject**（HANDOFF T4 已验证），所以常规路径无害；但当流错误已经发生、拒绝排在微任务队列里时，用户此刻点「新会话」→ `dispose()` → 微任务里 `failRun` 照常执行 → `complete`/`emitErrorFor` → `batcher.terminate` **绕过已 dispose 的 batcher 直接 emit** → 渲染层对新时间线懒 upsert 出幽灵气泡。与 HANDOFF 已记录的「压缩中切模式留永久行」同族。
-
-修法（一行，等裁决）：`failRun` 开头加 `if (this.disposed) return`。修复后把 `NoFinalAfterDispose` 从 findings cfg 移回主 cfg。
+修复方式：PR-1 将 `RouterLoop` 控制面迁入 `src/main/chat/router-machine.ts`（XState v5 并行状态机 `active(run × compaction)` + 顶层 `disposed` final 态）。进入 `disposed` 后 Actor 自动停止并忽略后续 `FAIL_RUN`，`FailRun` 同步补齐 `/\ ~disposed`，`NoFinalAfterDispose` 已移回 `RouterLoopBuffering.cfg` 主门禁并保持全绿。
 
 ## 变异记录（证明检查器能抓到真回归）
 
@@ -68,8 +64,8 @@ TLC 违例轨迹（3 条消息）：`Send×3` → `CompactionStart` → **`Dispo
 
 ## 覆盖记录
 
-- sync commit：**c587af7**（docs(handoff): markdown 渲染决策、验收与踩坑）
-- 覆盖文件：`src/main/chat/router.ts` 的 `RouterLoop` 类（523-807 行）与 `mergeBufferItems` 的「多条合并」语义（缓冲全量取出，与顺序无关）
+- sync commit：**PR-1（router-machine.ts + disposed final 态）**
+- 覆盖文件：`src/main/chat/router-machine.ts`（控制面状态机）与 `src/main/chat/router.ts` 的 `RouterLoop` 壳层
 - 改动 RouterLoop 的缓冲/收尾/settle/dispose 逻辑后：重跑 `npm run tlc`；若语义有意变化，先改规格再让 TLC 重新裁决。更详细的操作指引见 `.zcode/skills/verify-router-buffering/SKILL.md`
 
 ## 扩展点（未做）

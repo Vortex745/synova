@@ -1,11 +1,15 @@
+import { randomUUID } from 'node:crypto'
 import { WeChatBot, type Credentials, type IncomingMessage, type Storage } from '@wechatbot/wechatbot'
-import type { ImChannelRuntimeView, ImConnectionState, WechatLoginStateView } from '../../../shared/protocol.ts'
+import { createActor } from 'xstate'
+import type { ImChannelRuntimeView, WechatLoginStateView } from '../../../shared/protocol.ts'
 import { errorMessageOf } from '../../chat/pi-shared.ts'
 import type { AppDb } from '../../db/client.ts'
 import { IM_WECHAT_STORAGE_KEY } from '../../db.ts'
 import { createLogger } from '../../logger.ts'
+import { getSharedStateInspector } from '../../state/inspector.ts'
 import { loadEncryptedJsonBlob, saveEncryptedJsonBlob } from '../store.ts'
 import type { InboundAttachment, InboundMessage, WechatAdapterController } from '../types.ts'
+import { createWechatMachine, projectWechatLoginState, projectWechatRuntimeStatus } from './wechat-machine.ts'
 
 const wechatLog = createLogger('im-wechat')
 
@@ -69,13 +73,8 @@ export function createWechatAdapter(options: WechatAdapterOptions): WechatAdapte
   let bot: WeChatBot | null = null
   let abortController: AbortController | null = null
   let messageHandler: ((msg: InboundMessage) => Promise<void>) | null = null
-  let state: ImConnectionState = 'disconnected'
-  let errorMsg: string | undefined
-  let lastActiveAt: string | undefined
-  let loginState: WechatLoginStateView = { phase: 'idle' }
-  let pendingVerifyCodeResolve: ((code: string) => void) | null = null
-  let pendingVerifyCodeReject: ((err: Error) => void) | null = null
-  let qrLoginInFlight: Promise<void> | null = null
+  let activeQrPromise: Promise<void> | null = null
+  let resolveActiveQr: (() => void) | null = null
 
   function readStoredCredentials(): Credentials | undefined {
     const blob = loadEncryptedJsonBlob(options.db, IM_WECHAT_STORAGE_KEY)
@@ -88,41 +87,7 @@ export function createWechatAdapter(options: WechatAdapterOptions): WechatAdapte
     return undefined
   }
 
-  function buildRuntimeStatus(): ImChannelRuntimeView {
-    const creds = bot?.getCredentials() ?? readStoredCredentials()
-    return {
-      channel: 'wechat',
-      enabled: state !== 'disabled',
-      configured: Boolean(creds),
-      state,
-      ...(creds?.userId ? { accountLabel: creds.userId } : {}),
-      ...(lastActiveAt ? { lastActiveAt } : {}),
-      ...(errorMsg ? { error: errorMsg } : {}),
-    }
-  }
-
-  function emitStatus(): void {
-    const snapshot = buildRuntimeStatus()
-    for (const listener of statusListeners) listener(snapshot)
-  }
-
-  function setLoginState(next: WechatLoginStateView): void {
-    loginState = next
-    for (const listener of loginListeners) listener(next)
-  }
-
-  function setConnectionState(next: ImConnectionState, err?: string): void {
-    state = next
-    errorMsg = err
-    emitStatus()
-  }
-
   function destroyBotInstance(): void {
-    if (pendingVerifyCodeReject) {
-      pendingVerifyCodeReject(new Error('登录已取消'))
-      pendingVerifyCodeReject = null
-      pendingVerifyCodeResolve = null
-    }
     if (abortController) {
       abortController.abort()
       abortController = null
@@ -137,30 +102,38 @@ export function createWechatAdapter(options: WechatAdapterOptions): WechatAdapte
     }
   }
 
+  function finishActiveQrPromise(): void {
+    const resolver = resolveActiveQr
+    resolveActiveQr = null
+    activeQrPromise = null
+    resolver?.()
+  }
+
   function createBotInstance(): WeChatBot {
     destroyBotInstance()
-    abortController = new AbortController()
+    const controller = new AbortController()
+    abortController = controller
     const instance = new WeChatBot({
       storage,
       autoRelogin: false,
       logLevel: 'warn',
       botAgent: 'Synova/0.1 (desktop)',
-      signal: abortController.signal,
+      signal: controller.signal,
     })
 
     instance.on('poll:start', () => {
-      setConnectionState('connected')
+      actor.send({ type: 'POLL_STARTED' })
     })
 
     instance.on('poll:success', () => {
-      if (state !== 'connected') setConnectionState('connected')
+      if (projectWechatRuntimeStatus(actor.getSnapshot()).state !== 'connected') {
+        actor.send({ type: 'POLL_STARTED' })
+      }
     })
 
     instance.on('session:expired', () => {
       wechatLog.warn('WeChat iLink session expired (-14), requiring QR re-login')
-      void storage.delete('cursor').catch(() => {})
-      setConnectionState('relogin_required', '微信登录态已过期，请重新扫码绑定')
-      setLoginState({ phase: 'expired', message: '微信登录态已过期，请重新扫码' })
+      actor.send({ type: 'SESSION_EXPIRED' })
     })
 
     instance.on('error', (err) => {
@@ -168,14 +141,11 @@ export function createWechatAdapter(options: WechatAdapterOptions): WechatAdapte
     })
 
     instance.on('close', () => {
-      if (state === 'connected' || state === 'connecting') {
-        setConnectionState('disconnected')
-      }
+      actor.send({ type: 'BOT_CLOSED' })
     })
 
     instance.onMessage(async (msg) => {
-      lastActiveAt = new Date().toISOString()
-      emitStatus()
+      actor.send({ type: 'TOUCH_ACTIVITY', iso: new Date().toISOString() })
       if (!messageHandler) return
       const attachments = extractInboundAttachments(msg)
       // 当消息仅有图片/文件时，SDK 的 msg.text 会返回 "[image]" 占位，清理掉以免干扰纯附件判断
@@ -200,113 +170,165 @@ export function createWechatAdapter(options: WechatAdapterOptions): WechatAdapte
     return instance
   }
 
+  const machine = createWechatMachine({
+    onRunQrLogin: ({ sendBack, receive }) => {
+      let settledConfirmed = false
+      let cancelled = false
+      let rejectVerify: ((err: Error) => void) | null = null
+      let resolveVerify: ((code: string) => void) | null = null
+
+      receive((event) => {
+        if (event.type !== 'SUBMIT_VERIFY_CODE') return
+        const resolver = resolveVerify
+        resolveVerify = null
+        rejectVerify = null
+        resolver?.(event.code.trim())
+      })
+
+      const instance = createBotInstance()
+      const currentController = abortController
+
+      void instance
+        .login({
+          force: true,
+          callbacks: {
+            onQrUrl: (url) => {
+              if (!cancelled) sendBack({ type: 'QR_URL_READY', qrUrl: url })
+            },
+            onScanned: () => {
+              if (!cancelled) sendBack({ type: 'QR_SCANNED' })
+            },
+            onExpired: () => {
+              if (!cancelled) sendBack({ type: 'QR_EXPIRED' })
+            },
+            onVerifyCode: (isRetry) =>
+              new Promise<string>((resolve, reject) => {
+                if (cancelled) {
+                  reject(new Error('登录已取消'))
+                  return
+                }
+                resolveVerify = resolve
+                rejectVerify = reject
+                sendBack({ type: 'VERIFY_CODE_NEEDED', isRetry })
+              }),
+          },
+        })
+        .then((creds) => {
+          if (cancelled) return
+          settledConfirmed = true
+          options.onCredentialsChanged?.({ accountId: creds.accountId, userId: creds.userId })
+          sendBack({ type: 'QR_CONFIRMED', accountId: creds.accountId, userId: creds.userId })
+          if (messageHandler) {
+            void instance.start().catch((err) => {
+              if (currentController?.signal.aborted) return
+              sendBack({ type: 'POLL_ERROR', message: errorMessageOf(err) })
+            })
+            sendBack({ type: 'POLL_STARTED' })
+          } else {
+            sendBack({ type: 'BOT_CLOSED' })
+          }
+        })
+        .catch((err) => {
+          if (cancelled || currentController?.signal.aborted) return
+          sendBack({ type: 'QR_FAILED', message: errorMessageOf(err) })
+        })
+        .finally(() => {
+          finishActiveQrPromise()
+        })
+
+      return () => {
+        cancelled = true
+        if (rejectVerify) {
+          rejectVerify(new Error('登录已取消'))
+          rejectVerify = null
+          resolveVerify = null
+        }
+        if (!settledConfirmed) {
+          currentController?.abort()
+        }
+        finishActiveQrPromise()
+      }
+    },
+    onSessionExpired: () => {
+      void storage.delete('cursor').catch(() => {})
+    },
+    onStopBot: () => {
+      destroyBotInstance()
+    },
+    onLogout: () => {
+      destroyBotInstance()
+      void storage.clear()
+      options.onCredentialsChanged?.({ accountId: undefined, userId: undefined })
+    },
+  })
+
+  const inspector = getSharedStateInspector()
+  const actor = createActor(machine, { id: `wechat-${randomUUID()}`, inspect: inspector.inspect })
+
+  let lastStatusKey = ''
+  let lastLoginKey = ''
+  actor.subscribe((snapshot) => {
+    const statusView = projectWechatRuntimeStatus(snapshot)
+    const statusKey = `${statusView.state}|${statusView.configured}|${statusView.accountLabel ?? ''}|${statusView.lastActiveAt ?? ''}|${statusView.error ?? ''}`
+    if (statusKey !== lastStatusKey) {
+      lastStatusKey = statusKey
+      for (const listener of statusListeners) listener(statusView)
+    }
+
+    const loginView = projectWechatLoginState(snapshot)
+    const loginKey = `${loginView.phase}|${loginView.qrUrl ?? ''}|${loginView.isRetry ?? ''}|${loginView.message ?? ''}`
+    if (loginKey !== lastLoginKey) {
+      lastLoginKey = loginKey
+      for (const listener of loginListeners) listener(loginView)
+    }
+  })
+  actor.start()
+
   async function start(onMessage: (msg: InboundMessage) => Promise<void>): Promise<void> {
     messageHandler = onMessage
     const stored = readStoredCredentials()
     if (!stored) {
-      setConnectionState('relogin_required', '尚未扫码绑定微信')
+      actor.send({ type: 'START_MISSING_CREDS' })
       return
     }
-    if (bot?.isRunning && state === 'connected') return
-    setConnectionState('connecting')
+    if (bot?.isRunning && projectWechatRuntimeStatus(actor.getSnapshot()).state === 'connected') return
+    actor.send({ type: 'START', hasCredentials: true, accountId: stored.accountId, userId: stored.userId })
     const instance = createBotInstance()
+    const currentController = abortController
     try {
       const creds = await instance.login({ force: false })
       options.onCredentialsChanged?.({ accountId: creds.accountId, userId: creds.userId })
-      // bot.start() 是持续轮询循环，后台运行不阻塞启动调用
       void instance.start().catch((err) => {
-        if (abortController?.signal.aborted) return
+        if (currentController?.signal.aborted) return
         wechatLog.error('WeChat polling loop stopped with error:', errorMessageOf(err))
-        setConnectionState('error', errorMessageOf(err))
+        actor.send({ type: 'POLL_ERROR', message: errorMessageOf(err) })
       })
-      setConnectionState('connected')
+      actor.send({ type: 'POLL_STARTED' })
     } catch (err) {
       wechatLog.error('WeChat adapter start failed:', errorMessageOf(err))
-      setConnectionState('relogin_required', `连接失败：${errorMessageOf(err)}`)
+      actor.send({ type: 'START_MISSING_CREDS' })
     }
   }
 
   async function stop(): Promise<void> {
-    destroyBotInstance()
-    setConnectionState('disconnected')
+    actor.send({ type: 'STOP' })
   }
 
-  async function startQrLogin(): Promise<void> {
-    if (qrLoginInFlight) return qrLoginInFlight
-    const run = (async () => {
-      setLoginState({ phase: 'requesting', message: '正在向微信请求登录二维码…' })
-      setConnectionState('connecting')
-      const instance = createBotInstance()
-      try {
-        const creds = await instance.login({
-          force: true,
-          callbacks: {
-            onQrUrl: (url) => {
-              setLoginState({ phase: 'qr_ready', qrUrl: url, message: '请使用手机微信扫描二维码' })
-            },
-            onScanned: () => {
-              setLoginState({
-                phase: 'scanned',
-                qrUrl: loginState.qrUrl,
-                message: '已扫码，请在手机微信上点击确认登录',
-              })
-            },
-            onExpired: () => {
-              setLoginState({ phase: 'expired', message: '二维码已过期，正在重新获取…' })
-            },
-            onVerifyCode: (isRetry) =>
-              new Promise<string>((resolve, reject) => {
-                pendingVerifyCodeResolve = resolve
-                pendingVerifyCodeReject = reject
-                setLoginState({
-                  phase: 'verify_code_required',
-                  isRetry,
-                  message: isRetry ? '验证码错误，请重新输入手机上显示的数字' : '请输入手机微信上显示的确认数字',
-                })
-              }),
-          },
-        })
-        options.onCredentialsChanged?.({ accountId: creds.accountId, userId: creds.userId })
-        setLoginState({ phase: 'confirmed', message: `已绑定微信账号：${creds.userId}` })
-        if (messageHandler) {
-          void instance.start().catch((err) => {
-            if (abortController?.signal.aborted) return
-            setConnectionState('error', errorMessageOf(err))
-          })
-          setConnectionState('connected')
-        } else {
-          setConnectionState('disconnected')
-        }
-      } catch (err) {
-        const message = errorMessageOf(err)
-        if (!abortController?.signal.aborted) {
-          setLoginState({ phase: 'error', message: `扫码登录失败：${message}` })
-          setConnectionState('error', message)
-        }
-      }
-    })()
-
-    qrLoginInFlight = run
-    try {
-      await run
-    } finally {
-      if (qrLoginInFlight === run) qrLoginInFlight = null
-    }
+  function startQrLogin(): Promise<void> {
+    if (activeQrPromise) return activeQrPromise
+    activeQrPromise = new Promise<void>((resolve) => {
+      resolveActiveQr = resolve
+    })
+    actor.send({ type: 'START_QR_LOGIN' })
+    return activeQrPromise
   }
 
   function submitVerifyCode(code: string): void {
-    const resolver = pendingVerifyCodeResolve
-    pendingVerifyCodeResolve = null
-    pendingVerifyCodeReject = null
-    resolver?.(code.trim())
+    actor.send({ type: 'SUBMIT_VERIFY_CODE', code })
   }
 
   async function logout(): Promise<void> {
-    destroyBotInstance()
-    await storage.clear()
-    options.onCredentialsChanged?.({ accountId: undefined, userId: undefined })
-    setLoginState({ phase: 'idle' })
-    setConnectionState('disconnected')
+    actor.send({ type: 'LOGOUT' })
   }
 
   async function sendTyping(chatId: string): Promise<void> {
@@ -317,7 +339,7 @@ export function createWechatAdapter(options: WechatAdapterOptions): WechatAdapte
   async function sendText(chatId: string, text: string): Promise<void> {
     if (!bot) throw new Error('微信通道未连接')
     await bot.send(chatId, text)
-    lastActiveAt = new Date().toISOString()
+    actor.send({ type: 'TOUCH_ACTIVITY', iso: new Date().toISOString() })
   }
 
   async function downloadAttachment(
@@ -342,7 +364,7 @@ export function createWechatAdapter(options: WechatAdapterOptions): WechatAdapte
     maxChunkChars: WECHAT_MAX_CHUNK_CHARS,
     start,
     stop,
-    getRuntimeStatus: buildRuntimeStatus,
+    getRuntimeStatus: () => projectWechatRuntimeStatus(actor.getSnapshot()),
     sendTyping,
     sendText,
     downloadAttachment,
@@ -350,7 +372,7 @@ export function createWechatAdapter(options: WechatAdapterOptions): WechatAdapte
       statusListeners.add(listener)
       return () => statusListeners.delete(listener)
     },
-    getLoginState: () => loginState,
+    getLoginState: () => projectWechatLoginState(actor.getSnapshot()),
     onLoginStateChange: (listener) => {
       loginListeners.add(listener)
       return () => loginListeners.delete(listener)

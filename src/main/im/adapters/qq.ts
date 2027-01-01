@@ -1,7 +1,11 @@
-import type { ImChannelRuntimeView, ImConnectionState } from '../../../shared/protocol.ts'
+import { randomUUID } from 'node:crypto'
+import { createActor, waitFor } from 'xstate'
+import type { ImChannelRuntimeView } from '../../../shared/protocol.ts'
 import { errorMessageOf } from '../../chat/pi-shared.ts'
 import { createLogger } from '../../logger.ts'
+import { getSharedStateInspector } from '../../state/inspector.ts'
 import type { InboundAttachment, InboundMessage, QqAdapterController } from '../types.ts'
+import { createQqMachine, projectQqRuntimeStatus } from './qq-machine.ts'
 
 const qqLog = createLogger('im-qq')
 
@@ -89,18 +93,8 @@ export function createQqAdapter(options: QqAdapterOptions = {}): QqAdapterContro
   let accessToken = ''
   let tokenExpiresAt = 0
   let tokenDurationMs = 7200 * 1000
-
-  let ws: QqWsLike | null = null
-  let heartbeatTimer: ReturnType<typeof setInterval> | null = null
-  let reconnectTimer: ReturnType<typeof setTimeout> | null = null
-  let reconnectAttempt = 0
-  let stopped = true
-  let sessionId: string | null = null
-  let lastSeq: number | null = null
   let messageHandler: ((msg: InboundMessage) => Promise<void>) | null = null
-  let state: ImConnectionState = 'disconnected'
-  let lastActiveAt: string | undefined
-  let errorMsg: string | undefined
+  let activeSocket: QqWsLike | null = null
 
   // 每个 msg_id 维护单调递增的 msg_seq，满足 QQ 被动回复幂等去重契约
   const msgSeqCounters = new Map<string, number>()
@@ -113,25 +107,6 @@ export function createQqAdapter(options: QqAdapterOptions = {}): QqAdapterContro
       if (oldestKey) msgSeqCounters.delete(oldestKey)
     }
     return next
-  }
-
-  function buildStatus(): ImChannelRuntimeView {
-    return {
-      channel: 'qq',
-      enabled: !stopped,
-      configured: Boolean(appId && appSecret),
-      state,
-      ...(appId ? { accountLabel: `AppID ${appId}` } : {}),
-      ...(lastActiveAt ? { lastActiveAt } : {}),
-      ...(errorMsg ? { error: errorMsg } : {}),
-    }
-  }
-
-  function setState(next: ImConnectionState, err?: string): void {
-    state = next
-    errorMsg = err
-    const snapshot = buildStatus()
-    for (const listener of statusListeners) listener(snapshot)
   }
 
   async function fetchAccessToken(creds: { appId: string; appSecret: string }): Promise<{
@@ -181,57 +156,132 @@ export function createQqAdapter(options: QqAdapterOptions = {}): QqAdapterContro
     return body.url
   }
 
-  function clearTimers(): void {
-    if (heartbeatTimer) {
-      clearInterval(heartbeatTimer)
-      heartbeatTimer = null
-    }
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer)
-      reconnectTimer = null
-    }
-  }
+  const machine = createQqMachine({
+    fetchGateway: async () => {
+      const gatewayUrl = await fetchGatewayUrl()
+      await ensureAccessToken()
+      return { gatewayUrl }
+    },
+    openSocket: ({ gatewayUrl, sessionId, lastSeq, sendBack }) => {
+      let closed = false
+      const socket = createWebSocket(gatewayUrl)
+      activeSocket = socket
+      const tokenSnapshot = accessToken
 
-  function closeSocket(): void {
-    clearTimers()
-    if (ws) {
-      try {
-        ws.close(1000, 'closing')
-      } catch {
-        // 忽略关闭异常
+      socket.addEventListener('message', (rawEvent: unknown) => {
+        if (closed) return
+        const rawData =
+          typeof rawEvent === 'object' && rawEvent !== null && 'data' in rawEvent
+            ? (rawEvent as { data: unknown }).data
+            : rawEvent
+        const text =
+          typeof rawData === 'string'
+            ? rawData
+            : Buffer.isBuffer(rawData)
+              ? rawData.toString('utf8')
+              : rawData instanceof ArrayBuffer
+                ? Buffer.from(rawData).toString('utf8')
+                : ''
+        let payload: QqGatewayPayload
+        try {
+          payload = JSON.parse(text) as QqGatewayPayload
+        } catch {
+          return
+        }
+        if (typeof payload.s === 'number') {
+          sendBack({ type: 'GATEWAY_SEQ', seq: payload.s })
+        }
+        if (payload.op === 10) {
+          const intervalMs = Math.max(
+            5_000,
+            Number((payload.d as { heartbeat_interval?: number } | undefined)?.heartbeat_interval ?? 30_000)
+          )
+          sendBack({ type: 'GATEWAY_HELLO', heartbeatIntervalMs: intervalMs })
+          if (sessionId && lastSeq !== null) {
+            socket.send(
+              JSON.stringify({
+                op: 6,
+                d: { token: `QQBot ${tokenSnapshot}`, session_id: sessionId, seq: lastSeq },
+              })
+            )
+          } else {
+            socket.send(
+              JSON.stringify({
+                op: 2,
+                d: { token: `QQBot ${tokenSnapshot}`, intents: QQ_INTENT_GROUP_AND_C2C, shard: [0, 1] },
+              })
+            )
+          }
+          return
+        }
+        if (payload.op === 0 && payload.t) {
+          void handleDispatch(payload.t, payload.d).catch((err) => {
+            qqLog.warn('handle QQ dispatch failed:', errorMessageOf(err))
+          })
+          return
+        }
+        if (payload.op === 7) {
+          sendBack({ type: 'GATEWAY_OP7_RECONNECT' })
+          return
+        }
+        if (payload.op === 9) {
+          sendBack({ type: 'GATEWAY_OP9_INVALID_SESSION' })
+        }
+      })
+
+      socket.addEventListener('close', () => {
+        if (closed) return
+        if (activeSocket === socket) activeSocket = null
+        sendBack({ type: 'SOCKET_CLOSED' })
+      })
+
+      socket.addEventListener('error', (err: unknown) => {
+        qqLog.warn('QQ WebSocket error:', errorMessageOf(err))
+      })
+
+      return () => {
+        closed = true
+        if (activeSocket === socket) activeSocket = null
+        try {
+          socket.close(1000, 'closing')
+        } catch {
+          // 忽略关闭异常
+        }
       }
-      ws = null
-    }
-  }
+    },
+    startHeartbeat: ({ intervalMs, getLastSeq }) => {
+      const timer = setInterval(() => {
+        if (activeSocket && activeSocket.readyState === 1) {
+          activeSocket.send(JSON.stringify({ op: 1, d: getLastSeq() }))
+        }
+      }, intervalMs)
+      timer.unref?.()
+      return () => {
+        clearInterval(timer)
+      }
+    },
+  })
 
-  function scheduleReconnect(resetSession = false): void {
-    if (stopped) return
-    if (resetSession) {
-      sessionId = null
-      lastSeq = null
-    }
-    clearTimers()
-    const delayMs = Math.min(30_000, 1000 * Math.pow(2, reconnectAttempt))
-    reconnectAttempt += 1
-    setState('connecting', `连接中断，${Math.round(delayMs / 1000)}s 后重连`)
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null
-      void connectGateway()
-    }, delayMs)
-    reconnectTimer.unref?.()
-  }
+  const inspector = getSharedStateInspector()
+  const actor = createActor(machine, { id: `qq-${randomUUID()}`, inspect: inspector.inspect })
+  let lastEmittedKey = ''
+  actor.subscribe((snapshot) => {
+    const view = projectQqRuntimeStatus(snapshot)
+    const key = `${view.state}|${view.enabled}|${view.configured}|${view.accountLabel ?? ''}|${view.lastActiveAt ?? ''}|${view.error ?? ''}`
+    if (key === lastEmittedKey) return
+    lastEmittedKey = key
+    for (const listener of statusListeners) listener(view)
+  })
+  actor.start()
 
   async function handleDispatch(eventType: string, data: unknown): Promise<void> {
     if (eventType === 'READY') {
       const ready = data as { session_id?: string }
-      if (ready?.session_id) sessionId = ready.session_id
-      reconnectAttempt = 0
-      setState('connected')
+      actor.send({ type: 'GATEWAY_READY', sessionId: ready?.session_id })
       return
     }
     if (eventType === 'RESUMED') {
-      reconnectAttempt = 0
-      setState('connected')
+      actor.send({ type: 'GATEWAY_RESUMED' })
       return
     }
     if (!messageHandler) return
@@ -240,9 +290,10 @@ export function createQqAdapter(options: QqAdapterOptions = {}): QqAdapterContro
       const ev = data as QqC2cEventData
       const openid = ev.author?.user_openid ?? ev.author?.id
       if (!openid || !ev.id) return
-      lastActiveAt = new Date(now()).toISOString()
+      const activeIso = new Date(now()).toISOString()
+      actor.send({ type: 'TOUCH_ACTIVITY', iso: activeIso })
       const attachments = normalizeAttachments(ev.attachments)
-      const receivedAt = ev.timestamp ?? lastActiveAt
+      const receivedAt = ev.timestamp ?? activeIso
       await messageHandler({
         channel: 'qq',
         messageId: ev.id,
@@ -264,9 +315,10 @@ export function createQqAdapter(options: QqAdapterOptions = {}): QqAdapterContro
       const groupId = ev.group_openid
       const memberId = ev.author?.member_openid ?? ev.author?.id
       if (!groupId || !memberId || !ev.id) return
-      lastActiveAt = new Date(now()).toISOString()
+      const activeIso = new Date(now()).toISOString()
+      actor.send({ type: 'TOUCH_ACTIVITY', iso: activeIso })
       const attachments = normalizeAttachments(ev.attachments)
-      const receivedAt = ev.timestamp ?? lastActiveAt
+      const receivedAt = ev.timestamp ?? activeIso
       await messageHandler({
         channel: 'qq',
         messageId: ev.id,
@@ -280,104 +332,6 @@ export function createQqAdapter(options: QqAdapterOptions = {}): QqAdapterContro
         replyContext: { chatKind: 'group', msgId: ev.id, receivedAt },
         receivedAt,
       })
-    }
-  }
-
-  async function connectGateway(): Promise<void> {
-    if (stopped) return
-    closeSocket()
-    setState('connecting')
-    try {
-      const gatewayUrl = await fetchGatewayUrl()
-      if (stopped) return
-      const token = await ensureAccessToken()
-      const socket = createWebSocket(gatewayUrl)
-      ws = socket
-
-      socket.addEventListener('message', (rawEvent: unknown) => {
-        const rawData =
-          typeof rawEvent === 'object' && rawEvent !== null && 'data' in rawEvent
-            ? (rawEvent as { data: unknown }).data
-            : rawEvent
-        const text =
-          typeof rawData === 'string'
-            ? rawData
-            : Buffer.isBuffer(rawData)
-              ? rawData.toString('utf8')
-              : rawData instanceof ArrayBuffer
-                ? Buffer.from(rawData).toString('utf8')
-                : ''
-        let payload: QqGatewayPayload
-        try {
-          payload = JSON.parse(text) as QqGatewayPayload
-        } catch {
-          return
-        }
-        if (typeof payload.s === 'number') {
-          lastSeq = payload.s
-        }
-        if (payload.op === 10) {
-          const intervalMs = Math.max(
-            5_000,
-            Number((payload.d as { heartbeat_interval?: number } | undefined)?.heartbeat_interval ?? 30_000)
-          )
-          if (heartbeatTimer) clearInterval(heartbeatTimer)
-          heartbeatTimer = setInterval(() => {
-            if (ws === socket && socket.readyState === 1) {
-              socket.send(JSON.stringify({ op: 1, d: lastSeq }))
-            }
-          }, intervalMs)
-          heartbeatTimer.unref?.()
-
-          if (sessionId && lastSeq !== null) {
-            socket.send(
-              JSON.stringify({
-                op: 6,
-                d: { token: `QQBot ${token}`, session_id: sessionId, seq: lastSeq },
-              })
-            )
-          } else {
-            socket.send(
-              JSON.stringify({
-                op: 2,
-                d: { token: `QQBot ${token}`, intents: QQ_INTENT_GROUP_AND_C2C, shard: [0, 1] },
-              })
-            )
-          }
-          return
-        }
-        if (payload.op === 0 && payload.t) {
-          void handleDispatch(payload.t, payload.d).catch((err) => {
-            qqLog.warn('handle QQ dispatch failed:', errorMessageOf(err))
-          })
-          return
-        }
-        if (payload.op === 7) {
-          closeSocket()
-          scheduleReconnect(false)
-          return
-        }
-        if (payload.op === 9) {
-          closeSocket()
-          scheduleReconnect(true)
-        }
-      })
-
-      socket.addEventListener('close', () => {
-        if (ws === socket) {
-          ws = null
-          clearTimers()
-          if (!stopped) scheduleReconnect(false)
-        }
-      })
-
-      socket.addEventListener('error', (err: unknown) => {
-        qqLog.warn('QQ WebSocket error:', errorMessageOf(err))
-      })
-    } catch (err) {
-      qqLog.error('QQ gateway connect failed:', errorMessageOf(err))
-      setState('error', errorMessageOf(err))
-      scheduleReconnect(false)
     }
   }
 
@@ -422,7 +376,7 @@ export function createQqAdapter(options: QqAdapterOptions = {}): QqAdapterContro
         msg_seq: nextMsgSeq(msgId),
       })
       if (passive.ok) {
-        lastActiveAt = new Date(now()).toISOString()
+        actor.send({ type: 'TOUCH_ACTIVITY', iso: new Date(now()).toISOString() })
         return
       }
       // 40034005 = 被动回复 msg_id 已过期，自动降级为不带 msg_id 的主动消息
@@ -436,7 +390,7 @@ export function createQqAdapter(options: QqAdapterOptions = {}): QqAdapterContro
     if (!proactive.ok) {
       throw new Error(proactive.message || `QQ 主动消息发送失败（HTTP ${proactive.status}）`)
     }
-    lastActiveAt = new Date(now()).toISOString()
+    actor.send({ type: 'TOUCH_ACTIVITY', iso: new Date(now()).toISOString() })
   }
 
   async function downloadAttachment(
@@ -460,46 +414,37 @@ export function createQqAdapter(options: QqAdapterOptions = {}): QqAdapterContro
     channel: 'qq',
     maxChunkChars: QQ_MAX_CHUNK_CHARS,
     configure(credentials) {
-      const changed = appId !== credentials.appId || appSecret !== credentials.appSecret
-      appId = credentials.appId.trim()
-      appSecret = credentials.appSecret.trim()
-      if (changed) {
+      const nextAppId = credentials.appId.trim()
+      const nextSecret = credentials.appSecret.trim()
+      if (appId !== nextAppId || appSecret !== nextSecret) {
         accessToken = ''
         tokenExpiresAt = 0
-        sessionId = null
-        lastSeq = null
       }
+      appId = nextAppId
+      appSecret = nextSecret
+      actor.send({ type: 'CONFIGURE', appId: nextAppId, appSecret: nextSecret })
     },
     async testConnection(credentials) {
       await fetchAccessToken({ appId: credentials.appId.trim(), appSecret: credentials.appSecret.trim() })
     },
     async start(onMessage) {
       messageHandler = onMessage
-      if (!appId || !appSecret) {
-        setState('disconnected', '尚未配置 QQ 机器人 AppID/AppSecret')
-        return
+      actor.send({ type: 'START' })
+      if (actor.getSnapshot().matches('fetchingGateway')) {
+        await waitFor(actor, (snapshot) => !snapshot.matches('fetchingGateway'))
       }
-      stopped = false
-      reconnectAttempt = 0
-      await connectGateway()
     },
     async stop() {
-      stopped = true
-      closeSocket()
-      setState('disconnected')
+      actor.send({ type: 'STOP' })
     },
     async logout() {
-      stopped = true
-      closeSocket()
       appId = ''
       appSecret = ''
       accessToken = ''
       tokenExpiresAt = 0
-      sessionId = null
-      lastSeq = null
-      setState('disconnected')
+      actor.send({ type: 'LOGOUT' })
     },
-    getRuntimeStatus: buildStatus,
+    getRuntimeStatus: () => projectQqRuntimeStatus(actor.getSnapshot()),
     sendText,
     downloadAttachment,
     onStatusChange: (listener) => {

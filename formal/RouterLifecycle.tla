@@ -167,6 +167,24 @@ FinishCreate ==
                /\ waitOrder' = IF sessionWaits \/ rebuildWaits THEN "none" ELSE waitOrder
                /\ UNCHANGED <<promiseRef, sessionCaptured, rebuildCaptured>>
 
+(*** PR-3 desktopLifecycleMachine acquiring.onError：createRouter 失败时
+ *** 清理 promiseRef 并唤醒等待者（无残留指针），后续 EnsureRouter / 会话切换可重试恢复 ***)
+FinishCreateFail ==
+    /\ queue = <<>>
+    /\ \E r \in Routers :
+         /\ status[r] = "creating"
+         /\ promiseRef = r
+         /\ status' = [status EXCEPT ![r] = "disposed"]
+         /\ promiseRef' = "none"
+         /\ LET sessionWaits == sessionPhase = "waiting" /\ sessionCaptured = r
+                rebuildWaits == rebuildPhase = "waiting" /\ rebuildCaptured = r
+            IN /\ sessionPhase' = IF sessionWaits THEN "idle" ELSE sessionPhase
+               /\ sessionCaptured' = IF sessionWaits THEN "none" ELSE sessionCaptured
+               /\ rebuildPhase' = IF rebuildWaits THEN "idle" ELSE rebuildPhase
+               /\ rebuildCaptured' = IF rebuildWaits THEN "none" ELSE rebuildCaptured
+               /\ waitOrder' = IF sessionWaits \/ rebuildWaits THEN "none" ELSE waitOrder
+               /\ UNCHANGED queue
+
 -----------------------------------------------------------------------------
 (*** ipc.ts:222-225 / 261-264：会话续体 ***)
 (*** 若抓住的 Router 仍是当前 promise：dispose + 清空 → await getRouter() 新建；***)
@@ -248,6 +266,7 @@ Next ==
     \/ QueueRebuildEntry
     \/ DrainRebuildEntry
     \/ FinishCreate
+    \/ FinishCreateFail
     \/ DrainSession
     \/ DrainRebuild
 
