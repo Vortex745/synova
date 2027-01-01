@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import * as electron from 'electron'
 import { and, desc, eq, lt } from 'drizzle-orm'
-import type { ImChannel, ImConfigView, ImPairingView } from '../../shared/protocol.ts'
+import type { AutomationPushTarget, ImChannel, ImConfigView, ImPairingView } from '../../shared/protocol.ts'
 import type { AppDb } from '../db/client.ts'
 import { IM_CONFIG_KEY, IM_WECHAT_STORAGE_KEY, getSetting, setSetting } from '../db.ts'
 import { imBindings, imDedup, imPairings } from '../db/schema.ts'
@@ -269,6 +269,51 @@ export function listImBindings(db: AppDb): ImBindingRow[] {
     cursorState: row.cursorState,
     updatedAt: row.updatedAt,
   }))
+}
+
+function formatPushTargetShortId(id: string): string {
+  return id.length <= 14 ? id : `${id.slice(0, 6)}…${id.slice(-4)}`
+}
+
+function formatPushTargetLabel(channel: ImChannel, chatId: string, chatKind?: 'c2c' | 'group'): string {
+  const shortId = formatPushTargetShortId(chatId)
+  if (channel === 'wechat') return `微信 · ${shortId}`
+  return chatKind === 'group' ? `QQ 群聊 · ${shortId}` : `QQ 私聊 · ${shortId}`
+}
+
+export function listImPushTargets(db: AppDb): AutomationPushTarget[] {
+  const targets: AutomationPushTarget[] = []
+  const seen = new Set<string>()
+
+  const pushUnique = (channel: ImChannel, rawChatId: string, chatKind?: 'c2c' | 'group') => {
+    const chatId = rawChatId.trim()
+    if (!chatId) return
+    const key = `${channel}:${chatId}`
+    if (seen.has(key)) return
+    seen.add(key)
+    const normalizedKind = channel === 'qq' ? (chatKind === 'group' ? 'group' : 'c2c') : undefined
+    targets.push({
+      channel,
+      chatId,
+      ...(normalizedKind ? { chatKind: normalizedKind } : {}),
+      label: formatPushTargetLabel(channel, chatId, normalizedKind),
+    })
+  }
+
+  for (const binding of listImBindings(db)) {
+    const kind = binding.channel === 'qq' && binding.replyContext.chatKind === 'group' ? 'group' : 'c2c'
+    pushUnique(binding.channel, binding.externalChatId, binding.channel === 'qq' ? kind : undefined)
+  }
+
+  const config = getImConfig(db)
+  for (const chatId of config.allowlist.wechat) {
+    pushUnique('wechat', chatId)
+  }
+  for (const chatId of config.allowlist.qq) {
+    pushUnique('qq', chatId, 'c2c')
+  }
+
+  return targets
 }
 
 export function upsertImBinding(

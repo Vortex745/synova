@@ -1,12 +1,22 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import {
+  AUTOMATION_INTERVAL_MIN_MINUTES,
+  AUTOMATION_MAX_PUSH_TARGETS,
+  AUTOMATION_NAME_MAX_LENGTH,
   CHAT_IMAGE_MAX_BYTES,
   CHAT_TEXT_FILE_MAX_BYTES,
   MODEL_CONTEXT_WINDOW_MAX,
   MODEL_CONTEXT_WINDOW_MIN,
 } from '../shared/protocol.ts'
 import {
+  automationArchiveRunRequestSchema,
+  automationIdRequestSchema,
+  automationPushTargetSchema,
+  automationRunIdRequestSchema,
+  automationSaveRequestSchema,
+  automationScheduleSchema,
+  automationToggleRequestSchema,
   chatPickAttachmentRequestSchema,
   chatReadTextFileRequestSchema,
   chatSendRequestSchema,
@@ -360,4 +370,159 @@ test('models IPC schemas validate URLs, strip trailing slashes, enforce contextW
 
   assert.deepEqual(parseIpcRequest(modelCheckRequestSchema, 'models:check', { slot: 'ocr' }), { slot: 'ocr' })
   assert.throws(() => parseIpcRequest(modelCheckRequestSchema, 'models:check', { slot: 'unknown' }))
+})
+
+test('automation schemas validate schedule kinds, cron expressions, cwd normalization, and deduplication', () => {
+  assert.deepEqual(
+    parseIpcRequest(automationScheduleSchema, 'automations:save', {
+      kind: 'interval',
+      everyMinutes: AUTOMATION_INTERVAL_MIN_MINUTES,
+    }),
+    { kind: 'interval', everyMinutes: AUTOMATION_INTERVAL_MIN_MINUTES }
+  )
+  assert.throws(() =>
+    parseIpcRequest(automationScheduleSchema, 'automations:save', {
+      kind: 'interval',
+      everyMinutes: AUTOMATION_INTERVAL_MIN_MINUTES - 1,
+    })
+  )
+
+  assert.deepEqual(
+    parseIpcRequest(automationScheduleSchema, 'automations:save', {
+      kind: 'weekly',
+      weekdays: [5, 1, 5],
+      hour: 9,
+      minute: 30,
+    }),
+    { kind: 'weekly', weekdays: [1, 5], hour: 9, minute: 30 }
+  )
+
+  assert.deepEqual(
+    parseIpcRequest(automationScheduleSchema, 'automations:save', {
+      kind: 'cron',
+      expression: '  */15 9-17 * * 1-5  ',
+    }),
+    { kind: 'cron', expression: '*/15 9-17 * * 1-5' }
+  )
+  assert.throws(() =>
+    parseIpcRequest(automationScheduleSchema, 'automations:save', {
+      kind: 'cron',
+      expression: '*/0 * * * *',
+    })
+  )
+
+  assert.deepEqual(
+    parseIpcRequest(automationPushTargetSchema, 'automations:save', {
+      channel: 'qq',
+      chatId: '  group-1  ',
+      chatKind: 'group',
+      label: '  核心群  ',
+    }),
+    { channel: 'qq', chatId: 'group-1', chatKind: 'group', label: '核心群' }
+  )
+
+  const saved = parseIpcRequest(automationSaveRequestSchema, 'automations:save', {
+    id: '  auto-1  ',
+    name: '  日报汇总  ',
+    prompt: '  整理今日进度  ',
+    skillIds: ['  skill-a  ', 'skill-b', 'skill-a'],
+    sessionIds: ['  sess-1  ', 'sess-2', 'sess-1'],
+    newSessionTitles: ['  新跟踪会话  '],
+    schedule: { kind: 'daily', hour: 18, minute: 0 },
+    pushTargets: [
+      { channel: 'wechat', chatId: 'u1', label: 'Alice' },
+      { channel: 'wechat', chatId: 'u1', label: 'Alice Duplicate' },
+      { channel: 'qq', chatId: 'u1', label: 'Alice QQ' },
+    ],
+    enabled: true,
+  })
+  assert.deepEqual(saved, {
+    id: 'auto-1',
+    name: '日报汇总',
+    prompt: '整理今日进度',
+    skillIds: ['skill-a', 'skill-b'],
+    sessionIds: ['sess-1', 'sess-2'],
+    newSessionTitles: ['新跟踪会话'],
+    schedule: { kind: 'daily', hour: 18, minute: 0 },
+    pushTargets: [
+      { channel: 'wechat', chatId: 'u1', label: 'Alice' },
+      { channel: 'qq', chatId: 'u1', label: 'Alice QQ' },
+    ],
+    enabled: true,
+  })
+
+  const withNewOnly = parseIpcRequest(automationSaveRequestSchema, 'automations:save', {
+    name: '检查任务',
+    prompt: '跑测试',
+    newSessionTitles: [''],
+    schedule: { kind: 'monthly', dayOfMonth: 31, hour: 9, minute: 0 },
+  })
+  assert.deepEqual(withNewOnly.newSessionTitles, [''])
+
+  assert.throws(() =>
+    parseIpcRequest(automationSaveRequestSchema, 'automations:save', {
+      name: 'x'.repeat(AUTOMATION_NAME_MAX_LENGTH + 1),
+      prompt: 'test',
+      sessionIds: ['s1'],
+      schedule: { kind: 'daily', hour: 9, minute: 0 },
+    })
+  )
+  assert.throws(() =>
+    parseIpcRequest(automationSaveRequestSchema, 'automations:save', {
+      name: 'test',
+      prompt: 'test',
+      sessionIds: [],
+      schedule: { kind: 'daily', hour: 9, minute: 0 },
+    })
+  )
+  assert.throws(() =>
+    parseIpcRequest(automationSaveRequestSchema, 'automations:save', {
+      name: 'test',
+      prompt: 'test',
+      sessionIds: Array.from({ length: 15 }, (_, i) => `s-${i}`),
+      newSessionTitles: Array.from({ length: 6 }, () => ''),
+      schedule: { kind: 'daily', hour: 9, minute: 0 },
+    })
+  )
+  assert.throws(() =>
+    parseIpcRequest(automationSaveRequestSchema, 'automations:save', {
+      name: 'test',
+      prompt: 'test',
+      sessionIds: ['s1'],
+      pushTargets: Array.from({ length: AUTOMATION_MAX_PUSH_TARGETS + 1 }, (_, i) => ({
+        channel: 'wechat',
+        chatId: `chat-${i}`,
+        label: `Chat ${i}`,
+      })),
+      schedule: { kind: 'daily', hour: 9, minute: 0 },
+    })
+  )
+
+  assert.deepEqual(parseIpcRequest(automationIdRequestSchema, 'automations:delete', { id: '  auto-1  ' }), {
+    id: 'auto-1',
+  })
+  assert.throws(() => parseIpcRequest(automationIdRequestSchema, 'automations:delete', { id: '   ' }))
+
+  assert.deepEqual(
+    parseIpcRequest(automationToggleRequestSchema, 'automations:toggle', { id: '  auto-1  ', enabled: false }),
+    { id: 'auto-1', enabled: false }
+  )
+  assert.throws(() => parseIpcRequest(automationToggleRequestSchema, 'automations:toggle', { id: 'a', enabled: 1 }))
+
+  assert.deepEqual(parseIpcRequest(automationRunIdRequestSchema, 'automations:mark-run-read', { runId: '  run-1  ' }), {
+    runId: 'run-1',
+  })
+  assert.deepEqual(
+    parseIpcRequest(automationArchiveRunRequestSchema, 'automations:archive-run', {
+      runId: '  run-1  ',
+      archived: true,
+    }),
+    { runId: 'run-1', archived: true }
+  )
+  assert.throws(() =>
+    parseIpcRequest(automationArchiveRunRequestSchema, 'automations:archive-run', {
+      runId: 'run-1',
+      archived: 'true',
+    })
+  )
 })

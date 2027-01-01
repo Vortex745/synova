@@ -50,7 +50,7 @@ function buildTrayIcon(nativeImageApi: typeof electron.nativeImage): electron.Na
 }
 
 export interface AppTrayHandle {
-  updateStatus: (summary: { enabled: boolean; connectedCount: number }) => void
+  updateStatus: (summary: { enabled: boolean; connectedCount: number; activeAutomations?: number }) => void
   destroy: () => void
 }
 
@@ -64,19 +64,26 @@ export function createAppTray(options: { onShowWindow: () => void; onQuit: () =>
     return null
   }
 
-  let statusLabel = 'IM 入口：未启用'
+  let imStatusLabel = 'IM 入口：未启用'
+  let automationStatusLabel: string | null = null
 
   const rebuildMenu = (): void => {
     if (!tray || tray.isDestroyed()) return
+    const statusItems: electron.MenuItemConstructorOptions[] = [{ label: imStatusLabel, enabled: false }]
+    if (automationStatusLabel) {
+      statusItems.push({ label: automationStatusLabel, enabled: false })
+    }
     const menu = Menu.buildFromTemplate([
       { label: '打开 Synova', click: options.onShowWindow },
       { type: 'separator' },
-      { label: statusLabel, enabled: false },
+      ...statusItems,
       { type: 'separator' },
       { label: '彻底退出', click: options.onQuit },
     ])
     tray.setContextMenu(menu)
-    tray.setToolTip(`Synova · ${statusLabel}`)
+    const tooltipParts = [imStatusLabel]
+    if (automationStatusLabel) tooltipParts.push(automationStatusLabel)
+    tray.setToolTip(`Synova · ${tooltipParts.join(' · ')}`)
   }
 
   tray.on('click', options.onShowWindow)
@@ -84,12 +91,13 @@ export function createAppTray(options: { onShowWindow: () => void; onQuit: () =>
   rebuildMenu()
 
   return {
-    updateStatus: ({ enabled, connectedCount }) => {
-      statusLabel = !enabled
+    updateStatus: ({ enabled, connectedCount, activeAutomations }) => {
+      imStatusLabel = !enabled
         ? 'IM 入口：未启用'
         : connectedCount > 0
           ? `IM 入口：在线（${connectedCount} 通道）`
           : 'IM 入口：已启用（待连接）'
+      automationStatusLabel = activeAutomations && activeAutomations > 0 ? `自动化：${activeAutomations} 条启用` : null
       rebuildMenu()
     },
     destroy: () => {

@@ -398,7 +398,7 @@ export const CHAT_APPROVAL_EVENT_CHANNEL = 'chat:approval-event'
 export const CHAT_RESOLVE_APPROVAL_CHANNEL = 'chat:resolve-approval'
 
 export type ImChannel = 'wechat' | 'qq'
-export type ApprovalSource = 'desktop' | ImChannel
+export type ApprovalSource = 'desktop' | ImChannel | 'automation'
 
 export type SandboxApprovalStatus = 'pending' | 'approved' | 'rejected' | 'aborted' | 'timed_out'
 export type SandboxRiskLevel = 'high' | 'critical'
@@ -1261,4 +1261,120 @@ export interface ImApi {
   rejectImPairing: (code: string) => Promise<ImStatusResponse>
   removeImAllowlistUser: (channel: ImChannel, senderId: string) => Promise<ImStatusResponse>
   onImState: (listener: (state: ImStatusResponse) => void) => () => void
+}
+
+// ---- 定时自动化规则与运行记录 ----
+
+export const AUTOMATIONS_LIST_CHANNEL = 'automations:list'
+export const AUTOMATIONS_SAVE_CHANNEL = 'automations:save'
+export const AUTOMATIONS_DELETE_CHANNEL = 'automations:delete'
+export const AUTOMATIONS_TOGGLE_CHANNEL = 'automations:toggle'
+export const AUTOMATIONS_RUN_NOW_CHANNEL = 'automations:run-now'
+export const AUTOMATIONS_MARK_RUN_READ_CHANNEL = 'automations:mark-run-read'
+export const AUTOMATIONS_MARK_ALL_READ_CHANNEL = 'automations:mark-all-read'
+export const AUTOMATIONS_ARCHIVE_RUN_CHANNEL = 'automations:archive-run'
+export const AUTOMATIONS_OPEN_SESSION_CHANNEL = 'automations:open-session'
+export const AUTOMATIONS_STATE_EVENT_CHANNEL = 'automations:state'
+
+export const AUTOMATION_NAME_MAX_LENGTH = 80
+export const AUTOMATION_PROMPT_MAX_LENGTH = 8000
+export const AUTOMATION_INTERVAL_MIN_MINUTES = 5
+export const AUTOMATION_INTERVAL_MAX_MINUTES = 10_080
+export const AUTOMATION_MAX_PUSH_TARGETS = 20
+export const AUTOMATION_MAX_SESSIONS = 20
+
+export type AutomationSchedule =
+  | { kind: 'interval'; everyMinutes: number }
+  | { kind: 'daily'; hour: number; minute: number }
+  | { kind: 'weekly'; weekdays: number[]; hour: number; minute: number }
+  | { kind: 'monthly'; dayOfMonth: number; hour: number; minute: number }
+  | { kind: 'cron'; expression: string }
+
+export interface AutomationPushTarget {
+  channel: ImChannel
+  chatId: string
+  chatKind?: 'c2c' | 'group'
+  label: string
+}
+
+export interface AutomationImDeliveryResult {
+  channel: ImChannel
+  chatId: string
+  label: string
+  status: 'sent' | 'failed'
+  error?: string
+  sentAt: string
+}
+
+export type AutomationRunTrigger = 'scheduled' | 'manual'
+export type AutomationRunStatus = 'running' | 'done' | 'failed'
+
+export interface AutomationRuleView {
+  id: string
+  name: string
+  prompt: string
+  skillIds: string[]
+  sessionIds: string[]
+  schedule: AutomationSchedule
+  pushTargets: AutomationPushTarget[]
+  enabled: boolean
+  nextRunAt: string | null
+  lastRunAt: string | null
+  consecutiveFailures: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AutomationRunView {
+  id: string
+  automationId: string
+  automationName: string
+  sessionId: string | null
+  trigger: AutomationRunTrigger
+  status: AutomationRunStatus
+  summary: string
+  error: string | null
+  imDelivery: AutomationImDeliveryResult[]
+  readAt: string | null
+  archivedAt: string | null
+  startedAt: string
+  finishedAt: string | null
+  promotedAt: string | null
+}
+
+export interface AutomationSaveInput {
+  id?: string
+  name: string
+  prompt: string
+  skillIds?: string[]
+  sessionIds?: string[]
+  newSessionTitles?: string[]
+  schedule: AutomationSchedule
+  pushTargets?: AutomationPushTarget[]
+  enabled?: boolean
+}
+
+export interface AutomationsStateResponse {
+  rules: AutomationRuleView[]
+  runs: AutomationRunView[]
+  unreadCount: number
+  pushTargets: AutomationPushTarget[]
+  activeRuleCount: number
+}
+
+export interface AutomationsOpenSessionResponse {
+  sessionId: string
+}
+
+export interface AutomationsApi {
+  listAutomations: () => Promise<AutomationsStateResponse>
+  saveAutomation: (input: AutomationSaveInput) => Promise<AutomationsStateResponse>
+  deleteAutomation: (id: string) => Promise<AutomationsStateResponse>
+  toggleAutomation: (id: string, enabled: boolean) => Promise<AutomationsStateResponse>
+  runAutomationNow: (id: string) => Promise<AutomationsStateResponse>
+  markAutomationRunRead: (runId: string) => Promise<AutomationsStateResponse>
+  markAllAutomationRunsRead: () => Promise<AutomationsStateResponse>
+  archiveAutomationRun: (runId: string, archived: boolean) => Promise<AutomationsStateResponse>
+  openAutomationSession: (runId: string) => Promise<AutomationsOpenSessionResponse>
+  onAutomationsState: (listener: (state: AutomationsStateResponse) => void) => () => void
 }

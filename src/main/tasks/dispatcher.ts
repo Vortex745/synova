@@ -198,6 +198,9 @@ export function createTaskDispatcher(options: TaskDispatcherOptions): TaskDispat
     const taskRequestApproval: ApprovalRequester | undefined = options.requestApproval
       ? (input) => {
           const effectiveSource = input.source ?? source ?? 'desktop'
+          if (effectiveSource === 'automation') {
+            return Promise.resolve('deny')
+          }
           const timeoutMs =
             input.timeoutMs ??
             (effectiveSource !== 'desktop'

@@ -79,7 +79,17 @@ function WindowControls() {
 
 // 共享外壳：Inset 布局（侧边栏地面 + 页面卡片）、折叠、手机全屏菜单与设置窗口。
 // 所有页面只作为 children 放进页面卡片，不各自处理折叠/断点。
-export function AppShell({ children }: { children: ReactNode }) {
+export function AppShell({
+  children,
+  activeView,
+  onSelectView,
+  unreadAutomationsCount,
+}: {
+  children: ReactNode
+  activeView?: 'chat' | 'automations'
+  onSelectView?: (view: 'chat' | 'automations') => void
+  unreadAutomationsCount?: number
+}) {
   const [width, setWidth] = useState(() => window.innerWidth)
   const [userFolded, setUserFolded] = useState(readFolded)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -223,6 +233,9 @@ export function AppShell({ children }: { children: ReactNode }) {
           inert={layout.mobile ? !menuOpen : layout.folded}
           onNavigate={layout.mobile ? closeMenu : undefined}
           onOpenSettings={() => setSettingsOpen(true)}
+          activeView={activeView}
+          onSelectView={onSelectView}
+          unreadAutomationsCount={unreadAutomationsCount}
         />
         <div className="shell-topbar" data-test="mobile-topbar">
           <div className="flex min-w-0 items-center gap-[9px]">

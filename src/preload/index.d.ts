@@ -1,4 +1,5 @@
 import type {
+  AutomationsApi,
   ChatApi,
   ImApi,
   KnowledgeUploadApi,
@@ -11,7 +12,7 @@ import type {
 
 declare global {
   interface Window {
-    api: ChatApi & WindowApi & MemoryApi & KnowledgeUploadApi & McpApi & SkillsApi & ModelsApi & ImApi
+    api: ChatApi & WindowApi & MemoryApi & KnowledgeUploadApi & McpApi & SkillsApi & ModelsApi & ImApi & AutomationsApi
   }
 }
 

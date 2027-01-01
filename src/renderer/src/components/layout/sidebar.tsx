@@ -1,6 +1,17 @@
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { LayoutDashboard, MessageCircle, MessageSquare, Moon, Plus, Search, Settings, Sun, Trash2 } from 'lucide-react'
+import {
+  Clock,
+  LayoutDashboard,
+  MessageCircle,
+  MessageSquare,
+  Moon,
+  Plus,
+  Search,
+  Settings,
+  Sun,
+  Trash2,
+} from 'lucide-react'
 import { AgentDisclosure } from '@/components/agents/agent-disclosure'
 import { IconSwap } from '@/components/agents/icon-swap'
 import { Button } from '@/components/motion/button/base'
@@ -14,6 +25,7 @@ import { EASE_ENTER, EASE_EXIT } from '@/lib/ease'
 import { effectiveMs, staggerDelayMs, useMotionReplay, useMotionTokens } from '@/lib/motion-tokens'
 import { useEdgeFade } from '@/lib/hooks/use-edge-fade'
 import { useAttachmentStore } from '@/stores/attachment-store'
+import { useAutomationsStore } from '@/stores/automations-store'
 import { useChatStore } from '@/stores/chat-store'
 import { useKnowledgeUploadStore } from '@/stores/knowledge-upload-store'
 import { cn } from '@/lib/utils'
@@ -44,12 +56,19 @@ export function Sidebar({
   inert,
   onNavigate,
   onOpenSettings,
+  activeView = 'chat',
+  onSelectView,
+  unreadAutomationsCount,
 }: {
   inert?: boolean
   onNavigate?: () => void
   onOpenSettings?: () => void
+  activeView?: 'chat' | 'automations'
+  onSelectView?: (view: 'chat' | 'automations') => void
+  unreadAutomationsCount?: number
 }) {
   const refsCount = useChatStore((s) => s.timelineRefs.length)
+  const automationsSessionsVersion = useAutomationsStore((s) => s.sessionsVersion)
   const [sessions, setSessions] = useState<ChatSessionSummary[]>([])
   const [query, setQuery] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
@@ -80,7 +99,7 @@ export function Sidebar({
 
   useEffect(() => {
     refresh()
-  }, [refresh, refsCount])
+  }, [refresh, refsCount, activeView, automationsSessionsVersion])
 
   const visible = useMemo(() => {
     const keyword = query.trim().toLowerCase()
@@ -90,6 +109,7 @@ export function Sidebar({
   const scrollFade = useEdgeFade<HTMLDivElement>('y', [visible.length, searchOpen])
 
   const createSession = () => {
+    onSelectView?.('chat')
     void window.api
       .newChatSession()
       .then(refresh)
@@ -98,6 +118,7 @@ export function Sidebar({
   }
 
   const openSession = (id: string) => {
+    onSelectView?.('chat')
     void window.api
       .switchChatSession(id)
       .then(refresh)
@@ -242,6 +263,31 @@ export function Sidebar({
           </button>
         </div>
 
+        <div className="flex shrink-0 flex-col" data-no-drag>
+          <button
+            type="button"
+            className={cn(SIDEBAR_ROW, activeView === 'automations' ? SIDEBAR_ROW_CURRENT : SIDEBAR_ROW_IDLE)}
+            aria-label="自动化"
+            aria-current={activeView === 'automations' ? 'page' : undefined}
+            data-test="nav-automations"
+            onClick={() => {
+              onSelectView?.('automations')
+              onNavigate?.()
+            }}
+          >
+            <Clock className="size-[18px] shrink-0" />
+            <span className="min-w-0 flex-1 truncate">自动化</span>
+            {(unreadAutomationsCount ?? 0) > 0 && (
+              <span
+                data-test="automations-unread-badge"
+                className="shrink-0 rounded-full bg-primary px-1.5 py-0.5 text-[11px] leading-none font-medium text-primary-foreground tabular-nums"
+              >
+                {unreadAutomationsCount! > 99 ? '99+' : unreadAutomationsCount}
+              </span>
+            )}
+          </button>
+        </div>
+
         <div className="flex h-9 shrink-0 items-center justify-between max-md:h-11" data-no-drag>
           <span id="sessions-group-title" className="pl-[9px] text-xs font-medium text-shell-hint">
             会话
@@ -292,7 +338,7 @@ export function Sidebar({
           )}
           <AnimatePresence initial={false}>
             {visible.map((session, index) => {
-              const current = session.current
+              const current = session.current && activeView !== 'automations'
               const delay = reduce ? 0 : staggerDelayMs(index, listStagger) / 1000
               return (
                 <motion.div

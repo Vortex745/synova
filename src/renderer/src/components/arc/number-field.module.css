@@ -1,0 +1,350 @@
+/* Adapted from uiarc.dev/components/number-field; tokens mapped locally to Synova theme. */
+.field {
+  --nf-surface: var(--shell-page);
+  --nf-surface-muted: color-mix(in oklab, var(--foreground) 6%, transparent);
+  --nf-text-secondary: color-mix(in oklab, var(--foreground) 72%, transparent);
+  --nf-text-muted: var(--muted-foreground);
+  --nf-border: var(--border-strong);
+  --nf-radius: 12px;
+  --nf-duration-instant: 80ms;
+  --nf-duration-fast: 140ms;
+  --nf-duration-standard: 180ms;
+  --nf-duration-spring: 220ms;
+  --nf-ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
+  --nf-ease-spring: cubic-bezier(0.2, 0.9, 0.25, 1);
+  --nf-height: 40px;
+  --nf-step: 32px;
+  --nf-inset: 3px;
+  --nf-text: 16px;
+  --nf-width: var(--number-field-width, 196px);
+  --nf-limit: color-mix(in oklab, var(--warning) 78%, var(--foreground));
+  display: grid;
+  min-width: 0;
+}
+
+.field[data-size='sm'] {
+  --nf-height: 36px;
+  --nf-step: 28px;
+  --nf-inset: 3px;
+  --nf-text: 14px;
+  --nf-width: var(--number-field-width, 176px);
+}
+
+.field[data-size='lg'] {
+  --nf-height: 44px;
+  --nf-step: 34px;
+  --nf-inset: 4px;
+  --nf-text: 20px;
+  --nf-width: var(--number-field-width, 228px);
+}
+
+.head {
+  display: flex;
+  width: min(100%, var(--nf-width));
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.headCompact {
+  margin-bottom: 4px;
+}
+
+.label {
+  min-width: 0;
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.label[data-scrub] {
+  cursor: ew-resize;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.limit {
+  flex: none;
+  color: var(--nf-limit);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.control {
+  display: flex;
+  align-items: center;
+  width: min(100%, var(--nf-width));
+  min-height: var(--nf-height);
+  gap: 2px;
+  border: 1px solid var(--nf-border);
+  border-radius: var(--nf-radius);
+  padding: var(--nf-inset);
+  background: var(--nf-surface);
+  transition:
+    border-color var(--nf-duration-fast) var(--nf-ease-standard),
+    background-color var(--nf-duration-standard) var(--nf-ease-standard),
+    box-shadow var(--nf-duration-fast) var(--nf-ease-standard),
+    opacity var(--nf-duration-fast) var(--nf-ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .control:hover,
+  .field:has(.label[data-scrub]:hover) .control {
+    border-color: color-mix(in oklab, var(--foreground) 24%, transparent);
+  }
+}
+
+.control[data-scrubbing],
+.control:not([data-warn]):focus-within {
+  border-color: color-mix(in oklab, var(--foreground) 34%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 16%, transparent);
+}
+
+.control[data-warn],
+.control[data-warn]:hover {
+  border-color: color-mix(in oklab, var(--warning) 58%, var(--nf-border));
+  background: color-mix(in oklab, var(--warning) 6%, var(--nf-surface));
+}
+
+.control[data-warn]:has(input:focus) {
+  border-color: color-mix(in oklab, var(--warning) 82%, var(--nf-border));
+}
+
+.control[data-disabled] {
+  opacity: 0.5;
+  background: var(--nf-surface-muted);
+}
+
+.step {
+  display: grid;
+  width: var(--nf-step);
+  height: var(--nf-step);
+  flex: 0 0 var(--nf-step);
+  place-items: center;
+  border: 0;
+  border-radius: max(8px, calc(var(--nf-radius) - var(--nf-inset) - 1px));
+  padding: 0;
+  background: transparent;
+  color: var(--nf-text-secondary);
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  outline: none;
+  transition:
+    background-color var(--nf-duration-fast) var(--nf-ease-standard),
+    color var(--nf-duration-fast) var(--nf-ease-standard),
+    opacity var(--nf-duration-standard) var(--nf-ease-standard);
+}
+
+.icon {
+  display: grid;
+  place-items: center;
+}
+
+.icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .step:hover:not(:disabled, [aria-disabled='true']) {
+    background: var(--nf-surface-muted);
+    color: var(--foreground);
+  }
+}
+
+.step:is(:active, [data-pressed]):not(:disabled, [aria-disabled='true']) {
+  background: color-mix(in oklab, var(--foreground) 11%, var(--nf-surface));
+  color: var(--foreground);
+  transition:
+    background-color var(--nf-duration-instant) var(--nf-ease-standard),
+    color var(--nf-duration-instant) var(--nf-ease-standard);
+}
+
+.step:focus-visible {
+  background: var(--nf-surface-muted);
+  color: var(--foreground);
+  box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--foreground) 32%, transparent);
+}
+
+.step[aria-disabled='true'] {
+  opacity: 0.32;
+  cursor: not-allowed;
+}
+
+.step:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.control[data-strain='max'] .step[aria-disabled='true']:last-child,
+.control[data-strain='min'] .step[aria-disabled='true']:first-child {
+  opacity: 0.65;
+  color: var(--nf-limit);
+  transition:
+    opacity 60ms linear,
+    color 60ms linear;
+}
+
+.valueWrap {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-self: stretch;
+  align-items: center;
+  justify-content: center;
+  cursor: text;
+}
+
+.control[data-disabled] .valueWrap {
+  cursor: not-allowed;
+}
+
+.value {
+  display: inline-flex;
+  align-items: baseline;
+  white-space: nowrap;
+  color: var(--foreground);
+  font-size: var(--nf-text);
+  font-weight: 500;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  transition: color var(--nf-duration-standard) var(--nf-ease-standard);
+}
+
+.affix {
+  display: inline-flex;
+  color: var(--nf-text-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.char {
+  display: inline-block;
+  overflow-x: clip;
+  white-space: pre;
+}
+
+.number {
+  position: relative;
+  display: inline-grid;
+  align-items: center;
+}
+
+.display {
+  display: inline-flex;
+  grid-area: 1 / 1;
+}
+
+.display[data-hidden] {
+  position: absolute;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+}
+
+.mirror {
+  grid-area: 1 / 1;
+  white-space: pre;
+}
+
+.input {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  left: 0;
+  width: calc(100% + 1em);
+  height: 100%;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--foreground);
+  font: inherit;
+  font-variant-numeric: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  text-align: left;
+  outline: none;
+}
+
+.input::selection {
+  background: color-mix(in oklab, var(--foreground) 16%, transparent);
+  color: transparent;
+}
+
+.input:disabled {
+  cursor: not-allowed;
+}
+
+.column {
+  --feather: 0.2em;
+  position: relative;
+  display: inline-block;
+  overflow-x: visible;
+  overflow-y: clip;
+  margin-block: calc(var(--feather) * -1);
+  padding-block: var(--feather);
+  mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    #000 calc(var(--feather) * 1.5),
+    #000 calc(100% - var(--feather) * 1.5),
+    transparent
+  );
+  mask-repeat: repeat-x;
+  mask-clip: no-clip;
+}
+
+.symbol {
+  display: inline-block;
+  overflow-x: clip;
+  white-space: pre;
+}
+
+.messageSlot {
+  display: block;
+  overflow: hidden;
+}
+
+.hint {
+  display: block;
+  padding-top: 6px;
+  color: var(--nf-text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .control,
+  .step {
+    transition:
+      opacity var(--nf-duration-instant) linear,
+      border-color var(--nf-duration-instant) linear,
+      background-color var(--nf-duration-instant) linear;
+  }
+  .control[data-strain] .value {
+    color: var(--nf-limit);
+    transition: none;
+  }
+}

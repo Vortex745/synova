@@ -4,6 +4,7 @@ import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { ADMIN_PORT_DEFAULT } from '../shared/admin.ts'
 import { WIN_CONTROL_CHANNEL, WIN_SET_OVERLAY_CHANNEL, WIN_STATE_CHANNEL } from '../shared/protocol.ts'
 import { parseIpcRequest, windowControlRequestSchema, windowSetOverlayRequestSchema } from './ipc-schemas.ts'
+import { registerAutomationsIpc, type AutomationsRuntimeHandle } from './automations/ipc.ts'
 import { registerChatIpc } from './chat/ipc.ts'
 import { openDb } from './db.ts'
 import { createQqAdapter } from './im/adapters/qq.ts'
@@ -42,8 +43,17 @@ loadDotEnv()
 let mainWin: BrowserWindow | null = null
 let chatIpc: ReturnType<typeof registerChatIpc> | null = null
 let imRuntime: ImRuntimeHandle | null = null
+let automationsRuntime: AutomationsRuntimeHandle | null = null
 let appTray: AppTrayHandle | null = null
+let imTraySummary = { enabled: false, connectedCount: 0 }
+let activeAutomationCount = 0
 let isQuitting = false
+
+const syncTrayStatus = (): void => {
+  appTray?.updateStatus({ ...imTraySummary, activeAutomations: activeAutomationCount })
+}
+
+const shouldKeepAliveInTray = (): boolean => Boolean(imRuntime?.shouldMinimizeToTray()) || activeAutomationCount > 0
 
 const isWindows = process.platform === 'win32'
 
@@ -80,7 +90,7 @@ function createWindow(): void {
   mainWin = win
 
   win.on('close', (event) => {
-    if (!isQuitting && imRuntime?.shouldMinimizeToTray()) {
+    if (!isQuitting && shouldKeepAliveInTray()) {
       event.preventDefault()
       win.hide()
     }
@@ -222,7 +232,26 @@ void app
         sessionHub: chatIpc.sessionHub,
         ragService,
       }),
-      onTrayStateChanged: (summary) => appTray?.updateStatus(summary),
+      onTrayStateChanged: (summary) => {
+        imTraySummary = summary
+        syncTrayStatus()
+        automationsRuntime?.broadcastState()
+      },
+    })
+    automationsRuntime = registerAutomationsIpc({
+      getWindow: () => mainWin,
+      db,
+      sessionHub: chatIpc.sessionHub,
+      agentDir,
+      getConfigRevision: chatIpc.getConfigRevision,
+      pushImText: (target, text) => imRuntime!.gateway.pushProactiveText(target, text),
+      hasSession: chatIpc.hasSession,
+      createPersistentSession: chatIpc.createPersistentSession,
+      switchToSession: chatIpc.switchToSession,
+      onActiveCountChanged: (count) => {
+        activeAutomationCount = count
+        syncTrayStatus()
+      },
     })
     ipcMain.handle(WIN_SET_OVERLAY_CHANNEL, (_event, request: unknown) => {
       parseIpcRequest(windowSetOverlayRequestSchema, WIN_SET_OVERLAY_CHANNEL, request)
@@ -252,12 +281,13 @@ void app
 app.on('before-quit', () => {
   isQuitting = true
   chatIpc?.flushPendingDeletes()
+  automationsRuntime?.dispose()
   void imRuntime?.stopAll().catch(() => {})
   chatIpc?.sessionHub.disposeAll()
   appTray?.destroy()
 })
 
 app.on('window-all-closed', () => {
-  if (!isQuitting && imRuntime?.shouldMinimizeToTray()) return
+  if (!isQuitting && shouldKeepAliveInTray()) return
   if (process.platform !== 'darwin') app.quit()
 })

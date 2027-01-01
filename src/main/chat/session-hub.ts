@@ -41,6 +41,7 @@ export interface SessionHubOptions {
     source: ApprovalSource
     sessionId?: string
     newSession?: boolean
+    cwd?: string
     uiBlocksEnabled: boolean
     callbacks: DesktopSessionCallbacks & { onTurnSettled?: () => void }
     getBoundSessionId: () => string | undefined
@@ -108,6 +109,13 @@ export interface SessionHub {
     text: string
     images?: ImageContent[]
     configRevision: number
+  }) => Promise<SessionReplyResult>
+  /** 执行一次自动化回合（优先复用既有绑定会话，未在运行期间被桌面或 IM 占用则完成后释放） */
+  runAutomationTurn: (params: {
+    prompt: string
+    sessionId?: string
+    configRevision: number
+    onSessionCreated?: (sessionId: string) => void
   }) => Promise<SessionReplyResult>
   /** 按 sessionId 定位活跃 Router（供 TaskDispatcher 定向回注；未加载的 IM 会话按需恢复） */
   resolveRouterForSession: (sessionId: string) => Promise<Router | null>
@@ -252,6 +260,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     isIm: boolean
     resumeSessionId?: string
     newSession?: boolean
+    cwd?: string
     uiBlocksEnabled: boolean
     configRevision: number
   }): Promise<ManagedSession> {
@@ -307,6 +316,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
       source: params.source,
       sessionId: params.resumeSessionId,
       newSession: params.newSession,
+      cwd: params.cwd,
       uiBlocksEnabled: params.uiBlocksEnabled,
       callbacks,
       getBoundSessionId: () => boundSessionId,
@@ -330,7 +340,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     }
     entryRef = entry
     sessions.set(actualSessionId, entry)
-    if (params.isIm && params.source !== 'desktop') {
+    if (params.isIm && params.source !== 'desktop' && params.source !== 'automation') {
       knownImChannels.set(actualSessionId, params.source)
     }
     return entry
@@ -516,29 +526,17 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     }
   }
 
-  async function sendImMessage(params: {
-    channel: ImChannel
-    sessionId?: string
-    newSession?: boolean
-    text: string
+  function collectRouterTurn(
+    entry: ManagedSession,
+    text: string,
     images?: ImageContent[]
-    configRevision: number
-  }): Promise<SessionReplyResult> {
-    const { sessionId, router } = await acquireImSession({
-      channel: params.channel,
-      sessionId: params.sessionId,
-      newSession: params.newSession,
-      configRevision: params.configRevision,
-    })
-    const entry = sessions.get(sessionId)
-    if (!entry) throw new Error(`会话不可用：${sessionId}`)
+  ): Promise<SessionReplyResult> {
     entry.lastActiveAt = now()
-
     entry.awaitingSendIds += 1
     return new Promise<SessionReplyResult>((resolve, reject) => {
       const collector: PendingTurnCollector = { chunks: [], resolve }
-      router
-        .send(params.text, params.images)
+      entry.router
+        .send(text, images)
         .then((id) => {
           entry.awaitingSendIds = Math.max(0, entry.awaitingSendIds - 1)
           const early = entry.earlyTurns.get(id)
@@ -562,6 +560,82 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
           reject(err)
         })
     })
+  }
+
+  async function sendImMessage(params: {
+    channel: ImChannel
+    sessionId?: string
+    newSession?: boolean
+    text: string
+    images?: ImageContent[]
+    configRevision: number
+  }): Promise<SessionReplyResult> {
+    const { sessionId } = await acquireImSession({
+      channel: params.channel,
+      sessionId: params.sessionId,
+      newSession: params.newSession,
+      configRevision: params.configRevision,
+    })
+    const entry = sessions.get(sessionId)
+    if (!entry) throw new Error(`会话不可用：${sessionId}`)
+    return collectRouterTurn(entry, params.text, params.images)
+  }
+
+  async function runAutomationTurn(params: {
+    prompt: string
+    sessionId?: string
+    configRevision: number
+    onSessionCreated?: (sessionId: string) => void
+  }): Promise<SessionReplyResult> {
+    let entry: ManagedSession | undefined
+    const targetSessionId = params.sessionId
+    if (targetSessionId) {
+      entry = sessions.get(targetSessionId)
+      if (!entry) {
+        const inflight = creatingBySessionId.get(targetSessionId)
+        if (inflight) entry = await inflight
+      }
+      if (!entry) {
+        const promise = spawnManagedSession({
+          source: 'automation',
+          isDesktop: false,
+          isIm: false,
+          resumeSessionId: targetSessionId,
+          newSession: false,
+          uiBlocksEnabled: false,
+          configRevision: params.configRevision,
+        })
+        creatingBySessionId.set(targetSessionId, promise)
+        try {
+          entry = await promise
+        } finally {
+          if (creatingBySessionId.get(targetSessionId) === promise) {
+            creatingBySessionId.delete(targetSessionId)
+          }
+        }
+      }
+    } else {
+      entry = await spawnManagedSession({
+        source: 'automation',
+        isDesktop: false,
+        isIm: false,
+        newSession: true,
+        uiBlocksEnabled: false,
+        configRevision: params.configRevision,
+      })
+    }
+
+    try {
+      params.onSessionCreated?.(entry.sessionId)
+      return await collectRouterTurn(entry, params.prompt)
+    } finally {
+      if (!entry.isDesktop && !entry.isIm && entry.pendingTurns.size === 0 && entry.awaitingSendIds === 0) {
+        if (sessions.get(entry.sessionId) === entry) {
+          sessions.delete(entry.sessionId)
+        }
+        entry.router.dispose()
+      }
+    }
   }
 
   async function resolveRouterForSession(sessionId: string): Promise<Router | null> {
@@ -638,6 +712,7 @@ export function createSessionHub(options: SessionHubOptions): SessionHub {
     rebuildIdleDesktopRouter,
     acquireImSession,
     sendImMessage,
+    runAutomationTurn,
     resolveRouterForSession,
     subscribeSessionReplies,
     disposeSession,

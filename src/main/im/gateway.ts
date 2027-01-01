@@ -1,5 +1,5 @@
 import type { ImageContent } from '@earendil-works/pi-ai'
-import type { ChatApprovalRequestEvent, ImChannel } from '../../shared/protocol.ts'
+import type { AutomationPushTarget, ChatApprovalRequestEvent, ImChannel } from '../../shared/protocol.ts'
 import type { SessionHub, SessionReplyResult } from '../chat/session-hub.ts'
 import { errorMessageOf } from '../chat/pi-shared.ts'
 import type { AppDb } from '../db/client.ts'
@@ -54,6 +54,10 @@ export interface ImGateway {
   registerAdapter: (adapter: ImAdapter) => void
   getAdapter: (channel: ImChannel) => ImAdapter | undefined
   handleInbound: (msg: InboundMessage) => Promise<void>
+  pushProactiveText: (
+    target: AutomationPushTarget,
+    text: string
+  ) => Promise<{ ok: true } | { ok: false; error: string }>
   syncRunningState: () => Promise<void>
   stopAll: () => Promise<void>
 }
@@ -395,6 +399,30 @@ export function createImGateway(deps: ImGatewayDeps): ImGateway {
     })
   }
 
+  async function pushProactiveText(
+    target: AutomationPushTarget,
+    text: string
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    const config = getImConfig(deps.db)
+    const channelEnabled = target.channel === 'wechat' ? config.wechat.enabled : config.qq.enabled
+    if (!config.enabled || !channelEnabled) {
+      return { ok: false, error: 'IM 通道未启用' }
+    }
+    const adapter = adapters.get(target.channel)
+    if (!adapter) {
+      return { ok: false, error: 'IM 通道未注册' }
+    }
+    // QQ 主动推送不带 msgId，确保适配器走主动消息分支而非被动回复窗口
+    const replyContext: Record<string, string> =
+      target.channel === 'qq' ? { chatKind: target.chatKind ?? 'c2c' } : { userId: target.chatId }
+    try {
+      await sendSegmented(adapter, target.chatId, text, replyContext)
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: errorMessageOf(err) }
+    }
+  }
+
   async function syncRunningState(): Promise<void> {
     const config = getImConfig(deps.db)
     for (const [channel, adapter] of adapters) {
@@ -429,6 +457,7 @@ export function createImGateway(deps: ImGatewayDeps): ImGateway {
     registerAdapter,
     getAdapter: (channel) => adapters.get(channel),
     handleInbound,
+    pushProactiveText,
     syncRunningState,
     stopAll,
   }

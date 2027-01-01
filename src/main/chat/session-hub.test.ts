@@ -201,4 +201,99 @@ describe('session hub multi-session routing and eviction', () => {
       db.$client.close()
     }
   })
+
+  it('runs automation turn with isolated cwd/source, disposes when unopened, and keeps alive when opened on desktop mid-run', async () => {
+    const sessionDir = makeTempDir()
+    const seenOptions: Array<{ source: string; cwd?: string; uiBlocksEnabled: boolean; newSession?: boolean }> = []
+    const desktopChunks: string[] = []
+
+    const hub = createSessionHub({
+      desktopCallbacks: {
+        onChunk: (ev) => {
+          if (ev.delta) desktopChunks.push(ev.delta)
+        },
+        onNotice: () => {},
+        onStreamEvent: () => {},
+        onThinking: () => {},
+        onCompaction: () => {},
+        onContext: () => {},
+        onCheckpoint: () => {},
+      },
+      buildRouterOptions: ({ source, sessionId, newSession, cwd, uiBlocksEnabled, callbacks }) => {
+        seenOptions.push({ source, cwd, uiBlocksEnabled, newSession })
+        return {
+          mode: 'fake',
+          cwd: cwd ?? sessionDir,
+          sessionCwd: sessionDir,
+          agentDir: sessionDir,
+          sessionDir,
+          resumeSessionId: sessionId,
+          newSession,
+          fakeStreamDelayMs: 60,
+          uiBlocksEnabled,
+          onChunk: callbacks.onChunk,
+          onNotice: callbacks.onNotice,
+          onStreamEvent: callbacks.onStreamEvent,
+          onThinking: callbacks.onThinking,
+          onCompaction: callbacks.onCompaction,
+          onContext: callbacks.onContext,
+          onCheckpoint: callbacks.onCheckpoint,
+          onTurnSettled: callbacks.onTurnSettled,
+        }
+      },
+    })
+
+    try {
+      let createdId = ''
+      const firstReply = await hub.runAutomationTurn({
+        prompt: '每日晨报',
+        configRevision: 1,
+        onSessionCreated: (id) => {
+          createdId = id
+        },
+      })
+      assert.ok(createdId)
+      assert.equal(firstReply.sessionId, createdId)
+      assert.ok(firstReply.text.includes('每日晨报'))
+      assert.deepEqual(seenOptions[0], {
+        source: 'automation',
+        cwd: undefined,
+        uiBlocksEnabled: false,
+        newSession: true,
+      })
+      assert.equal(hub.getActiveImSessionCount(), 0)
+      assert.equal(await hub.resolveRouterForSession(createdId), null)
+
+      // 复用已有会话（先离屏恢复再释放）
+      const resumedReply = await hub.runAutomationTurn({
+        prompt: '续写晨报',
+        sessionId: createdId,
+        configRevision: 1,
+      })
+      assert.equal(resumedReply.sessionId, createdId)
+      assert.ok(resumedReply.text.includes('续写晨报'))
+      assert.equal(seenOptions[1]?.newSession, false)
+      assert.equal(await hub.resolveRouterForSession(createdId), null)
+
+      // 桌面已打开该会话时直接复用同一 Router，不重复 spawn 且完成后保留桌面占用
+      await hub.acquireDesktopRouter({
+        target: { resumeId: createdId },
+        uiBlocksEnabled: true,
+        configRevision: 1,
+      })
+      const optionsCountBeforeShared = seenOptions.length
+      const sharedReply = await hub.runAutomationTurn({
+        prompt: '桌面在线期间触发自动化',
+        sessionId: createdId,
+        configRevision: 1,
+      })
+      assert.equal(seenOptions.length, optionsCountBeforeShared)
+      assert.equal(sharedReply.sessionId, createdId)
+      assert.equal(hub.getDesktopRouter()?.getSessionId(), createdId)
+      assert.ok(await hub.resolveRouterForSession(createdId))
+      assert.ok(desktopChunks.join('').includes('桌面在线期间触发自动化'))
+    } finally {
+      hub.disposeAll()
+    }
+  })
 })

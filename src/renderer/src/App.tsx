@@ -1,6 +1,7 @@
 import { SubagentDetailDrawer } from '@/components/chat/subagent-detail'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Alert, AlertClose, AlertContent, AlertDescription, AlertIcon } from '@/components/motion/alert'
+import { AutomationsView } from '@/components/automations/automations-view'
 import { MessageScroller } from '@/components/agents/message-scroller'
 import { AttachmentPreviewModal, type AttachmentPreviewTarget } from '@/components/chat/attachment-cards'
 import { ChatInput } from '@/components/chat/chat-input'
@@ -13,6 +14,7 @@ import { AppShell } from '@/components/layout/app-shell'
 import { ViewTransition } from '@/components/layout/view-transition'
 import { ToastHost } from '@/components/motion/toast'
 import { useDirection } from '@/lib/hooks/use-direction'
+import { useAutomationsStore } from '@/stores/automations-store'
 import { selectSessionHasRichAttachments, useAttachmentStore } from '@/stores/attachment-store'
 import { useChatStore, groupPositions, timelineKey, selectStreamingActive, type TimelineRef } from '@/stores/chat-store'
 import { selectSessionUploads, useKnowledgeUploadStore } from '@/stores/knowledge-upload-store'
@@ -45,6 +47,9 @@ export function App() {
   const hasStagedUploads = useKnowledgeUploadStore((s) => selectSessionUploads(s, currentSessionId).length > 0)
   const hasStagedRich = useAttachmentStore((s) => selectSessionHasRichAttachments(s, currentSessionId))
   const [timelinePreview, setTimelinePreview] = useState<AttachmentPreviewTarget | null>(null)
+  const [activeView, setActiveView] = useState<'chat' | 'automations'>('chat')
+  const initAutomations = useAutomationsStore((s) => s.init)
+  const unreadAutomationsCount = useAutomationsStore((s) => s.unreadCount)
   const historyLoaded = useChatStore((s) => s.historyLoaded)
   const historyRevision = useChatStore((s) => s.historyRevision)
   const streamingActive = useChatStore(selectStreamingActive)
@@ -93,6 +98,7 @@ export function App() {
     return window.api.onMemoryEvent(applyMemoryEvent)
   }, [initMemory, applyMemoryEvent])
   useEffect(() => window.api.onKnowledgeImportEvent(applyKnowledgeImportEvent), [applyKnowledgeImportEvent])
+  useEffect(() => initAutomations(), [initAutomations])
   useEffect(() => {
     void loadSkills({ silent: true })
   }, [loadSkills])
@@ -177,98 +183,102 @@ export function App() {
   const modeDirection = useDirection(mode, (value) => (value === 'thread' ? 1 : 0))
 
   return (
-    <AppShell>
-      <div className="chat-view relative flex min-h-0 flex-1 flex-col overflow-hidden" data-test="chat-view">
-        {(setupNotice || notice) && (
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col gap-2 px-4 pt-2">
-            {setupNotice && (
-              <div className="pointer-events-auto" data-test="setup-notice">
-                <Alert variant="warning" className="px-4 py-3 shadow-sm">
-                  <AlertIcon />
-                  <AlertContent>
-                    <AlertDescription>{setupNotice}</AlertDescription>
-                  </AlertContent>
-                </Alert>
-              </div>
-            )}
-            {notice && (
-              <div className="pointer-events-auto" data-test="notice">
-                <Alert
-                  variant={notice.kind === 'router-error' ? 'destructive' : 'warning'}
-                  className="px-4 py-3 shadow-sm"
-                >
-                  <AlertIcon />
-                  <AlertContent>
-                    <AlertDescription>{notice.message}</AlertDescription>
-                  </AlertContent>
-                  <AlertClose onClick={dismissNotice} />
-                </Alert>
-              </div>
-            )}
-          </div>
-        )}
-        {viewReady ? (
-          <ViewTransition viewKey={mode} axis="y" direction={modeDirection}>
-            {empty ? (
-              <EmptyHero onSend={useChatStore.getState().sendMessage} />
-            ) : (
-              <>
-                <MessageScroller
-                  className="min-h-0 flex-1"
-                  label="对话"
-                  busy={awaitingReply || streamingActive || streamActive}
-                  followOutput
-                  smooth={false}
-                  viewportRef={scrollerRef}
-                  data-test="timeline"
-                  viewportClassName="chat-thread-scroll px-6 py-6"
-                  contentClassName="chat-thread mx-auto flex w-full flex-col"
-                  labels={{ label: '对话', jumpToLatest: '回到最新' }}
-                >
-                  {refs.map((entry, i) => {
-                    if (entry.kind === 'task') {
-                      const taskIds = taskRunAt(i)
-                      if (!taskIds) return null
-                      return <TaskEntry key={timelineKey(entry)} taskIds={taskIds} groupPos={groupPos[i] ?? null} />
-                    }
-                    if (entry.kind === 'tool') {
-                      const toolKeys = toolRunAt(i)
-                      if (!toolKeys) return null
+    <AppShell activeView={activeView} onSelectView={setActiveView} unreadAutomationsCount={unreadAutomationsCount}>
+      {activeView === 'automations' ? (
+        <AutomationsView onOpenSession={() => setActiveView('chat')} />
+      ) : (
+        <div className="chat-view relative flex min-h-0 flex-1 flex-col overflow-hidden" data-test="chat-view">
+          {(setupNotice || notice) && (
+            <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col gap-2 px-4 pt-2">
+              {setupNotice && (
+                <div className="pointer-events-auto" data-test="setup-notice">
+                  <Alert variant="warning" className="px-4 py-3 shadow-sm">
+                    <AlertIcon />
+                    <AlertContent>
+                      <AlertDescription>{setupNotice}</AlertDescription>
+                    </AlertContent>
+                  </Alert>
+                </div>
+              )}
+              {notice && (
+                <div className="pointer-events-auto" data-test="notice">
+                  <Alert
+                    variant={notice.kind === 'router-error' ? 'destructive' : 'warning'}
+                    className="px-4 py-3 shadow-sm"
+                  >
+                    <AlertIcon />
+                    <AlertContent>
+                      <AlertDescription>{notice.message}</AlertDescription>
+                    </AlertContent>
+                    <AlertClose onClick={dismissNotice} />
+                  </Alert>
+                </div>
+              )}
+            </div>
+          )}
+          {viewReady ? (
+            <ViewTransition viewKey={mode} axis="y" direction={modeDirection}>
+              {empty ? (
+                <EmptyHero onSend={useChatStore.getState().sendMessage} />
+              ) : (
+                <>
+                  <MessageScroller
+                    className="min-h-0 flex-1"
+                    label="对话"
+                    busy={awaitingReply || streamingActive || streamActive}
+                    followOutput
+                    smooth={false}
+                    viewportRef={scrollerRef}
+                    data-test="timeline"
+                    viewportClassName="chat-thread-scroll px-6 py-6"
+                    contentClassName="chat-thread mx-auto flex w-full flex-col"
+                    labels={{ label: '对话', jumpToLatest: '回到最新' }}
+                  >
+                    {refs.map((entry, i) => {
+                      if (entry.kind === 'task') {
+                        const taskIds = taskRunAt(i)
+                        if (!taskIds) return null
+                        return <TaskEntry key={timelineKey(entry)} taskIds={taskIds} groupPos={groupPos[i] ?? null} />
+                      }
+                      if (entry.kind === 'tool') {
+                        const toolKeys = toolRunAt(i)
+                        if (!toolKeys) return null
+                        return (
+                          <ToolGroupEntry key={timelineKey(entry)} toolKeys={toolKeys} groupPos={groupPos[i] ?? null} />
+                        )
+                      }
                       return (
-                        <ToolGroupEntry key={timelineKey(entry)} toolKeys={toolKeys} groupPos={groupPos[i] ?? null} />
+                        <TimelineEntry
+                          key={timelineKey(entry)}
+                          entry={entry}
+                          groupPos={groupPos[i] ?? null}
+                          isLastAssistant={entry.kind === 'message' && entry.id === lastAssistantId}
+                          onPreviewAttachment={setTimelinePreview}
+                        />
                       )
-                    }
-                    return (
-                      <TimelineEntry
-                        key={timelineKey(entry)}
-                        entry={entry}
-                        groupPos={groupPos[i] ?? null}
-                        isLastAssistant={entry.kind === 'message' && entry.id === lastAssistantId}
-                        onPreviewAttachment={setTimelinePreview}
-                      />
-                    )
-                  })}
-                  {checkpoint !== null &&
-                    !awaitingReply &&
-                    !streamingActive &&
-                    !streamActive &&
-                    !lastAssistantAborted && <CheckpointBar />}
-                  <AwaitingRow active={awaitingReply} />
-                </MessageScroller>
-                <ChatInput onSend={useChatStore.getState().sendMessage} />
-                <SkillHoverCard
-                  containerRef={timelineViewportRef}
-                  skills={skills}
-                  loadDetailCached={loadSkillDetail}
-                  closeSignal={historyRevision}
-                />
-              </>
-            )}
-          </ViewTransition>
-        ) : (
-          <div className="flex min-h-0 flex-1 flex-col" />
-        )}
-      </div>
+                    })}
+                    {checkpoint !== null &&
+                      !awaitingReply &&
+                      !streamingActive &&
+                      !streamActive &&
+                      !lastAssistantAborted && <CheckpointBar />}
+                    <AwaitingRow active={awaitingReply} />
+                  </MessageScroller>
+                  <ChatInput onSend={useChatStore.getState().sendMessage} />
+                  <SkillHoverCard
+                    containerRef={timelineViewportRef}
+                    skills={skills}
+                    loadDetailCached={loadSkillDetail}
+                    closeSignal={historyRevision}
+                  />
+                </>
+              )}
+            </ViewTransition>
+          ) : (
+            <div className="flex min-h-0 flex-1 flex-col" />
+          )}
+        </div>
+      )}
       <AttachmentPreviewModal preview={timelinePreview} onClose={() => setTimelinePreview(null)} />
       <BubbleMenuHost />
       <ToastHost />
